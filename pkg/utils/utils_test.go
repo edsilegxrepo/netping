@@ -143,3 +143,22 @@ func TestSanitizeSingleLine(t *testing.T) {
 		assert.Equal(t, tc.expected, got)
 	}
 }
+
+func TestSanitizeSingleLine_ANSIEscapeAndDEL(t *testing.T) {
+	got := SanitizeSingleLine("\x1b[31mred\x1b[0m \x7falert")
+	assert.NotContains(t, got, "\x1b")
+	assert.NotContains(t, got, "\x7f")
+	assert.Contains(t, got, "red")
+	assert.Contains(t, got, "alert")
+}
+
+func TestSanitizeCSVField(t *testing.T) {
+	assert.Equal(t, "", SanitizeCSVField(""))
+	assert.Equal(t, "200 OK", SanitizeCSVField("200 OK"))
+	assert.Equal(t, "'=cmd|'/C calc'!A0", SanitizeCSVField("=cmd|'/C calc'!A0"))
+	assert.Equal(t, "'+1+1", SanitizeCSVField("+1+1"))
+	assert.Equal(t, "'-2+3", SanitizeCSVField("-2+3"))
+	assert.Equal(t, "'@SUM(1,1)", SanitizeCSVField("@SUM(1,1)"))
+	assert.Equal(t, "'\t=1", SanitizeCSVField("\t=1"))
+	assert.Equal(t, "'\r=1", SanitizeCSVField("\r=1"))
+}

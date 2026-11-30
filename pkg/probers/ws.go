@@ -71,6 +71,14 @@ func (w *WSing) Ping(ctx context.Context) ProbeResult {
 	}
 	addr := net.JoinHostPort(targetHost, strconv.Itoa(int(w.port)))
 
+	// Reject CRLF header injection in target Host value before dialing.
+	if strings.ContainsAny(addr, "\r\n") || strings.ContainsAny(w.hostname, "\r\n") {
+		return ProbeResult{
+			RTT: time.Since(start),
+			Err: fmt.Errorf("invalid characters in websocket target address"),
+		}
+	}
+
 	var conn net.Conn
 	var err error
 
@@ -132,6 +140,9 @@ func (w *WSing) Ping(ctx context.Context) ProbeResult {
 			Err:       fmt.Errorf("websocket upgrade response failed: %w", err),
 		}
 	}
+	if resp.Body != nil {
+		defer func() { _ = resp.Body.Close() }()
+	}
 
 	if resp.StatusCode != http.StatusSwitchingProtocols {
 		return ProbeResult{
@@ -142,12 +153,15 @@ func (w *WSing) Ping(ctx context.Context) ProbeResult {
 		}
 	}
 
-	// Send RFC 6455 Masked Ping Frame (Opcode 0x9)
-	// Byte 0: 0x89 (FIN + Ping)
-	// Byte 1: 0x84 (Masked + Payload Length 4)
-	// Bytes 2-5: Masking Key
-	// Bytes 6-9: Masked Payload ("PING")
-	maskKey := []byte{0x1a, 0x2b, 0x3c, 0x4d}
+	// Send RFC 6455 Masked Ping Frame (Opcode 0x9) using fresh CSPRNG masking key.
+	maskKey := make([]byte, 4)
+	if _, err := rand.Read(maskKey); err != nil {
+		return ProbeResult{
+			LocalAddr: conn.LocalAddr(),
+			RTT:       time.Since(start),
+			Err:       fmt.Errorf("failed generating websocket mask key: %w", err),
+		}
+	}
 	pingPayload := []byte("PING")
 	maskedPayload := make([]byte, 4)
 	for i := 0; i < 4; i++ {

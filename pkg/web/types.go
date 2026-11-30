@@ -94,11 +94,6 @@ type TriggerResponse struct {
 	Hops         []HopItem         `json:"hops,omitempty"`
 }
 
-// KeyValidator abstracts API key authentication verification.
-type KeyValidator interface {
-	ValidateKey(rawKey string) bool
-}
-
 // DynamicExecutor abstracts dynamic on-demand probe execution.
 type DynamicExecutor interface {
 	Execute(ctx context.Context, req TriggerRequest) (*TriggerResponse, error)

@@ -96,3 +96,5 @@ repomix.config.json
 
 # --- Vendor / Local Assets ---
 **/mermaid.min.js
+test-results/
+playwright-report/

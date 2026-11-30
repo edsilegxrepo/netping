@@ -16,6 +16,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/http/cookiejar"
 	"net/http/httptest"
 	"net/netip"
 	"net/url"
@@ -133,17 +134,14 @@ func startTestTCPTarget(t *testing.T) (net.Listener, uint16) {
 	return ln, port
 }
 
-func setupTriggerEnvironment(t *testing.T) (*httptest.Server, *auth.Keystore, string, *engine.DynamicTargetRegistry, *web.Broadcaster) {
+func setupTriggerEnvironment(t *testing.T) (*httptest.Server, *web.Server, string, *engine.DynamicTargetRegistry, *web.Broadcaster) {
 	tmpDir := t.TempDir()
-	storePath := filepath.Join(tmpDir, "keys", "netping_keystore.json")
+	tokenPath := filepath.Join(tmpDir, "keys", "web_auth_token")
 
-	rawKey, hashStr, err := auth.GenerateAPIKey()
+	rawToken, err := auth.GenerateAuthToken()
 	require.NoError(t, err)
 
-	err = auth.SaveKeyToStorePath(storePath, rawKey, hashStr)
-	require.NoError(t, err)
-
-	keystore, err := auth.NewKeystore(storePath)
+	_, err = auth.WriteSecureTokenFile(tokenPath, rawToken)
 	require.NoError(t, err)
 
 	broadcaster := web.NewBroadcaster()
@@ -152,55 +150,63 @@ func setupTriggerEnvironment(t *testing.T) (*httptest.Server, *auth.Keystore, st
 
 	server := web.NewServer("127.0.0.1:0", nil, broadcaster)
 	server.SetTargetsSupplier(registry.GetFleetTargets)
-	server.SetKeyValidator(keystore)
+	require.NoError(t, server.EnableAuthWithToken(rawToken))
+	server.SetAllowedCORSOrigins("https://dash.example.com")
+	server.SetExportDir(tmpDir)
 	server.SetDynamicExecutor(dynamicEng)
 	server.SetDynamicFleetManager(registry)
 
 	ts := httptest.NewServer(server.Handler())
-	return ts, keystore, rawKey, registry, broadcaster
+	return ts, server, rawToken, registry, broadcaster
 }
 
-func TestEndToEnd_KeygenAndKeystoreHotReload(t *testing.T) {
+func TestEndToEnd_TokenFileLifecycleAndConstantTimeAuth(t *testing.T) {
 	tmpDir := t.TempDir()
-	storePath := filepath.Join(tmpDir, "keystore.json")
+	tokenPath := filepath.Join(tmpDir, "web_auth_token")
 
-	// 1. Initial key generation
-	key1, hash1, err := auth.GenerateAPIKey()
+	token1, err := auth.GenerateAuthToken()
 	require.NoError(t, err)
-	err = auth.SaveKeyToStorePath(storePath, key1, hash1)
-	require.NoError(t, err)
+	assert.GreaterOrEqual(t, len(token1), auth.MinAuthTokenLength)
 
-	ks, err := auth.NewKeystore(storePath)
+	written, err := auth.WriteSecureTokenFile(tokenPath, token1)
 	require.NoError(t, err)
-	assert.Equal(t, 1, ks.KeyCount())
-	assert.True(t, ks.ValidateKey(key1))
+	assert.Equal(t, tokenPath, written)
 
-	// 2. Generate and add a second key
-	key2, hash2, err := auth.GenerateAPIKey()
+	readBack, err := auth.ReadSecureTokenFile(tokenPath)
 	require.NoError(t, err)
-	err = auth.SaveKeyToStorePath(storePath, key2, hash2)
-	require.NoError(t, err)
+	assert.Equal(t, token1, readBack)
+	assert.True(t, auth.ConstantTimeCompare(token1, readBack))
+	assert.False(t, auth.ConstantTimeCompare(token1, "np_live_nonexistent"))
 
-	// Verify hot-reload recognizes key2 without restarting
-	time.Sleep(10 * time.Millisecond)
-	assert.True(t, ks.ValidateKey(key2))
-	assert.True(t, ks.ValidateKey(key1))
-	assert.False(t, ks.ValidateKey("np_live_nonexistent"))
+	auth.RemoveSecureTokenFile(tokenPath)
+	_, err = auth.ReadSecureTokenFile(tokenPath)
+	assert.Error(t, err)
 }
 
 func TestEndToEnd_TriggerMode_CORS_And_Auth(t *testing.T) {
 	ts, _, rawKey, _, _ := setupTriggerEnvironment(t)
 	defer ts.Close()
 
-	// 1. CORS preflight OPTIONS request
+	// 1. CORS preflight OPTIONS request echoes allowlisted origin only (never wildcard '*')
 	optReq, err := http.NewRequest(http.MethodOptions, ts.URL+"/api/v1/trigger", nil)
 	require.NoError(t, err)
+	optReq.Header.Set("Origin", "https://dash.example.com")
 	resp, err := http.DefaultClient.Do(optReq)
 	require.NoError(t, err)
+	_ = resp.Body.Close()
 	assert.Equal(t, http.StatusNoContent, resp.StatusCode)
-	assert.Equal(t, "*", resp.Header.Get("Access-Control-Allow-Origin"))
+	assert.Equal(t, "https://dash.example.com", resp.Header.Get("Access-Control-Allow-Origin"))
 	assert.Contains(t, resp.Header.Get("Access-Control-Allow-Methods"), "POST")
 	assert.Contains(t, resp.Header.Get("Access-Control-Allow-Headers"), "X-API-Key")
+
+	// Disallowed Origin receives no Access-Control-Allow-Origin header
+	badOptReq, err := http.NewRequest(http.MethodOptions, ts.URL+"/api/v1/trigger", nil)
+	require.NoError(t, err)
+	badOptReq.Header.Set("Origin", "https://evil.example.org")
+	badOptResp, err := http.DefaultClient.Do(badOptReq)
+	require.NoError(t, err)
+	_ = badOptResp.Body.Close()
+	assert.Empty(t, badOptResp.Header.Get("Access-Control-Allow-Origin"))
 
 	// 2. Unauthenticated POST -> 401
 	payload := `{"target":"127.0.0.1:80","protocol":"tcp"}`
@@ -208,6 +214,7 @@ func TestEndToEnd_TriggerMode_CORS_And_Auth(t *testing.T) {
 	require.NoError(t, err)
 	respUnauth, err := http.DefaultClient.Do(unauthReq)
 	require.NoError(t, err)
+	defer func() { _ = respUnauth.Body.Close() }()
 	assert.Equal(t, http.StatusUnauthorized, respUnauth.StatusCode)
 
 	var errResp map[string]interface{}
@@ -220,6 +227,7 @@ func TestEndToEnd_TriggerMode_CORS_And_Auth(t *testing.T) {
 	badKeyReq.Header.Set("X-API-Key", "np_live_wrongkey99999")
 	respBadKey, err := http.DefaultClient.Do(badKeyReq)
 	require.NoError(t, err)
+	_ = respBadKey.Body.Close()
 	assert.Equal(t, http.StatusUnauthorized, respBadKey.StatusCode)
 
 	// 4. Valid Authorization: Bearer Header -> 200
@@ -228,6 +236,7 @@ func TestEndToEnd_TriggerMode_CORS_And_Auth(t *testing.T) {
 	bearerReq.Header.Set("Authorization", "Bearer "+rawKey)
 	respBearer, err := http.DefaultClient.Do(bearerReq)
 	require.NoError(t, err)
+	_ = respBearer.Body.Close()
 	assert.Equal(t, http.StatusOK, respBearer.StatusCode)
 }
 
@@ -554,12 +563,13 @@ func TestEndToEnd_TriggerMode_RealTime_SSE_Subscription(t *testing.T) {
 	targetLn, targetPort := startTestTCPTarget(t)
 	defer func() { _ = targetLn.Close() }()
 
-	// 1. Client connects to public unauthenticated SSE stream
+	// 1. Authenticated client connects to SSE telemetry stream
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
 
 	sseReq, err := http.NewRequestWithContext(ctx, http.MethodGet, ts.URL+"/api/v1/stream", nil)
 	require.NoError(t, err)
+	sseReq.Header.Set("Authorization", "Bearer "+rawKey)
 
 	sseResp, err := http.DefaultClient.Do(sseReq)
 	require.NoError(t, err)
@@ -612,9 +622,13 @@ func TestEndToEnd_TriggerMode_RealTime_SSE_Subscription(t *testing.T) {
 		t.Fatal("timed out waiting for real-time SSE probe event")
 	}
 
-	// 4. Verify public /api/v1/metrics dynamically lists triggered target
-	metricsResp, err := http.Get(ts.URL + "/api/v1/metrics")
+	// 4. Verify authenticated /api/v1/metrics dynamically lists triggered target
+	metricsReq, err := http.NewRequest(http.MethodGet, ts.URL+"/api/v1/metrics", nil)
 	require.NoError(t, err)
+	metricsReq.Header.Set("Authorization", "Bearer "+rawKey)
+	metricsResp, err := http.DefaultClient.Do(metricsReq)
+	require.NoError(t, err)
+	defer func() { _ = metricsResp.Body.Close() }()
 	assert.Equal(t, http.StatusOK, metricsResp.StatusCode)
 
 	var metricsData map[string]interface{}
@@ -624,32 +638,28 @@ func TestEndToEnd_TriggerMode_RealTime_SSE_Subscription(t *testing.T) {
 
 func TestEndToEnd_CompleteTriggerLifecycle(t *testing.T) {
 	// =========================================================================
-	// STAGE 1: KEY GENERATION & KEYSTORE STORAGE
+	// STAGE 1: CTOP-STYLE EPHEMERAL TOKEN GENERATION & SECURE STORAGE
 	// =========================================================================
 	tmpDir := t.TempDir()
-	storePath := filepath.Join(tmpDir, "secure_keystore.json")
+	tokenPath := filepath.Join(tmpDir, "web_auth_token")
 
-	rawAPIKey, argonHash, err := auth.GenerateAPIKey()
+	rawAPIKey, err := auth.GenerateAuthToken()
 	require.NoError(t, err)
-	require.NotEmpty(t, rawAPIKey)
-	require.NotEmpty(t, argonHash)
+	require.GreaterOrEqual(t, len(rawAPIKey), auth.MinAuthTokenLength)
 
-	err = auth.SaveKeyToStorePath(storePath, rawAPIKey, argonHash)
+	_, err = auth.WriteSecureTokenFile(tokenPath, rawAPIKey)
 	require.NoError(t, err)
 
 	// =========================================================================
 	// STAGE 2: LISTENER STARTING IN TRIGGER MODE (ZERO INITIAL TARGETS)
 	// =========================================================================
-	keystore, err := auth.NewKeystore(storePath)
-	require.NoError(t, err)
-
 	broadcaster := web.NewBroadcaster()
 	registry := engine.NewDynamicTargetRegistry()
 	dynamicEng := engine.NewDynamicEngine(broadcaster, registry, 100)
 
 	server := web.NewServer("127.0.0.1:0", nil, broadcaster)
 	server.SetTargetsSupplier(registry.GetFleetTargets)
-	server.SetKeyValidator(keystore)
+	require.NoError(t, server.EnableAuthWithToken(rawAPIKey))
 	server.SetDynamicExecutor(dynamicEng)
 	server.SetDynamicFleetManager(registry)
 
@@ -657,16 +667,25 @@ func TestEndToEnd_CompleteTriggerLifecycle(t *testing.T) {
 	defer ts.Close()
 
 	// =========================================================================
-	// STAGE 3: PUBLIC WEB DASHBOARD ACCESS & VISUALIZATION ASSETS
+	// STAGE 3: DASHBOARD SPA & CTOP SESSION LOGIN VIA HTTPONLY COOKIE
 	// =========================================================================
-	dashResp, err := http.Get(ts.URL + "/")
+	jar, err := cookiejar.New(nil)
+	require.NoError(t, err)
+	uiClient := &http.Client{Jar: jar}
+
+	dashResp, err := uiClient.Get(ts.URL + "/")
 	require.NoError(t, err)
 	defer func() { _ = dashResp.Body.Close() }()
 	assert.Equal(t, http.StatusOK, dashResp.StatusCode)
 	assert.Contains(t, dashResp.Header.Get("Content-Type"), "text/html")
 
+	loginResp, err := uiClient.Post(ts.URL+"/api/v1/auth/login", "application/json", strings.NewReader(fmt.Sprintf(`{"token":%q}`, rawAPIKey)))
+	require.NoError(t, err)
+	_ = loginResp.Body.Close()
+	assert.Equal(t, http.StatusOK, loginResp.StatusCode)
+
 	// =========================================================================
-	// STAGE 4: CLIENT SUBSCRIBES TO REAL-TIME SSE TELEMETRY STREAM
+	// STAGE 4: AUTHENTICATED CLIENT SUBSCRIBES TO REAL-TIME SSE TELEMETRY STREAM
 	// =========================================================================
 	sseCtx, sseCancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer sseCancel()
@@ -674,7 +693,7 @@ func TestEndToEnd_CompleteTriggerLifecycle(t *testing.T) {
 	sseReq, err := http.NewRequestWithContext(sseCtx, http.MethodGet, ts.URL+"/api/v1/stream", nil)
 	require.NoError(t, err)
 
-	sseResp, err := http.DefaultClient.Do(sseReq)
+	sseResp, err := uiClient.Do(sseReq)
 	require.NoError(t, err)
 	defer func() { _ = sseResp.Body.Close() }()
 	assert.Equal(t, http.StatusOK, sseResp.StatusCode)
@@ -751,19 +770,21 @@ func TestEndToEnd_CompleteTriggerLifecycle(t *testing.T) {
 	}
 
 	// =========================================================================
-	// STAGE 8: WEB DASHBOARD VISUALIZATION TELEMETRY VERIFICATION
+	// STAGE 8: AUTHENTICATED WEB DASHBOARD TELEMETRY VERIFICATION
 	// =========================================================================
 	// 1. Check /api/v1/targets
-	targetsResp, err := http.Get(ts.URL + "/api/v1/targets")
+	targetsResp, err := uiClient.Get(ts.URL + "/api/v1/targets")
 	require.NoError(t, err)
+	defer func() { _ = targetsResp.Body.Close() }()
 	assert.Equal(t, http.StatusOK, targetsResp.StatusCode)
 	var targetsData map[string]interface{}
 	_ = json.NewDecoder(targetsResp.Body).Decode(&targetsData)
 	assert.GreaterOrEqual(t, targetsData["total"], float64(1))
 
 	// 2. Check /api/v1/metrics
-	metricsResp, err := http.Get(ts.URL + "/api/v1/metrics")
+	metricsResp, err := uiClient.Get(ts.URL + "/api/v1/metrics")
 	require.NoError(t, err)
+	defer func() { _ = metricsResp.Body.Close() }()
 	assert.Equal(t, http.StatusOK, metricsResp.StatusCode)
 	var metricsData map[string]interface{}
 	_ = json.NewDecoder(metricsResp.Body).Decode(&metricsData)
@@ -771,8 +792,9 @@ func TestEndToEnd_CompleteTriggerLifecycle(t *testing.T) {
 	assert.GreaterOrEqual(t, metricsData["total_sent"], float64(1))
 
 	// 3. Check /api/v1/probes history queryable by Web UI
-	probesResp, err := http.Get(ts.URL + "/api/v1/probes?limit=10")
+	probesResp, err := uiClient.Get(ts.URL + "/api/v1/probes?limit=10")
 	require.NoError(t, err)
+	defer func() { _ = probesResp.Body.Close() }()
 	assert.Equal(t, http.StatusOK, probesResp.StatusCode)
 	var probesData map[string]interface{}
 	_ = json.NewDecoder(probesResp.Body).Decode(&probesData)
@@ -780,7 +802,7 @@ func TestEndToEnd_CompleteTriggerLifecycle(t *testing.T) {
 }
 
 func TestEndToEnd_TriggerMode_EdgeCases_And_SecurityBoundaries(t *testing.T) {
-	ts, keystore, rawKey, _, _ := setupTriggerEnvironment(t)
+	ts, _, rawKey, _, _ := setupTriggerEnvironment(t)
 	defer ts.Close()
 
 	targetLn, targetPort := startTestTCPTarget(t)
@@ -819,6 +841,7 @@ func TestEndToEnd_TriggerMode_EdgeCases_And_SecurityBoundaries(t *testing.T) {
 	defer sseCancel()
 
 	sseReq, _ := http.NewRequestWithContext(sseCtx, http.MethodGet, ts.URL+"/api/v1/stream", nil)
+	sseReq.Header.Set("Authorization", "Bearer "+rawKey)
 	sseResp, err := http.DefaultClient.Do(sseReq)
 	require.NoError(t, err)
 	defer func() { _ = sseResp.Body.Close() }()
@@ -863,12 +886,17 @@ func TestEndToEnd_TriggerMode_EdgeCases_And_SecurityBoundaries(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, http.StatusOK, respApikey.StatusCode)
 
-	// 6. Corrupted / Tampered Keystore Hash Resilience
-	tamperedResult := keystore.ValidateKey("np_live_tampered")
-	assert.False(t, tamperedResult)
-	tamperedHashCheck := auth.VerifyKey(rawKey, "$argon2id$v=19$m=65536,t=3,p=4$corrupted_salt$corrupted_hash")
-	assert.False(t, tamperedHashCheck)
-	assert.False(t, auth.VerifyKey("", ""))
+	// 6. Constant-time Token Validation & Export Path Traversal Rejection
+	assert.False(t, auth.ConstantTimeCompare(rawKey, "np_live_tampered"))
+	assert.False(t, auth.ConstantTimeCompare(rawKey, ""))
+
+	traversalReq, _ := http.NewRequest(http.MethodPost, ts.URL+"/api/v1/export", strings.NewReader(`{"format":"json","path":"../../outside.json"}`))
+	traversalReq.Header.Set("Authorization", "Bearer "+rawKey)
+	traversalReq.Header.Set("Content-Type", "application/json")
+	travResp, err := http.DefaultClient.Do(traversalReq)
+	require.NoError(t, err)
+	_ = travResp.Body.Close()
+	assert.Equal(t, http.StatusForbidden, travResp.StatusCode)
 
 	// 7. Concurrent Trigger Bursts (Stress Test)
 	concurrencyCount := 10

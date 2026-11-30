@@ -16,15 +16,49 @@ package metrics
 import (
 	"bytes"
 	"context"
+	"crypto/tls"
 	"fmt"
+	"net"
 	"net/http"
+	"os"
+	"strings"
 	"time"
 
 	"github.com/edsilegx/netping/pkg/stats"
 )
 
-// StartMetricsServer starts an embedded lightweight Prometheus metrics exporter.
+// NormalizeMetricsAddr ensures bare ":port" or wildcard host metrics addresses default to loopback (127.0.0.1).
+func NormalizeMetricsAddr(addr string) string {
+	trimmed := strings.TrimSpace(addr)
+	if host, port, err := net.SplitHostPort(trimmed); err == nil {
+		if host == "" {
+			return net.JoinHostPort("127.0.0.1", port)
+		}
+	}
+	return trimmed
+}
+
+func startHTTPOrTLS(srv *http.Server, certFile, keyFile string) {
+	if certFile != "" && keyFile != "" {
+		srv.TLSConfig = &tls.Config{MinVersion: tls.VersionTLS12}
+		if err := srv.ListenAndServeTLS(certFile, keyFile); err != nil && err != http.ErrServerClosed {
+			fmt.Fprintf(os.Stderr, "prometheus metrics server error: %v\n", err)
+		}
+		return
+	}
+	if err := srv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
+		fmt.Fprintf(os.Stderr, "prometheus metrics server error: %v\n", err)
+	}
+}
+
+// StartMetricsServer starts an embedded lightweight Prometheus metrics exporter on plaintext loopback.
 func StartMetricsServer(ctx context.Context, addr string, s *stats.Statistics) *http.Server {
+	return StartMetricsServerTLS(ctx, addr, "", "", s)
+}
+
+// StartMetricsServerTLS starts the single-target Prometheus exporter with optional TLS certificates.
+func StartMetricsServerTLS(ctx context.Context, addr, certFile, keyFile string, s *stats.Statistics) *http.Server {
+	addr = NormalizeMetricsAddr(addr)
 	mux := http.NewServeMux()
 
 	mux.HandleFunc("/metrics", func(w http.ResponseWriter, r *http.Request) {
@@ -88,7 +122,7 @@ func StartMetricsServer(ctx context.Context, addr string, s *stats.Statistics) *
 	}
 
 	go func() {
-		_ = srv.ListenAndServe()
+		startHTTPOrTLS(srv, certFile, keyFile)
 	}()
 
 	// #nosec G118 -- graceful shutdown listener watching application lifecycle context
@@ -104,6 +138,12 @@ func StartMetricsServer(ctx context.Context, addr string, s *stats.Statistics) *
 
 // StartMultiMetricsServer starts an embedded Prometheus metrics exporter for multiple target statistics.
 func StartMultiMetricsServer(ctx context.Context, addr string, statsList []*stats.Statistics) *http.Server {
+	return StartMultiMetricsServerTLS(ctx, addr, "", "", statsList)
+}
+
+// StartMultiMetricsServerTLS starts a multi-target Prometheus metrics exporter with optional TLS certificates.
+func StartMultiMetricsServerTLS(ctx context.Context, addr, certFile, keyFile string, statsList []*stats.Statistics) *http.Server {
+	addr = NormalizeMetricsAddr(addr)
 	mux := http.NewServeMux()
 
 	mux.HandleFunc("/metrics", func(w http.ResponseWriter, r *http.Request) {
@@ -180,7 +220,7 @@ func StartMultiMetricsServer(ctx context.Context, addr string, statsList []*stat
 	}
 
 	go func() {
-		_ = srv.ListenAndServe()
+		startHTTPOrTLS(srv, certFile, keyFile)
 	}()
 
 	// #nosec G118 -- graceful shutdown listener watching application lifecycle context

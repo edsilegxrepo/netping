@@ -5,21 +5,22 @@
 //   - Serve zero-dependency interactive HTML5/Canvas visualization dashboard.
 //   - Stream live probe events to connected browser clients via Server-Sent Events (SSE).
 //   - Provide REST APIs for target metrics, telemetry history, report exports, and dynamic probe triggering.
-//   - Enforce Argon2id authentication and request body bounds on protected endpoints.
+//   - Enforce ctop-style bearer token / HttpOnly cookie authentication and request bounds.
 //
 // Core Components:
-//   - Server: Embedded HTTP server multiplexing web dashboard, REST endpoints, and SSE streams.
+//   - Server: Embedded HTTP/HTTPS server multiplexing web dashboard, REST endpoints, and SSE streams.
 //   - Broadcaster: High-throughput non-blocking SSE event distributor with ring-buffer retention.
 //   - Trigger API: Authenticated POST /api/v1/trigger endpoint executing dynamic on-demand probes.
 //
 // Data Flow:
 //
 //	Prober Event -> Broadcaster.Broadcast() -> Active SSE Channels -> Browser EventSource / Canvas Stream
-//	REST Client -> POST /api/v1/trigger -> Auth Validation -> Engine Execution -> Broadcaster -> JSON Response.
+//	REST Client -> POST /api/v1/trigger -> Auth Middleware -> Engine Execution -> Broadcaster -> JSON Response.
 package web
 
 import (
 	"context"
+	"crypto/tls"
 	_ "embed"
 	"encoding/json"
 	"fmt"
@@ -31,27 +32,40 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/edsilegx/netping/internal/printers"
+	"github.com/edsilegx/netping/pkg/auth"
 	"github.com/edsilegx/netping/pkg/stats"
 )
 
 //go:embed dashboard.html
 var dashboardHTML []byte
 
+// Server exposes the embedded dashboard, REST APIs, SSE stream, and optional trigger endpoint.
 type Server struct {
-	addr            string
-	urlPrefix       string
-	stats           *stats.Statistics
-	broadcaster     *Broadcaster
-	httpServer      *http.Server
-	mux             *http.ServeMux
-	startTime       time.Time
-	targetsSupplier func() []printers.FleetTarget
-	validator       KeyValidator
-	dynamicExecutor DynamicExecutor
-	fleetManager    DynamicFleetManager
+	mu                   sync.RWMutex
+	addr                 string
+	urlPrefix            string
+	stats                *stats.Statistics
+	broadcaster          *Broadcaster
+	httpServer           *http.Server
+	mux                  *http.ServeMux
+	handler              http.Handler
+	startTime            time.Time
+	targetsSupplier      func() []printers.FleetTarget
+	dynamicExecutor      DynamicExecutor
+	fleetManager         DynamicFleetManager
+	authToken            string
+	tlsCertFile          string
+	tlsKeyFile           string
+	exportDir            string
+	allowedOrigins       map[string]struct{}
+	allowInsecureTrigger bool
+	sessionStore         *auth.SessionStore
+	rateLimiter          *auth.LoginRateLimiter
+	running              bool
 }
 
 // NewServer constructs a new web dashboard server.
@@ -61,10 +75,13 @@ func NewServer(addr string, st *stats.Statistics, broadcaster *Broadcaster) *Ser
 	}
 
 	s := &Server{
-		addr:        addr,
-		stats:       st,
-		broadcaster: broadcaster,
-		startTime:   time.Now(),
+		addr:           addr,
+		stats:          st,
+		broadcaster:    broadcaster,
+		startTime:      time.Now(),
+		allowedOrigins: make(map[string]struct{}),
+		sessionStore:   auth.NewSessionStore(auth.DefaultSessionIdleTTL),
+		rateLimiter:    auth.NewLoginRateLimiter(auth.DefaultMaxLoginAttempts, auth.DefaultRateLimitWindow),
 	}
 
 	mux := http.NewServeMux()
@@ -72,6 +89,14 @@ func NewServer(addr string, st *stats.Statistics, broadcaster *Broadcaster) *Ser
 
 	// Static SPA Dashboard
 	mux.HandleFunc("/", s.handleIndex)
+
+	// Authentication Endpoints (ctop-aligned token & cookie workflow)
+	mux.HandleFunc("/api/v1/auth/login", s.handleAuthLogin)
+	mux.HandleFunc("/api/v1/auth/login/", s.handleAuthLogin)
+	mux.HandleFunc("/api/v1/auth/logout", s.handleAuthLogout)
+	mux.HandleFunc("/api/v1/auth/logout/", s.handleAuthLogout)
+	mux.HandleFunc("/api/v1/auth/status", s.handleAuthStatus)
+	mux.HandleFunc("/api/v1/auth/status/", s.handleAuthStatus)
 
 	// REST API v1
 	mux.HandleFunc("/api/v1/health", s.handleHealth)
@@ -91,13 +116,13 @@ func NewServer(addr string, st *stats.Statistics, broadcaster *Broadcaster) *Ser
 	mux.HandleFunc("/api/v1/config/history", s.handleHistoryConfig)
 	mux.HandleFunc("/api/v1/config/history/", s.handleHistoryConfig)
 
-	// Trigger API v1 (Protected via Argon2id)
+	// Trigger API v1
 	mux.HandleFunc("/api/v1/trigger", s.handleTrigger)
 	mux.HandleFunc("/api/v1/trigger/", s.handleTrigger)
 	mux.HandleFunc("/api/v1/trigger/status", s.handleTriggerStatus)
 	mux.HandleFunc("/api/v1/trigger/status/", s.handleTriggerStatus)
 
-	// Swagger UI / OpenAPI 3.0 Documentation
+	// Interactive OpenAPI 3.0 Documentation
 	mux.HandleFunc("/api", s.handleAPIDocs)
 	mux.HandleFunc("/api/", s.handleAPIDocs)
 	mux.HandleFunc("/api/docs", s.handleAPIDocs)
@@ -116,16 +141,17 @@ func NewServer(addr string, st *stats.Statistics, broadcaster *Broadcaster) *Ser
 	mux.HandleFunc("/api/stream", s.handleStream)
 	mux.HandleFunc("/api/export", s.handleExport)
 
+	s.handler = s.securityMiddleware(http.HandlerFunc(s.serveWithPrefix))
 	s.httpServer = &http.Server{
 		Addr:              addr,
-		Handler:           s,
+		Handler:           s.handler,
 		ReadHeaderTimeout: 5 * time.Second,
 	}
 
 	return s
 }
 
-// Handler returns the underlying http.Handler for testing and embedding.
+// Handler returns the underlying secured http.Handler for testing and embedding.
 func (s *Server) Handler() http.Handler {
 	return s
 }
@@ -144,17 +170,25 @@ func NormalizeURLPrefix(raw string) string {
 
 // SetURLPrefix configures a base subpath prefix when deployed behind a reverse proxy.
 func (s *Server) SetURLPrefix(prefix string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	s.urlPrefix = NormalizeURLPrefix(prefix)
 }
 
 // URLPrefix returns the configured URL prefix.
 func (s *Server) URLPrefix() string {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
 	return s.urlPrefix
 }
 
-// ServeHTTP delegates HTTP requests to the underlying ServeMux with subpath prefix stripping and redirects.
+// ServeHTTP delegates HTTP requests through centralized security/auth middleware and prefix stripping.
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	prefix := s.urlPrefix
+	s.handler.ServeHTTP(w, r)
+}
+
+func (s *Server) serveWithPrefix(w http.ResponseWriter, r *http.Request) {
+	prefix := s.URLPrefix()
 
 	if prefix != "" {
 		if r.URL.Path == prefix {
@@ -182,35 +216,159 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 // SetTargetsSupplier registers a fleet supplier callback to query active probers in O(1) time.
 func (s *Server) SetTargetsSupplier(fn func() []printers.FleetTarget) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	s.targetsSupplier = fn
 }
 
-// SetKeyValidator registers an API key validator for protected endpoints.
-func (s *Server) SetKeyValidator(v KeyValidator) {
-	s.validator = v
+// EnableAuth generates a 64-character CSPRNG bearer token and enables authentication.
+func (s *Server) EnableAuth() (string, error) {
+	token, err := auth.GenerateAuthToken()
+	if err != nil {
+		return "", err
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.authToken = token
+	return token, nil
+}
+
+// EnableAuthWithToken configures a static/pre-shared bearer token (minimum 64 chars).
+func (s *Server) EnableAuthWithToken(token string) error {
+	trimmed := strings.TrimSpace(token)
+	if len(trimmed) < auth.MinAuthTokenLength {
+		return fmt.Errorf("auth token must be at least %d characters", auth.MinAuthTokenLength)
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.authToken = trimmed
+	return nil
+}
+
+// SetTLS configures server certificate and private key PEM files for HTTPS serving.
+func (s *Server) SetTLS(certFile, keyFile string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.tlsCertFile = strings.TrimSpace(certFile)
+	s.tlsKeyFile = strings.TrimSpace(keyFile)
+}
+
+// SetSessionIdleTimeout configures browser cookie session idle expiration (<= 0 disables).
+func (s *Server) SetSessionIdleTimeout(d time.Duration) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.sessionStore != nil {
+		s.sessionStore.SetIdleTTL(d)
+	}
+}
+
+// SessionIdleTimeout returns the current browser session idle timeout duration.
+func (s *Server) SessionIdleTimeout() time.Duration {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if s.sessionStore == nil {
+		return 0
+	}
+	return s.sessionStore.IdleTTL()
+}
+
+// SetExportDir configures the sandbox directory allowlist for host-side POST /api/v1/export writes.
+func (s *Server) SetExportDir(dir string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.exportDir = strings.TrimSpace(dir)
+}
+
+// SetAllowedCORSOrigins sets comma-separated allowed CORS origins (empty = same-origin only).
+func (s *Server) SetAllowedCORSOrigins(raw string) {
+	allowed := make(map[string]struct{})
+	for _, part := range strings.Split(raw, ",") {
+		trimmed := strings.TrimRight(strings.TrimSpace(part), "/")
+		if trimmed != "" && trimmed != "*" {
+			allowed[trimmed] = struct{}{}
+		}
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.allowedOrigins = allowed
+}
+
+// SetAllowInsecureTrigger allows non-loopback trigger listeners without auth when explicitly requested.
+func (s *Server) SetAllowInsecureTrigger(allow bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.allowInsecureTrigger = allow
+}
+
+// Addr returns the bound listener address of the server.
+func (s *Server) Addr() string {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.addr
 }
 
 // SetDynamicExecutor registers the dynamic on-demand probe runner.
 func (s *Server) SetDynamicExecutor(e DynamicExecutor) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	s.dynamicExecutor = e
 }
 
 // SetDynamicFleetManager registers the dynamic target fleet manager.
 func (s *Server) SetDynamicFleetManager(m DynamicFleetManager) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	s.fleetManager = m
 }
 
-// Start launches the web server asynchronously and shuts down gracefully on context cancellation.
+// Start launches the web server asynchronously (HTTP or HTTPS) and shuts down gracefully on context cancellation.
 func (s *Server) Start(ctx context.Context) error {
-	ln, err := net.Listen("tcp", s.addr)
-	if err != nil {
-		return fmt.Errorf("failed to bind web dashboard to %s: %w", s.addr, err)
+	s.mu.Lock()
+	if s.running {
+		s.mu.Unlock()
+		return nil
 	}
 
-	if s.urlPrefix != "" {
-		fmt.Printf("\n\033[1;32m●\033[0m \033[1mWeb Dashboard & REST API live at:\033[0m \033[1;36mhttp://%s%s\033[0m\n\n", s.addr, s.urlPrefix)
+	if s.dynamicExecutor != nil && s.authToken == "" && !s.allowInsecureTrigger && !isLoopbackIPString(s.addr) {
+		addr := s.addr
+		s.mu.Unlock()
+		return fmt.Errorf("refusing to bind unauthenticated trigger API on non-loopback address %s without --web-auth-token or --allow-insecure-trigger", addr)
+	}
+
+	// Enforce ctop transport invariant: authenticated servers without TLS only bind loopback.
+	if s.authToken != "" && (s.tlsCertFile == "" || s.tlsKeyFile == "") {
+		if host, port, err := net.SplitHostPort(s.addr); err == nil {
+			if !isLoopbackIPString(host) {
+				s.addr = net.JoinHostPort("127.0.0.1", port)
+			}
+		} else if !strings.Contains(s.addr, ":") {
+			s.addr = "127.0.0.1:" + s.addr
+		}
+	}
+
+	ln, err := net.Listen("tcp", s.addr)
+	if err != nil {
+		s.mu.Unlock()
+		return fmt.Errorf("failed to bind web dashboard to %s: %w", s.addr, err)
+	}
+	s.addr = ln.Addr().String()
+	s.httpServer.Addr = s.addr
+	s.httpServer.TLSConfig = &tls.Config{
+		MinVersion: tls.VersionTLS12,
+	}
+	certFile, keyFile := s.tlsCertFile, s.tlsKeyFile
+	prefix := s.urlPrefix
+	s.running = true
+	s.mu.Unlock()
+
+	scheme := "http"
+	if certFile != "" && keyFile != "" {
+		scheme = "https"
+	}
+	if prefix != "" {
+		fmt.Printf("\n\033[1;32m●\033[0m \033[1mWeb Dashboard & REST API live at:\033[0m \033[1;36m%s://%s%s\033[0m\n\n", scheme, ln.Addr().String(), prefix)
 	} else {
-		fmt.Printf("\n\033[1;32m●\033[0m \033[1mWeb Dashboard & REST API live at:\033[0m \033[1;36mhttp://%s\033[0m\n\n", s.addr)
+		fmt.Printf("\n\033[1;32m●\033[0m \033[1mWeb Dashboard & REST API live at:\033[0m \033[1;36m%s://%s\033[0m\n\n", scheme, ln.Addr().String())
 	}
 
 	// #nosec G118 -- background shutdown listener watching application lifecycle context
@@ -222,8 +380,14 @@ func (s *Server) Start(ctx context.Context) error {
 	}()
 
 	go func() {
-		if err := s.httpServer.Serve(ln); err != nil && err != http.ErrServerClosed {
-			fmt.Printf("web dashboard error: %v\n", err)
+		var serveErr error
+		if certFile != "" && keyFile != "" {
+			serveErr = s.httpServer.ServeTLS(ln, certFile, keyFile)
+		} else {
+			serveErr = s.httpServer.Serve(ln)
+		}
+		if serveErr != nil && serveErr != http.ErrServerClosed {
+			fmt.Fprintf(os.Stderr, "web dashboard error: %v\n", serveErr)
 		}
 	}()
 
@@ -449,7 +613,6 @@ func (s *Server) handleStream(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "text/event-stream")
 	w.Header().Set("Cache-Control", "no-cache")
 	w.Header().Set("Connection", "keep-alive")
-	w.Header().Set("Access-Control-Allow-Origin", "*")
 	w.Header().Set("X-Accel-Buffering", "no")
 	flusher.Flush()
 
@@ -494,57 +657,9 @@ func parseExportFormat(fmtStr string) printers.ExportFormat {
 	}
 }
 
-func (s *Server) authenticate(w http.ResponseWriter, r *http.Request) bool {
-	w.Header().Set("Access-Control-Allow-Origin", "*")
-	w.Header().Set("Access-Control-Allow-Methods", "GET, POST, PUT, DELETE, OPTIONS")
-	w.Header().Set("Access-Control-Allow-Headers", "Authorization, X-API-Key, Content-Type, Accept")
-
-	if r.Method == http.MethodOptions {
-		w.WriteHeader(http.StatusNoContent)
-		return false
-	}
-
-	if s.validator == nil {
-		return true // Auth not configured (e.g. standard subscriber mode)
-	}
-
-	key := strings.TrimSpace(r.Header.Get("X-API-Key"))
-	if key == "" {
-		authHeader := strings.TrimSpace(r.Header.Get("Authorization"))
-		if strings.HasPrefix(strings.ToLower(authHeader), "bearer ") {
-			key = strings.TrimSpace(authHeader[7:])
-		} else if strings.HasPrefix(strings.ToLower(authHeader), "apikey ") {
-			key = strings.TrimSpace(authHeader[7:])
-		} else {
-			key = authHeader
-		}
-	}
-
-	if key == "" || !s.validator.ValidateKey(key) {
-		writeJSON(w, http.StatusUnauthorized, map[string]interface{}{
-			"error":   "unauthorized",
-			"message": "Invalid or missing API key. Provide via 'X-API-Key' or 'Authorization: Bearer <key>' header.",
-		})
-		return false
-	}
-
-	return true
-}
-
 func (s *Server) handleTrigger(w http.ResponseWriter, r *http.Request) {
-	if r.Method == http.MethodOptions {
-		w.Header().Set("Access-Control-Allow-Origin", "*")
-		w.Header().Set("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
-		w.Header().Set("Access-Control-Allow-Headers", "Authorization, X-API-Key, Content-Type, Accept")
-		w.WriteHeader(http.StatusNoContent)
-		return
-	}
-
-	if !s.authenticate(w, r) {
-		return
-	}
-
 	if r.Method != http.MethodPost {
+		w.Header().Set("Allow", "POST")
 		http.Error(w, "Method not allowed. Use POST to trigger probes.", http.StatusMethodNotAllowed)
 		return
 	}
@@ -580,13 +695,14 @@ func (s *Server) handleTrigger(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleTriggerStatus(w http.ResponseWriter, r *http.Request) {
-	if !s.authenticate(w, r) {
-		return
-	}
+	s.mu.RLock()
+	targetsFn := s.targetsSupplier
+	authEnabled := s.authToken != ""
+	s.mu.RUnlock()
 
 	targetCount := 0
-	if s.targetsSupplier != nil {
-		targetCount = len(s.targetsSupplier())
+	if targetsFn != nil {
+		targetCount = len(targetsFn())
 	}
 	historyCount := 0
 	historyLimit := 1000000
@@ -598,7 +714,7 @@ func (s *Server) handleTriggerStatus(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]interface{}{
 		"status":          "ready",
 		"mode":            "trigger",
-		"auth_enabled":    s.validator != nil,
+		"auth_enabled":    authEnabled,
 		"uptime":          time.Since(s.startTime).Round(time.Second).String(),
 		"start_time_utc":  s.startTime.Format(time.RFC3339),
 		"active_targets":  targetCount,
@@ -609,9 +725,18 @@ func (s *Server) handleTriggerStatus(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleReset(w http.ResponseWriter, r *http.Request) {
-	if !s.authenticate(w, r) {
+	if r.Method != http.MethodPost && r.Method != http.MethodDelete {
+		w.Header().Set("Allow", "POST, DELETE")
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]interface{}{
+			"error":   "method_not_allowed",
+			"message": "Use POST or DELETE to reset telemetry",
+		})
 		return
 	}
+
+	s.mu.RLock()
+	targetsFn := s.targetsSupplier
+	s.mu.RUnlock()
 
 	if s.broadcaster != nil {
 		s.broadcaster.ClearHistory()
@@ -619,8 +744,8 @@ func (s *Server) handleReset(w http.ResponseWriter, r *http.Request) {
 	if s.stats != nil {
 		s.stats.Reset()
 	}
-	if s.targetsSupplier != nil {
-		for _, t := range s.targetsSupplier() {
+	if targetsFn != nil {
+		for _, t := range targetsFn() {
 			if t.Stats != nil {
 				t.Stats.Reset()
 			}
@@ -750,6 +875,7 @@ func (s *Server) handleExport(w http.ResponseWriter, r *http.Request) {
 	isFleet := len(fleetTargets) > 1
 
 	if r.Method == http.MethodPost {
+		r.Body = http.MaxBytesReader(w, r.Body, 64<<10)
 		var req struct {
 			Format string `json:"format"`
 			Path   string `json:"path"`
@@ -759,18 +885,33 @@ func (s *Server) handleExport(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		format := parseExportFormat(req.Format)
-		savePath := req.Path
-		if savePath == "" {
-			savePath = printers.GenerateDefaultExportPath(isFleet, format)
+
+		s.mu.RLock()
+		exportDir := s.exportDir
+		s.mu.RUnlock()
+
+		savePath, err := resolveSandboxedExportPath(exportDir, req.Path, isFleet, format)
+		if err != nil {
+			writeJSON(w, http.StatusForbidden, map[string]interface{}{
+				"success": false,
+				"error":   err.Error(),
+			})
+			return
 		}
 
-		go func() {
-			if isFleet {
-				_ = printers.ExportMultiTarget(fleetTargets, s.startTime, history, format, savePath)
-			} else {
-				_ = printers.ExportSingleTarget(defaultTarget, defaultPort, defaultProtocol, s.stats, history, format, savePath)
-			}
-		}()
+		var exportErr error
+		if isFleet {
+			exportErr = printers.ExportMultiTarget(fleetTargets, s.startTime, history, format, savePath)
+		} else {
+			exportErr = printers.ExportSingleTarget(defaultTarget, defaultPort, defaultProtocol, s.stats, history, format, savePath)
+		}
+		if exportErr != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]interface{}{
+				"success": false,
+				"error":   fmt.Sprintf("Export failed: %v", exportErr),
+			})
+			return
+		}
 
 		writeJSON(w, http.StatusOK, map[string]interface{}{
 			"success": true,
@@ -835,9 +976,6 @@ func (s *Server) handleExport(w http.ResponseWriter, r *http.Request) {
 }
 
 func writeJSON(w http.ResponseWriter, status int, data interface{}) {
-	w.Header().Set("Access-Control-Allow-Origin", "*")
-	w.Header().Set("Access-Control-Allow-Methods", "GET, POST, PUT, DELETE, OPTIONS")
-	w.Header().Set("Access-Control-Allow-Headers", "Authorization, X-API-Key, Content-Type, Accept")
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(status)
 	_ = json.NewEncoder(w).Encode(data)
@@ -851,40 +989,87 @@ func (s *Server) handleAPIDocs(w http.ResponseWriter, r *http.Request) {
 
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	w.WriteHeader(http.StatusOK)
+	// nosemgrep: go.lang.security.audit.xss.no-direct-write-to-responsewriter.no-direct-write-to-responsewriter -- self-contained static OpenAPI viewer HTML
 	_, _ = w.Write([]byte(`<!DOCTYPE html>
 <html lang="en">
 <head>
   <meta charset="UTF-8">
   <title>Netping REST API Documentation</title>
-  <link rel="stylesheet" href="https://unpkg.com/swagger-ui-dist@5.11.0/swagger-ui.css" />
   <style>
-    body { margin: 0; padding: 0; background: #0B0F19; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; }
-    .swagger-ui .topbar { display: none; }
-    .swagger-ui { filter: invert(88%) hue-rotate(180deg); }
-    .swagger-ui .wrapper { max-width: 1200px; padding: 20px; }
+    :root { color-scheme: dark; }
+    body { margin: 0; padding: 24px; background: #0B0F19; color: #E2E8F0; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; }
+    .wrap { max-width: 1100px; margin: 0 auto; }
+    h1 { font-size: 1.4rem; margin: 0 0 6px 0; color: #38BDF8; }
+    .sub { color: #94A3B8; font-size: 0.9rem; margin-bottom: 20px; }
+    .endpoint { background: #111827; border: 1px solid rgba(255,255,255,0.08); border-radius: 8px; padding: 14px 16px; margin-bottom: 12px; }
+    .row { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+    .method { font-weight: 700; font-size: 0.75rem; padding: 3px 8px; border-radius: 4px; text-transform: uppercase; background: rgba(56,189,248,0.18); color: #38BDF8; }
+    .method.post { background: rgba(16,185,129,0.18); color: #34D399; }
+    .path { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-weight: 600; color: #F8FAFC; }
+    .desc { color: #94A3B8; font-size: 0.85rem; margin-top: 6px; }
+    pre { background: #020617; padding: 12px; border-radius: 6px; overflow: auto; font-size: 0.8rem; color: #CBD5E1; border: 1px solid rgba(255,255,255,0.06); }
   </style>
 </head>
 <body>
-  <div id="swagger-ui"></div>
-  <script src="https://unpkg.com/swagger-ui-dist@5.11.0/swagger-ui-bundle.js"></script>
+  <div class="wrap">
+    <h1>Netping REST API (OpenAPI 3.0.3)</h1>
+    <div id="apiMeta" class="sub">Loading specification...</div>
+    <div id="apiRoutes"></div>
+    <h2 style="font-size:1rem;margin-top:24px;color:#94A3B8;">Raw OpenAPI Specification</h2>
+    <pre id="rawSpec"></pre>
+  </div>
   <script>
-    window.onload = function() {
+    (async function () {
       const specURL = window.location.pathname
         .replace(/\/(docs|swagger|api\/docs)\/?$/i, '')
         .replace(/\/+$/, '') + '/api/openapi.json';
-      SwaggerUIBundle({
-        url: specURL,
-        dom_id: '#swagger-ui',
-        presets: [
-          SwaggerUIBundle.presets.apis,
-          SwaggerUIBundle.SwaggerUIStandalonePreset
-        ],
-        layout: "BaseLayout",
-        deepLinking: true,
-        showExtensions: true,
-        showCommonExtensions: true
-      });
-    };
+      const metaEl = document.getElementById('apiMeta');
+      const routesEl = document.getElementById('apiRoutes');
+      const rawEl = document.getElementById('rawSpec');
+      try {
+        const resp = await fetch(specURL);
+        if (!resp.ok) {
+          metaEl.textContent = 'Failed to load OpenAPI spec (HTTP ' + resp.status + ').';
+          return;
+        }
+        const spec = await resp.json();
+        metaEl.textContent = (spec.info?.title || 'Netping API') + ' v' + (spec.info?.version || '1.0.0') + ' — ' + (spec.info?.description || '');
+        const paths = spec.paths || {};
+        for (const path of Object.keys(paths)) {
+          const ops = paths[path] || {};
+          for (const method of Object.keys(ops)) {
+            const op = ops[method] || {};
+            const card = document.createElement('div');
+            card.className = 'endpoint';
+            const row = document.createElement('div');
+            row.className = 'row';
+            const badge = document.createElement('span');
+            badge.className = 'method ' + method.toLowerCase();
+            badge.textContent = method;
+            const pathEl = document.createElement('span');
+            pathEl.className = 'path';
+            pathEl.textContent = path;
+            const sumEl = document.createElement('span');
+            sumEl.style.color = '#CBD5E1';
+            sumEl.textContent = op.summary || '';
+            row.appendChild(badge);
+            row.appendChild(pathEl);
+            row.appendChild(sumEl);
+            card.appendChild(row);
+            if (op.description) {
+              const desc = document.createElement('div');
+              desc.className = 'desc';
+              desc.textContent = op.description;
+              card.appendChild(desc);
+            }
+            routesEl.appendChild(card);
+          }
+        }
+        rawEl.textContent = JSON.stringify(spec, null, 2);
+      } catch (err) {
+        metaEl.textContent = 'Error loading API specification: ' + (err && err.message ? err.message : String(err));
+      }
+    })();
   </script>
 </body>
 </html>`))
@@ -1114,13 +1299,19 @@ func (s *Server) handleOpenAPISpec(w http.ResponseWriter, r *http.Request) {
 					"type":        "apiKey",
 					"in":          "header",
 					"name":        "X-API-Key",
-					"description": "Argon2id API Key authentication token",
+					"description": "Bearer authentication token via X-API-Key header",
 				},
 				"BearerAuth": map[string]interface{}{
 					"type":         "http",
 					"scheme":       "bearer",
-					"bearerFormat": "APIKey",
-					"description":  "Argon2id API Key bearer token",
+					"bearerFormat": "Token",
+					"description":  "Bearer authentication token",
+				},
+				"CookieAuth": map[string]interface{}{
+					"type":        "apiKey",
+					"in":          "cookie",
+					"name":        sessionCookieName,
+					"description": "HttpOnly dashboard session cookie issued by POST /api/v1/auth/login",
 				},
 			},
 			"schemas": map[string]interface{}{

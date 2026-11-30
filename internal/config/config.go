@@ -22,6 +22,7 @@ import (
 	"net/netip"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 
@@ -107,6 +108,11 @@ func permuteArgs(fs *flag.FlagSet, args []string) {
 		}
 
 		option := strings.TrimLeft(arg, "-")
+		if idx := strings.IndexByte(option, '='); idx != -1 {
+			// Already `--flag=value` (single token).
+			flagArgs = append(flagArgs, arg)
+			continue
+		}
 
 		if flagsWithValues[option] {
 			if i+1 >= len(args) {
@@ -115,8 +121,10 @@ func permuteArgs(fs *flag.FlagSet, args []string) {
 			}
 
 			if strings.HasPrefix(args[i+1], "-") {
-				fmt.Printf("-%s option requires a value\n", option)
-				usage()
+				if _, numErr := strconv.ParseFloat(args[i+1], 64); numErr != nil {
+					fmt.Printf("-%s option requires a value\n", option)
+					usage()
+				}
 			}
 
 			flagArgs = append(flagArgs, arg, args[i+1])
@@ -194,9 +202,15 @@ type Config struct {
 	DNSHosts                   []string
 	ServiceName                string
 	HistoryLimit               uint
-	GenerateAPIKeyPath         string
-	APIKeyStore                string
-	APIKeyHash                 string
+	WebAuthToken               bool
+	PersistentToken            bool
+	WebAuthTokenFile           string
+	WebTLSCert                 string
+	WebTLSKey                  string
+	SessionTimeout             int
+	WebExportDir               string
+	WebCORSOrigin              string
+	AllowInsecureTrigger       bool
 	TriggerMode                bool
 	TriggerConcurrency         int
 	LegacyConsole              bool
@@ -319,9 +333,15 @@ type flagOptions struct {
 	uri                                *string
 	concurrency                        *uint
 	historyLimit                       *uint
-	generateAPIKey                     *string
-	apiKeyStore                        *string
-	apiKeyHash                         *string
+	webAuthToken                       *bool
+	persistentToken                    *bool
+	tokenFile                          *string
+	webTLSCert                         *string
+	webTLSKey                          *string
+	sessionTimeout                     *int
+	webExportDir                       *string
+	webCORSOrigin                      *string
+	allowInsecureTrigger               *bool
 	triggerMode                        *bool
 	listen                             *string
 	triggerConcurrency                 *int
@@ -430,12 +450,18 @@ func registerFlags(fs *flag.FlagSet) flagOptions {
 		startTLS:            fs.Bool("starttls", false, "Upgrade connection via STARTTLS (SMTP/IMAP/POP3)."),
 		dnsHost:             fs.String("dns-host", "", "Host(s) to query in DNS mode (comma-separated, e.g. google.com,cloudflare.com)."),
 		serviceName:         fs.String("service", "", "Service name / SID for Oracle database connections (e.g. ORCL, FREE, XE, ORCLPDB1)."),
-		historyLimit:        fs.Uint("history-limit", 1000000, "Maximum in-memory historical probe events retained (default: 1000000, max: 5000000)."),
-		generateAPIKey:      fs.String("generate-api-key", "", "Generate a 256-bit API key, compute Argon2id hash, and save to keystore file path."),
-		apiKeyStore:         fs.String("api-key-store", "", "Path to API key keystore file for Trigger mode authentication."),
-		apiKeyHash:          fs.String("api-key-hash", "", "Inline Argon2id hash string for Trigger mode authentication."),
-		triggerMode:         fs.Bool("trigger-mode", false, "Start in trigger-only mode without initial targets."),
-		listen:              fs.String("listen", "", "Listen address for web dashboard and REST API (e.g. 127.0.0.1:3000 or :3000)."),
+		historyLimit:         fs.Uint("history-limit", 1000000, "Maximum in-memory historical probe events retained (default: 1000000, max: 5000000)."),
+		webAuthToken:         fs.Bool("web-auth-token", false, "Enforce web authentication token (auto-generated in ~/.config/netping/token unless --token-file is set)."),
+		persistentToken:      fs.Bool("persistent-token", false, "Persist authentication token across restarts (requires --web-auth-token)."),
+		tokenFile:            fs.String("token-file", "", "Custom file path for the web authentication bearer token (requires --web-auth-token)."),
+		webTLSCert:           fs.String("web-tls-cert", "", "Path to server TLS certificate PEM file for web HTTPS (and optional metrics TLS)."),
+		webTLSKey:            fs.String("web-tls-key", "", "Path to server TLS private key PEM file for web HTTPS (and optional metrics TLS)."),
+		sessionTimeout:       fs.Int("session-timeout", 1800, "Web session idle timeout in seconds (default: 1800 [30m], 0 to disable)."),
+		webExportDir:         fs.String("web-export-dir", "", "Directory allowlist for host-side POST /api/v1/export writes (disabled if empty)."),
+		webCORSOrigin:        fs.String("web-cors-origin", "", "Comma-separated allowed CORS origin(s) for web responses (empty = same-origin only)."),
+		allowInsecureTrigger: fs.Bool("allow-insecure-trigger", false, "Allow non-loopback --trigger-mode listener without --web-auth-token."),
+		triggerMode:          fs.Bool("trigger-mode", false, "Start in trigger-only mode without initial targets."),
+		listen:               fs.String("listen", "", "Listen address for web dashboard and REST API (default: 127.0.0.1:3000)."),
 		triggerConcurrency:  fs.Int("trigger-concurrency", 100, "Maximum concurrent dynamic probe workers."),
 		legacyConsole:       fs.Bool("legacy-console", false, "Use CP437/ASCII fallback glyphs and square borders for legacy terminals (PuTTY, cmd.exe)."),
 		urlPrefix:           fs.String("url-prefix", "", "URL subpath prefix when running behind a reverse proxy (e.g. /probe)."),
@@ -494,14 +520,20 @@ func parseConfigFromParsed(fs *flag.FlagSet, opts flagOptions) (*Config, error) 
 	if *opts.useIPv4 && *opts.useIPv6 {
 		return nil, fmt.Errorf("only one IP version can be specified")
 	}
-
-	if *opts.generateAPIKey != "" {
-		return &Config{
-			GenerateAPIKeyPath: *opts.generateAPIKey,
-		}, nil
+	if *opts.persistentToken && !*opts.webAuthToken {
+		return nil, fmt.Errorf("--persistent-token requires --web-auth-token")
+	}
+	if *opts.tokenFile != "" && !*opts.webAuthToken {
+		return nil, fmt.Errorf("--token-file requires --web-auth-token")
+	}
+	if (*opts.webTLSCert != "" && *opts.webTLSKey == "") || (*opts.webTLSCert == "" && *opts.webTLSKey != "") {
+		return nil, fmt.Errorf("--web-tls-cert and --web-tls-key must both be specified")
+	}
+	if *opts.sessionTimeout < 0 {
+		return nil, fmt.Errorf("--session-timeout must be >= 0")
 	}
 
-	isTriggerMode := *opts.triggerMode || *opts.listen != "" || (*opts.apiKeyStore != "" && *opts.host == "" && *opts.uri == "" && *opts.port == "")
+	isTriggerMode := *opts.triggerMode || (*opts.listen != "" && *opts.host == "" && *opts.uri == "" && *opts.port == "")
 
 	serviceName := *opts.serviceName
 
@@ -686,8 +718,8 @@ func parseConfigFromParsed(fs *flag.FlagSet, opts flagOptions) (*Config, error) 
 	}
 
 	webAddr := *opts.listen
-	if webAddr == "" && isTriggerMode {
-		webAddr = ":3000"
+	if webAddr == "" && (*opts.enableWeb || isTriggerMode) {
+		webAddr = "127.0.0.1:3000"
 	}
 
 	isLegacyConsole := *opts.legacyConsole
@@ -745,9 +777,15 @@ func parseConfigFromParsed(fs *flag.FlagSet, opts flagOptions) (*Config, error) 
 		DNSHosts:                   dnsHosts,
 		ServiceName:                serviceName,
 		HistoryLimit:               *opts.historyLimit,
-		GenerateAPIKeyPath:         *opts.generateAPIKey,
-		APIKeyStore:                *opts.apiKeyStore,
-		APIKeyHash:                 *opts.apiKeyHash,
+		WebAuthToken:               *opts.webAuthToken,
+		PersistentToken:            *opts.persistentToken,
+		WebAuthTokenFile:           strings.TrimSpace(*opts.tokenFile),
+		WebTLSCert:                 strings.TrimSpace(*opts.webTLSCert),
+		WebTLSKey:                  strings.TrimSpace(*opts.webTLSKey),
+		SessionTimeout:             *opts.sessionTimeout,
+		WebExportDir:               strings.TrimSpace(*opts.webExportDir),
+		WebCORSOrigin:              strings.TrimSpace(*opts.webCORSOrigin),
+		AllowInsecureTrigger:       *opts.allowInsecureTrigger,
 		TriggerMode:                isTriggerMode,
 		TriggerConcurrency:         *opts.triggerConcurrency,
 		LegacyConsole:              isLegacyConsole,

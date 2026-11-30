@@ -260,3 +260,45 @@ func TestExportFormats_TTFBVerification(t *testing.T) {
 	require.NoError(t, err)
 	assert.InDelta(t, 5.10, fleetTTFB, 0.01)
 }
+
+func TestSaveFileAsync_AtomicAndFormulaSanitization(t *testing.T) {
+	tmpDir := t.TempDir()
+	outPath := filepath.Join(tmpDir, "nested", "export.json")
+	payload := []byte(`{"ok":true}`)
+
+	err := SaveFileAsync(outPath, payload)
+	require.NoError(t, err)
+
+	got, err := os.ReadFile(outPath)
+	require.NoError(t, err)
+	assert.Equal(t, payload, got)
+
+	entries, err := os.ReadDir(filepath.Dir(outPath))
+	require.NoError(t, err)
+	assert.Len(t, entries, 1, "no lingering temp export files")
+
+	// CSV formula injection sanitization
+	fleet := []FleetTarget{
+		{Target: "=cmd|'/C calc'!A0", Host: "=cmd", Port: 80, Protocol: "HTTP"},
+	}
+	history := []SingleProbeExportRecord{
+		{
+			Timestamp:   time.Now(),
+			Seq:         1,
+			Target:      "=cmd|'/C calc'!A0",
+			Protocol:    "HTTP",
+			IP:          "127.0.0.1",
+			IsSuccess:   false,
+			Diagnostics: "+1+1",
+			Error:       "@SUM(A1:A2)",
+		},
+	}
+	csvPath := filepath.Join(tmpDir, "safe_fleet.csv")
+	require.NoError(t, ExportMultiTarget(fleet, time.Now(), history, FormatCSV, csvPath))
+	csvBytes, err := os.ReadFile(csvPath)
+	require.NoError(t, err)
+	csvStr := string(csvBytes)
+	assert.Contains(t, csvStr, "'=cmd|'/C calc'!A0")
+	assert.Contains(t, csvStr, "'+1+1")
+	assert.Contains(t, csvStr, "'@SUM(A1:A2)")
+}

@@ -1478,7 +1478,9 @@ func TestLive_Web_REST_API_Full_E2E(t *testing.T) {
 	actualAddr := ln.Addr().String()
 	_ = ln.Close()
 
+	exportRoot := t.TempDir()
 	server := web.NewServer(actualAddr, st, broadcaster)
+	server.SetExportDir(exportRoot)
 	server.SetTargetsSupplier(func() []printers.FleetTarget {
 		return []printers.FleetTarget{
 			{Target: "api-e2e.example.com:443", Host: "api-e2e.example.com", Port: 443, Protocol: "HTTPS", Stats: st},
@@ -1615,10 +1617,9 @@ func TestLive_Web_REST_API_Full_E2E(t *testing.T) {
 		assert.Contains(t, string(bodyCSV), "2.50")
 	})
 
-	// 9. POST /api/v1/export (host file save)
+	// 9. POST /api/v1/export (host file save, sandboxed inside exportRoot)
 	t.Run("POST_Export_Host_Save", func(t *testing.T) {
-		tmpDir := t.TempDir()
-		outPath := filepath.Join(tmpDir, "e2e_live_export.json")
+		outPath := filepath.Join(exportRoot, "e2e_live_export.json")
 		reqBody := fmt.Sprintf(`{"format":"json","path":%q}`, outPath)
 
 		resp, err := client.Post(baseURL+"/api/v1/export", "application/json", strings.NewReader(reqBody))
@@ -1626,10 +1627,16 @@ func TestLive_Web_REST_API_Full_E2E(t *testing.T) {
 		defer func() { _ = resp.Body.Close() }()
 		assert.Equal(t, http.StatusOK, resp.StatusCode)
 
-		require.Eventually(t, func() bool {
-			info, err := os.Stat(outPath)
-			return err == nil && info.Size() > 0
-		}, 3*time.Second, 50*time.Millisecond)
+		info, err := os.Stat(outPath)
+		require.NoError(t, err)
+		assert.Greater(t, info.Size(), int64(0))
+
+		// Traversal outside exportRoot is rejected with 403 Forbidden
+		badReqBody := `{"format":"json","path":"../escape.json"}`
+		badResp, err := client.Post(baseURL+"/api/v1/export", "application/json", strings.NewReader(badReqBody))
+		require.NoError(t, err)
+		defer func() { _ = badResp.Body.Close() }()
+		assert.Equal(t, http.StatusForbidden, badResp.StatusCode)
 	})
 
 	// 10. POST /api/v1/reset

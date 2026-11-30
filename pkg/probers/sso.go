@@ -418,9 +418,63 @@ func (s *SSOing) parseOIDCDiagnostics(body []byte, client *http.Client, ctx cont
 	return strings.Join(parts, " │ ")
 }
 
+func isNonPublicHostOrIP(host string, ip netip.Addr) bool {
+	if ip.IsValid() {
+		return ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsUnspecified() || ip.IsMulticast()
+	}
+	trimmed := strings.Trim(strings.TrimSpace(host), "[]")
+	if strings.EqualFold(trimmed, "localhost") {
+		return true
+	}
+	if parsed, err := netip.ParseAddr(trimmed); err == nil {
+		return parsed.IsLoopback() || parsed.IsPrivate() || parsed.IsLinkLocalUnicast() || parsed.IsLinkLocalMulticast() || parsed.IsUnspecified() || parsed.IsMulticast()
+	}
+	return false
+}
+
+func validateJWKSURL(ctx context.Context, rawURL, probedHost string, probedIP netip.Addr) error {
+	u, err := url.Parse(strings.TrimSpace(rawURL))
+	if err != nil {
+		return err
+	}
+	scheme := strings.ToLower(u.Scheme)
+	if scheme != "https" && scheme != "http" {
+		return fmt.Errorf("disallowed JWKS URI scheme %q", u.Scheme)
+	}
+	jwksHost := strings.Trim(u.Hostname(), "[]")
+	if jwksHost == "" {
+		return fmt.Errorf("missing JWKS hostname")
+	}
+
+	// Only restrict private/loopback/link-local JWKS targets when the probed IdP itself is public,
+	// avoiding breakage of localhost mock tests and internal lab deployments while preventing cloud metadata/LAN SSRF.
+	if isNonPublicHostOrIP(probedHost, probedIP) {
+		return nil
+	}
+
+	if isNonPublicHostOrIP(jwksHost, netip.Addr{}) {
+		return fmt.Errorf("JWKS host %q resolves to non-public address", jwksHost)
+	}
+
+	ips, err := net.DefaultResolver.LookupNetIP(ctx, "ip", jwksHost)
+	if err != nil {
+		return err
+	}
+	for _, resolvedIP := range ips {
+		if isNonPublicHostOrIP("", resolvedIP) {
+			return fmt.Errorf("JWKS host %q resolves to non-public IP %s", jwksHost, resolvedIP)
+		}
+	}
+	return nil
+}
+
 func (s *SSOing) inspectJWKS(jwksURI string, client *http.Client, ctx context.Context) string {
 	jwksCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
 	defer cancel()
+
+	if err := validateJWKSURL(jwksCtx, jwksURI, s.hostname, s.ip); err != nil {
+		return ""
+	}
 
 	jwksReq, err := http.NewRequestWithContext(jwksCtx, http.MethodGet, jwksURI, nil)
 	if err != nil {

@@ -12,6 +12,7 @@ import (
 	"math/big"
 	"net/http"
 	"net/http/httptest"
+	"net/netip"
 	"net/url"
 	"strconv"
 	"testing"
@@ -474,4 +475,24 @@ func TestSSO_Factory_Integration(t *testing.T) {
 		Port:     443,
 	})
 	assert.IsType(t, &SSOing{}, pingerSSO)
+}
+
+func TestSSO_JWKS_SSRF_Validation(t *testing.T) {
+	ctx := context.Background()
+
+	// Public IdP target pointing JWKS to loopback/metadata/private targets or disallowed schemes must be rejected.
+	err := validateJWKSURL(ctx, "http://127.0.0.1:8080/.well-known/jwks.json", "idp.public.example", netip.MustParseAddr("93.184.216.34"))
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "non-public")
+
+	err = validateJWKSURL(ctx, "http://169.254.169.254/latest/meta-data/", "idp.public.example", netip.MustParseAddr("93.184.216.34"))
+	require.Error(t, err)
+
+	err = validateJWKSURL(ctx, "file:///etc/passwd", "idp.public.example", netip.MustParseAddr("93.184.216.34"))
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "disallowed JWKS URI scheme")
+
+	// Loopback IdP (e.g. local integration test) allows local JWKS endpoint while still enforcing scheme.
+	require.NoError(t, validateJWKSURL(ctx, "http://127.0.0.1:8080/jwks", "127.0.0.1", netip.MustParseAddr("127.0.0.1")))
+	require.Error(t, validateJWKSURL(ctx, "gopher://127.0.0.1:8080/jwks", "127.0.0.1", netip.MustParseAddr("127.0.0.1")))
 }

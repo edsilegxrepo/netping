@@ -2262,6 +2262,24 @@ func TestWSing_MockServer(t *testing.T) {
 		h.Write([]byte(key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"))
 		acceptKey := base64.StdEncoding.EncodeToString(h.Sum(nil))
 
+		if hj, ok := w.(http.Hijacker); ok {
+			conn, rw, err := hj.Hijack()
+			if err == nil {
+				defer func() { _ = conn.Close() }()
+				resp := "HTTP/1.1 101 Switching Protocols\r\n" +
+					"Upgrade: websocket\r\n" +
+					"Connection: Upgrade\r\n" +
+					"Sec-WebSocket-Accept: " + acceptKey + "\r\n\r\n"
+				_, _ = rw.WriteString(resp)
+				_ = rw.Flush()
+				pingBuf := make([]byte, 10)
+				if _, err := io.ReadFull(rw, pingBuf); err == nil {
+					_, _ = conn.Write([]byte{0x8a, 0x04, 'P', 'O', 'N', 'G'})
+				}
+				return
+			}
+		}
+
 		w.Header().Set("Upgrade", "websocket")
 		w.Header().Set("Connection", "Upgrade")
 		w.Header().Set("Sec-WebSocket-Accept", acceptKey)

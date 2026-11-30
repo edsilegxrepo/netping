@@ -448,13 +448,45 @@ func TestParseConfig_MultiTarget_URIs(t *testing.T) {
 	assert.True(t, cfg.ShowDiags)
 }
 
-func TestParseConfig_GenerateAPIKeyFlag(t *testing.T) {
-	fs := flag.NewFlagSet("keygen", flag.ContinueOnError)
+func TestParseConfig_WebAuthAndTLSFlags(t *testing.T) {
+	fs := flag.NewFlagSet("webauth", flag.ContinueOnError)
 	cfg, err := ParseConfig(fs, []string{
-		"--generate-api-key", "/tmp/keys.json",
+		"--host", "127.0.0.1",
+		"--port", "80",
+		"--web",
+		"--web-auth-token",
+		"--persistent-token",
+		"--token-file", "/tmp/netping-token",
+		"--web-tls-cert", "/tmp/cert.pem",
+		"--web-tls-key", "/tmp/key.pem",
+		"--session-timeout", "900",
+		"--web-export-dir", "/tmp/exports",
+		"--web-cors-origin", "https://dash.example.com",
 	})
 	assert.NoError(t, err)
-	assert.Equal(t, "/tmp/keys.json", cfg.GenerateAPIKeyPath)
+	assert.True(t, cfg.WebAuthToken)
+	assert.True(t, cfg.PersistentToken)
+	assert.Equal(t, "/tmp/netping-token", cfg.WebAuthTokenFile)
+	assert.Equal(t, "/tmp/cert.pem", cfg.WebTLSCert)
+	assert.Equal(t, "/tmp/key.pem", cfg.WebTLSKey)
+	assert.Equal(t, 900, cfg.SessionTimeout)
+	assert.Equal(t, "/tmp/exports", cfg.WebExportDir)
+	assert.Equal(t, "https://dash.example.com", cfg.WebCORSOrigin)
+
+	// Validation: --persistent-token without --web-auth-token fails.
+	fs2 := flag.NewFlagSet("badpersist", flag.ContinueOnError)
+	_, err = ParseConfig(fs2, []string{"--host", "127.0.0.1", "--port", "80", "--persistent-token"})
+	assert.Error(t, err)
+
+	// Validation: unpaired TLS cert/key fails.
+	fs3 := flag.NewFlagSet("badtls", flag.ContinueOnError)
+	_, err = ParseConfig(fs3, []string{"--host", "127.0.0.1", "--port", "80", "--web-tls-cert", "/tmp/cert.pem"})
+	assert.Error(t, err)
+
+	// Validation: negative session-timeout fails.
+	fs4 := flag.NewFlagSet("badtimeout", flag.ContinueOnError)
+	_, err = ParseConfig(fs4, []string{"--host", "127.0.0.1", "--port", "80", "--session-timeout", "-5"})
+	assert.Error(t, err)
 }
 
 func TestParseConfig_TriggerModeFlags(t *testing.T) {
@@ -462,13 +494,19 @@ func TestParseConfig_TriggerModeFlags(t *testing.T) {
 	cfg, err := ParseConfig(fs, []string{
 		"--trigger-mode",
 		"--listen", ":3000",
-		"--api-key-store", "C:/keys/keystore.json",
+		"--web-auth-token",
 		"--trigger-concurrency", "250",
 	})
 	assert.NoError(t, err)
 	assert.True(t, cfg.TriggerMode)
 	assert.Equal(t, ":3000", cfg.WebAddr)
-	assert.Equal(t, "C:/keys/keystore.json", cfg.APIKeyStore)
+	assert.True(t, cfg.WebAuthToken)
 	assert.Equal(t, 250, cfg.TriggerConcurrency)
 	assert.Empty(t, cfg.Targets)
+
+	// Default trigger listen address must be loopback (127.0.0.1:3000), not all interfaces (:3000).
+	fsDefault := flag.NewFlagSet("trigger-default", flag.ContinueOnError)
+	cfgDefault, err := ParseConfig(fsDefault, []string{"--trigger-mode"})
+	assert.NoError(t, err)
+	assert.Equal(t, "127.0.0.1:3000", cfgDefault.WebAddr)
 }

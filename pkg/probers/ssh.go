@@ -101,9 +101,11 @@ func (s *SSHing) Ping(ctx context.Context) ProbeResult {
 	_ = conn.SetDeadline(time.Now().Add(s.timeout))
 	reader := bufio.NewReader(conn)
 
-	// Read server identification banner (RFC 4253 Section 4.2 allows preliminary comment lines)
+	// Read server identification banner (RFC 4253 Section 4.2 allows preliminary comment lines, bounded cleanly).
+	const maxSSHCommentLines = 64
+	const maxSSHBannerLen = 4096
 	var serverBanner string
-	for {
+	for lineCount := 0; lineCount < maxSSHCommentLines; lineCount++ {
 		line, err := reader.ReadString('\n')
 		if err != nil {
 			return ProbeResult{
@@ -112,10 +114,24 @@ func (s *SSHing) Ping(ctx context.Context) ProbeResult {
 				Err:       fmt.Errorf("failed to read SSH server banner: %w", err),
 			}
 		}
+		if len(line) > maxSSHBannerLen {
+			return ProbeResult{
+				LocalAddr: conn.LocalAddr(),
+				RTT:       time.Since(start),
+				Err:       fmt.Errorf("SSH server banner line exceeds %d bytes", maxSSHBannerLen),
+			}
+		}
 		trimmed := strings.TrimSpace(line)
 		if strings.HasPrefix(trimmed, "SSH-") {
 			serverBanner = trimmed
 			break
+		}
+	}
+	if serverBanner == "" {
+		return ProbeResult{
+			LocalAddr: conn.LocalAddr(),
+			RTT:       time.Since(start),
+			Err:       fmt.Errorf("SSH server did not send version banner within %d lines", maxSSHCommentLines),
 		}
 	}
 

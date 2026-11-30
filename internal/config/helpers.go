@@ -385,18 +385,24 @@ PROTOCOL & PAYLOAD OPTIONS:
 DASHBOARD & WEB MONITORING:
   --dashboard                Open interactive live terminal TUI dashboard.
   --web                      Start embedded real-time web dashboard (default 127.0.0.1:3000).
-  --listen <addr>            Listen address for web dashboard & REST API (default: 127.0.0.1:3000, e.g. :3000).
+  --listen <addr>            Listen address for web dashboard & REST API (default: 127.0.0.1:3000).
   --url-prefix <path>        URL subpath prefix when running behind a reverse proxy (e.g. /probe).
-  --metrics-addr <addr>      Enable Prometheus metrics exporter on given address (e.g. :9100).
+  --web-auth-token           Enforce bearer token / browser cookie session auth (0400 token file).
+  --persistent-token         Persist generated auth token across restarts (requires --web-auth-token).
+  --token-file <path>        Custom path to read/write the bearer token file (requires --web-auth-token).
+  --web-tls-cert <path>      Path to TLS server certificate PEM file for HTTPS.
+  --web-tls-key <path>       Path to TLS server private key PEM file for HTTPS.
+  --session-timeout <sec>    Browser session idle timeout in seconds (default: 1800, 0 disables).
+  --web-export-dir <dir>     Directory allowlist for POST /api/v1/export host writes (disabled if unset).
+  --web-cors-origin <list>   Comma-separated allowed CORS origin(s) (default: same-origin only).
+  --metrics-addr <addr>      Enable Prometheus metrics exporter on given address (e.g. 127.0.0.1:9100).
   --history-limit <n>        Maximum in-memory historical probe events retained (default: 1000000, max: 5000000).
   --sparkline                Render live terminal latency sparklines.
 
 DYNAMIC TRIGGERING & REST API:
   --trigger-mode             Start in trigger-only mode without initial targets.
   --trigger-concurrency <n>  Maximum concurrent dynamic probe workers (default: 100).
-  --generate-api-key <path>  Generate a 256-bit API key, compute Argon2id hash, and save to keystore file.
-  --api-key-store <path>     Path to API key keystore file for Trigger mode authentication.
-  --api-key-hash <hash>      Inline Argon2id hash string for Trigger mode authentication.
+  --allow-insecure-trigger   Allow non-loopback --trigger-mode listener without --web-auth-token.
 
 OUTPUT & REPORTING:
   --output-format <format>   Export format: json, pretty_json, csv, tsv, sqlite, txt.

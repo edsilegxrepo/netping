@@ -22,10 +22,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"io"
 	"net"
 	"os"
-	"path/filepath"
 	"strings"
 	"time"
 
@@ -107,115 +105,167 @@ func buildPingerForTarget(tCfg config.TargetConfig, cfg config.Config, dialer *n
 	})
 }
 
-func main() {
-	// Mode 1: Detached internal asynchronous exporter process (avoids GC/disk I/O pauses in parent)
-	if len(os.Args) >= 3 && os.Args[1] == "--internal-async-save" {
-		filePath := filepath.Clean(os.Args[2])
-		dir := filepath.Dir(filePath)
-		if dir != "" && dir != "." {
-			// #nosec G301,G703 -- directory created for internal async save file
-			_ = os.MkdirAll(dir, 0o750)
-		}
-		data, err := io.ReadAll(os.Stdin)
-		if err != nil {
-			os.Exit(consts.ExitStorageError)
-		}
-		// #nosec G306,G703 -- writes internal async save file with restricted permissions
-		if err := os.WriteFile(filePath, data, 0o600); err != nil {
-			os.Exit(consts.ExitStorageError)
-		}
-		os.Exit(consts.ExitSuccess)
+type webServerRuntime struct {
+	server    *web.Server
+	authMode  string
+	tokenPath string
+	cleanup   func()
+}
+
+func configureAndStartWebServer(
+	ctx context.Context,
+	cfg config.Config,
+	webAddr string,
+	st *stats.Statistics,
+	broadcaster *web.Broadcaster,
+	targetsSupplier func() []printers.FleetTarget,
+) (webServerRuntime, error) {
+	if webAddr == "" {
+		webAddr = "127.0.0.1:3000"
+	}
+	webServer := web.NewServer(webAddr, st, broadcaster)
+	if cfg.URLPrefix != "" {
+		webServer.SetURLPrefix(cfg.URLPrefix)
+	}
+	if cfg.WebTLSCert != "" && cfg.WebTLSKey != "" {
+		webServer.SetTLS(cfg.WebTLSCert, cfg.WebTLSKey)
+	}
+	if cfg.SessionTimeout > 0 {
+		webServer.SetSessionIdleTimeout(time.Duration(cfg.SessionTimeout) * time.Second)
+	}
+	if cfg.WebExportDir != "" {
+		webServer.SetExportDir(cfg.WebExportDir)
+	}
+	if cfg.WebCORSOrigin != "" {
+		webServer.SetAllowedCORSOrigins(cfg.WebCORSOrigin)
+	}
+	webServer.SetAllowInsecureTrigger(cfg.AllowInsecureTrigger)
+
+	dynReg := engine.NewDynamicTargetRegistry()
+	dynamicEng := engine.NewDynamicEngine(broadcaster, dynReg, cfg.TriggerConcurrency)
+	webServer.SetDynamicExecutor(dynamicEng)
+	webServer.SetDynamicFleetManager(dynReg)
+	if targetsSupplier != nil {
+		webServer.SetTargetsSupplier(targetsSupplier)
+	} else if cfg.TriggerMode {
+		webServer.SetTargetsSupplier(dynReg.GetFleetTargets)
 	}
 
+	rt := webServerRuntime{
+		server:   webServer,
+		authMode: "Public (Loopback Only / Unauthenticated)",
+		cleanup:  func() {},
+	}
+
+	envToken := strings.TrimSpace(os.Getenv("NETPING_WEB_AUTH_TOKEN"))
+	switch {
+	case envToken != "":
+		if err := webServer.EnableAuthWithToken(envToken); err != nil {
+			return rt, fmt.Errorf("invalid NETPING_WEB_AUTH_TOKEN: %w", err)
+		}
+		rt.authMode = "Token Required (NETPING_WEB_AUTH_TOKEN)"
+	case cfg.WebAuthToken:
+		if cfg.PersistentToken {
+			if existing, err := auth.ReadSecureTokenFile(cfg.WebAuthTokenFile); err == nil && existing != "" {
+				if err := webServer.EnableAuthWithToken(existing); err != nil {
+					return rt, fmt.Errorf("invalid persistent token in %q: %w", cfg.WebAuthTokenFile, err)
+				}
+				tokenPath := cfg.WebAuthTokenFile
+				if tokenPath == "" {
+					tokenPath = auth.DefaultAuthTokenPath()
+				}
+				rt.tokenPath = tokenPath
+				rt.authMode = "Token Required (Persistent)"
+				break
+			}
+		}
+		token, err := webServer.EnableAuth()
+		if err != nil {
+			return rt, fmt.Errorf("failed generating web auth token: %w", err)
+		}
+		writtenPath, err := auth.WriteSecureTokenFile(cfg.WebAuthTokenFile, token)
+		if err != nil {
+			return rt, fmt.Errorf("failed writing secure web auth token file: %w", err)
+		}
+		rt.tokenPath = writtenPath
+		if cfg.PersistentToken {
+			rt.authMode = "Token Required (Persistent)"
+		} else {
+			rt.authMode = "Token Required (Ephemeral)"
+			rt.cleanup = func() {
+				auth.RemoveSecureTokenFile(writtenPath)
+			}
+		}
+	}
+
+	if err := webServer.Start(ctx); err != nil {
+		rt.cleanup()
+		return rt, err
+	}
+	return rt, nil
+}
+
+func main() {
+	os.Exit(run())
+}
+
+func run() int {
 	// Parse command line flags, environment variables, and target endpoints
 	cfg := config.ProcessUserInput()
 
-	// Mode 2: API Key Generation (--generate-api-key <storePath>)
-	if cfg.GenerateAPIKeyPath != "" {
-		rawKey, hashStr, err := auth.GenerateAPIKey()
-		if err != nil {
-			fmt.Fprintf(os.Stderr, "Error generating API key: %v\n", err)
-			os.Exit(consts.ExitGeneralError)
-		}
-		if err := auth.SaveKeyToStorePath(cfg.GenerateAPIKeyPath, rawKey, hashStr); err != nil {
-			fmt.Fprintf(os.Stderr, "Error saving API key to %q: %v\n", cfg.GenerateAPIKeyPath, err)
-			os.Exit(consts.ExitStorageError)
-		}
-		fmt.Printf("\n\033[1;32m✓\033[0m \033[1mAPI Key generated successfully!\033[0m\n\n")
-		fmt.Printf("  \033[1;33mAPI Key (Save now - cannot be recovered):\033[0m\n")
-		fmt.Printf("  \033[1;36m%s\033[0m\n\n", rawKey)
-		fmt.Printf("  \033[1;30mArgon2id Hash saved to:\033[0m %s\n\n", cfg.GenerateAPIKeyPath)
-		os.Exit(consts.ExitSuccess)
-	}
-
-	// Mode 3: Trigger Listener Daemon (--trigger-mode with zero initial targets)
+	// Mode 1: Trigger Listener Daemon (--trigger-mode with zero initial targets)
 	if cfg.TriggerMode && len(cfg.TargetConfigs) == 0 {
-		var validator auth.KeyValidator
-		if cfg.APIKeyStore != "" || cfg.APIKeyHash != "" {
-			ks, err := auth.NewKeystore(cfg.APIKeyStore, cfg.APIKeyHash)
-			if err != nil {
-				fmt.Fprintf(os.Stderr, "Error initializing keystore: %v\n", err)
-				os.Exit(consts.ExitUsageError)
-			}
-			validator = ks
-		}
-
 		broadcaster := web.NewBroadcaster()
 		if cfg.HistoryLimit > 0 {
 			broadcaster.SetMaxHistory(int(cfg.HistoryLimit))
 		}
 
-		registry := engine.NewDynamicTargetRegistry()
-		dynamicEng := engine.NewDynamicEngine(broadcaster, registry, cfg.TriggerConcurrency)
-
 		webAddr := cfg.WebAddr
 		if webAddr == "" {
-			webAddr = ":3000"
+			webAddr = "127.0.0.1:3000"
 		}
-
-		webServer := web.NewServer(webAddr, nil, broadcaster)
-		if cfg.URLPrefix != "" {
-			webServer.SetURLPrefix(cfg.URLPrefix)
-		}
-		webServer.SetTargetsSupplier(registry.GetFleetTargets)
-		if validator != nil {
-			webServer.SetKeyValidator(validator)
-		}
-		webServer.SetDynamicExecutor(dynamicEng)
-		webServer.SetDynamicFleetManager(registry)
 
 		probeCtx, cancel := app.SetupSignalHandler(context.Background())
 		defer cancel()
 
-		if err := webServer.Start(probeCtx); err != nil {
+		webRT, err := configureAndStartWebServer(probeCtx, cfg, webAddr, nil, broadcaster, nil)
+		if err != nil {
 			fmt.Fprintf(os.Stderr, "Error starting trigger listener: %v\n", err)
-			os.Exit(consts.ExitGeneralError)
+			return consts.ExitGeneralError
 		}
+		defer webRT.cleanup()
 
-		authStatus := "Argon2id Key Required"
-		if validator == nil {
-			authStatus = "Public (No Key Set)"
+		scheme := "http"
+		if cfg.WebTLSCert != "" && cfg.WebTLSKey != "" {
+			scheme = "https"
+		}
+		listenDisplay := webRT.server.Addr()
+		if listenDisplay == "" {
+			listenDisplay = webAddr
 		}
 
 		fmt.Printf("╔════════════════════════════════════════════════════════════════╗\n")
 		fmt.Printf("║  \033[1;36mNETPING TRIGGER MODE LISTENER\033[0m                                 ║\n")
 		fmt.Printf("╠════════════════════════════════════════════════════════════════╣\n")
-		fmt.Printf("║  \033[1mWeb Dashboard / Stream:\033[0m http://%-36s ║\n", webAddr)
+		fmt.Printf("║  \033[1mWeb Dashboard / Stream:\033[0m %s://%-35s ║\n", scheme, listenDisplay)
 		fmt.Printf("║  \033[1mTrigger REST Endpoint:\033[0m  POST /api/v1/trigger                  ║\n")
-		fmt.Printf("║  \033[1mAuthentication:\033[0m         %-36s ║\n", authStatus)
+		fmt.Printf("║  \033[1mAuthentication:\033[0m         %-36s ║\n", webRT.authMode)
+		if webRT.tokenPath != "" {
+			fmt.Printf("║  \033[1mAuth Token File:\033[0m        %-36s ║\n", webRT.tokenPath)
+		}
 		fmt.Printf("║  \033[1mMax Concurrency:\033[0m        %-36s ║\n", fmt.Sprintf("%d workers", cfg.TriggerConcurrency))
 		fmt.Printf("╚════════════════════════════════════════════════════════════════╝\n")
 		fmt.Printf("Waiting for dynamic probe triggers (Press Ctrl+C to stop)...\n")
 
 		<-probeCtx.Done()
 		fmt.Println("\nTrigger listener gracefully shut down.")
-		os.Exit(consts.ExitSuccess)
+		return consts.ExitSuccess
 	}
 
 	printer, err := printers.NewPrinter(cfg.PrinterConfig)
 	if err != nil {
 		fmt.Printf("Failed to create printer: %s\n", err)
-		os.Exit(consts.ExitStorageError)
+		return consts.ExitStorageError
 	}
 	defer func() {
 		if c, ok := printer.(interface{ Done() }); ok {
@@ -226,7 +276,7 @@ func main() {
 	probeCtx, cancel := app.SetupSignalHandler(context.Background())
 	defer cancel()
 
-	// Mode 4: Layer-4 Hop-by-Hop Traceroute Discovery (--traceroute)
+	// Mode 2: Layer-4 Hop-by-Hop Traceroute Discovery (--traceroute)
 	if cfg.TracerouteMode {
 		for i, tCfg := range cfg.TargetConfigs {
 			if i > 0 {
@@ -263,7 +313,10 @@ func main() {
 				fmt.Printf("traceroute error: %v\n", err)
 			}
 		}
-		return
+		if probeCtx.Err() == context.Canceled {
+			return consts.ExitInterrupted
+		}
+		return consts.ExitSuccess
 	}
 
 	var dialer *net.Dialer
@@ -328,23 +381,14 @@ func main() {
 				}
 				return fleet
 			}
-			webServer := web.NewServer(webAddr, nil, broadcaster)
-			if cfg.URLPrefix != "" {
-				webServer.SetURLPrefix(cfg.URLPrefix)
-			}
-			webServer.SetTargetsSupplier(fleetSupplier)
-			if cfg.APIKeyStore != "" || cfg.APIKeyHash != "" {
-				if ks, err := auth.NewKeystore(cfg.APIKeyStore, cfg.APIKeyHash); err == nil {
-					webServer.SetKeyValidator(ks)
-				}
-			}
-			dynReg := engine.NewDynamicTargetRegistry()
-			dynamicEng := engine.NewDynamicEngine(broadcaster, dynReg, cfg.TriggerConcurrency)
-			webServer.SetDynamicExecutor(dynamicEng)
-			webServer.SetDynamicFleetManager(dynReg)
-
-			if err := webServer.Start(probeCtx); err != nil {
+			webRT, err := configureAndStartWebServer(probeCtx, cfg, webAddr, nil, broadcaster, fleetSupplier)
+			if err != nil {
 				fmt.Fprintf(os.Stderr, "Error starting web server: %v\n", err)
+				return consts.ExitGeneralError
+			}
+			defer webRT.cleanup()
+			if webRT.tokenPath != "" {
+				fmt.Fprintf(os.Stderr, "Web dashboard authentication enabled (token file: %s)\n", webRT.tokenPath)
 			}
 		}
 
@@ -442,7 +486,7 @@ func main() {
 			for _, w := range workers {
 				statsList = append(statsList, w.Stats)
 			}
-			metrics.StartMultiMetricsServer(probeCtx, cfg.MetricsAddr, statsList)
+			metrics.StartMultiMetricsServerTLS(probeCtx, cfg.MetricsAddr, cfg.WebTLSCert, cfg.WebTLSKey, statsList)
 		}
 
 		multiProber := probers.NewMultiProber(workers, probers.MultiProberOptions{
@@ -480,7 +524,7 @@ func main() {
 		}
 
 		if probeCtx.Err() == context.Canceled {
-			os.Exit(consts.ExitInterrupted)
+			return consts.ExitInterrupted
 		}
 		var totalSucc, totalFail uint
 		for _, w := range workers {
@@ -490,11 +534,11 @@ func main() {
 			w.Stats.Mu.RUnlock()
 		}
 		if totalSucc == 0 && totalFail > 0 {
-			os.Exit(consts.ExitTargetUnreachable)
+			return consts.ExitTargetUnreachable
 		} else if totalFail > 0 {
-			os.Exit(consts.ExitPartialPacketLoss)
+			return consts.ExitPartialPacketLoss
 		}
-		return
+		return consts.ExitSuccess
 	}
 
 	// Mode 6: Single-Target Probing (standard mode)
@@ -534,22 +578,14 @@ func main() {
 		if cfg.HistoryLimit > 0 {
 			broadcaster.SetMaxHistory(int(cfg.HistoryLimit))
 		}
-		webServer := web.NewServer(webAddr, stat, broadcaster)
-		if cfg.URLPrefix != "" {
-			webServer.SetURLPrefix(cfg.URLPrefix)
-		}
-		if cfg.APIKeyStore != "" || cfg.APIKeyHash != "" {
-			if ks, err := auth.NewKeystore(cfg.APIKeyStore, cfg.APIKeyHash); err == nil {
-				webServer.SetKeyValidator(ks)
-			}
-		}
-		dynReg := engine.NewDynamicTargetRegistry()
-		dynamicEng := engine.NewDynamicEngine(broadcaster, dynReg, cfg.TriggerConcurrency)
-		webServer.SetDynamicExecutor(dynamicEng)
-		webServer.SetDynamicFleetManager(dynReg)
-
-		if err := webServer.Start(probeCtx); err != nil {
+		webRT, err := configureAndStartWebServer(probeCtx, cfg, webAddr, stat, broadcaster, nil)
+		if err != nil {
 			fmt.Fprintf(os.Stderr, "Error starting web server: %v\n", err)
+			return consts.ExitGeneralError
+		}
+		defer webRT.cleanup()
+		if webRT.tokenPath != "" {
+			fmt.Fprintf(os.Stderr, "Web dashboard authentication enabled (token file: %s)\n", webRT.tokenPath)
 		}
 
 		onProbe = func(res probers.ProbeResult, s *stats.Statistics) {
@@ -617,7 +653,7 @@ func main() {
 	})
 
 	if cfg.MetricsAddr != "" {
-		metrics.StartMetricsServer(probeCtx, cfg.MetricsAddr, prober.Statistics)
+		metrics.StartMetricsServerTLS(probeCtx, cfg.MetricsAddr, cfg.WebTLSCert, cfg.WebTLSKey, prober.Statistics)
 	}
 
 	if isForegroundTerminal() && !cfg.ShowDashboard {
@@ -635,10 +671,11 @@ func main() {
 	}
 
 	if probeCtx.Err() == context.Canceled {
-		os.Exit(consts.ExitInterrupted)
+		return consts.ExitInterrupted
 	} else if resStats.TotalSuccessfulProbes == 0 && resStats.TotalUnsuccessfulProbes > 0 {
-		os.Exit(consts.ExitTargetUnreachable)
+		return consts.ExitTargetUnreachable
 	} else if resStats.TotalUnsuccessfulProbes > 0 {
-		os.Exit(consts.ExitPartialPacketLoss)
+		return consts.ExitPartialPacketLoss
 	}
+	return consts.ExitSuccess
 }

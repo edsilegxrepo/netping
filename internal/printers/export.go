@@ -9,7 +9,6 @@ import (
 	"fmt"
 	"io"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"regexp"
 	"strings"
@@ -17,6 +16,7 @@ import (
 
 	"github.com/charmbracelet/x/ansi"
 	"github.com/edsilegx/netping/pkg/stats"
+	"github.com/edsilegx/netping/pkg/utils"
 	_ "modernc.org/sqlite"
 )
 
@@ -157,24 +157,107 @@ func GenerateDefaultExportPath(isFleet bool, format ExportFormat) string {
 	return fmt.Sprintf("./%s%s%s", prefix, ts, ext)
 }
 
-// SaveFileAsync saves data to disk asynchronously in an isolated background process on Windows.
+func safeCSVCell(s string) string {
+	return utils.SanitizeCSVField(sanitizeExportField(s))
+}
+
+func safeCSVRow(row []string) []string {
+	out := make([]string, len(row))
+	for i, cell := range row {
+		out[i] = utils.SanitizeCSVField(cell)
+	}
+	return out
+}
+
+// SaveFileAsync atomically persists data to disk using temp-file sync and rename (preventing truncation or POSIX zombie processes).
 func SaveFileAsync(filePath string, data []byte) error {
 	cleanPath := filepath.Clean(filePath)
-	exe, err := os.Executable()
-	if err != nil || strings.HasSuffix(exe, ".test") || strings.HasSuffix(exe, ".test.exe") {
-		dir := filepath.Dir(cleanPath)
-		if dir != "" && dir != "." {
-			_ = os.MkdirAll(dir, 0o750)
+	dir := filepath.Dir(cleanPath)
+	if dir != "" && dir != "." {
+		if err := os.MkdirAll(dir, 0o750); err != nil {
+			return fmt.Errorf("creating export directory %s: %w", dir, err)
 		}
-		return os.WriteFile(cleanPath, data, 0o600)
+	} else {
+		dir = "."
 	}
 
-	// #nosec G204 -- invokes self-executable for isolated background disk write
-	// nosemgrep: go.lang.security.audit.dangerous-exec-command.dangerous-exec-command -- self-executable path from os.Executable() used for background save
-	cmd := exec.Command(exe, "--internal-async-save", cleanPath)
-	cmd.Stdin = bytes.NewReader(data)
-	setDetachedProcess(cmd)
-	return cmd.Start()
+	tmp, err := os.CreateTemp(dir, ".netping_export_*.tmp")
+	if err != nil {
+		return fmt.Errorf("creating temp export file: %w", err)
+	}
+	tmpName := tmp.Name()
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = os.Remove(tmpName)
+		}
+	}()
+
+	if _, err := tmp.Write(data); err != nil {
+		_ = tmp.Close()
+		return fmt.Errorf("writing export data: %w", err)
+	}
+	if err := tmp.Sync(); err != nil {
+		_ = tmp.Close()
+		return fmt.Errorf("syncing export file: %w", err)
+	}
+	if err := tmp.Chmod(0o600); err != nil {
+		_ = tmp.Close()
+		return fmt.Errorf("setting export permissions: %w", err)
+	}
+	if err := tmp.Close(); err != nil {
+		return fmt.Errorf("closing temp export file: %w", err)
+	}
+	if err := os.Rename(tmpName, cleanPath); err != nil {
+		return fmt.Errorf("finalizing export file %s: %w", cleanPath, err)
+	}
+	cleanup = false
+	return nil
+}
+
+func writeSQLiteAtomically(filePath string, populate func(db *sql.DB) error) error {
+	cleanPath := filepath.Clean(filePath)
+	dir := filepath.Dir(cleanPath)
+	if dir != "" && dir != "." {
+		if err := os.MkdirAll(dir, 0o750); err != nil {
+			return fmt.Errorf("creating sqlite directory %s: %w", dir, err)
+		}
+	} else {
+		dir = "."
+	}
+
+	tmp, err := os.CreateTemp(dir, ".netping_sqlite_*.db")
+	if err != nil {
+		return fmt.Errorf("creating temp sqlite database: %w", err)
+	}
+	tmpName := tmp.Name()
+	_ = tmp.Close()
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = os.Remove(tmpName)
+		}
+	}()
+
+	db, err := sql.Open("sqlite", tmpName)
+	if err != nil {
+		return err
+	}
+	if err := populate(db); err != nil {
+		_ = db.Close()
+		return err
+	}
+	if err := db.Close(); err != nil {
+		return fmt.Errorf("closing sqlite export: %w", err)
+	}
+	if err := os.Chmod(tmpName, 0o600); err != nil {
+		return fmt.Errorf("setting sqlite file permissions: %w", err)
+	}
+	if err := os.Rename(tmpName, cleanPath); err != nil {
+		return fmt.Errorf("finalizing sqlite database %s: %w", cleanPath, err)
+	}
+	cleanup = false
+	return nil
 }
 
 // ExportSingleTarget exports single-target probe metrics and history to file, sanitizing all ANSI and box-drawing characters.
@@ -215,74 +298,75 @@ func exportSingleTargetSQLite(target string, port uint16, protocol string, st *s
 		ipStr = sanitizeExportField(snap.IP)
 	}
 
-	_ = os.Remove(filePath)
-	db, err := sql.Open("sqlite", filePath)
-	if err != nil {
-		return err
-	}
-	defer func() { _ = db.Close() }()
-
-	_, _ = db.Exec("PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL;")
-
-	createTable := `
-	CREATE TABLE summary (
-		target TEXT,
-		port INTEGER,
-		protocol TEXT,
-		ip TEXT,
-		total_probes INTEGER,
-		successful_probes INTEGER,
-		failed_probes INTEGER,
-		loss_percent REAL,
-		min_rtt_ms REAL,
-		avg_rtt_ms REAL,
-		max_rtt_ms REAL,
-		duration TEXT,
-		exported_at TEXT
-	);
-	CREATE TABLE probes (
-		timestamp TEXT,
-		seq INTEGER,
-		target TEXT,
-		port INTEGER,
-		protocol TEXT,
-		ip TEXT,
-		is_success INTEGER,
-		rtt_ms REAL,
-		dns_ms REAL,
-		tcp_ms REAL,
-		tls_ms REAL,
-		ttfb_ms REAL,
-		http_status INTEGER,
-		diagnostics TEXT,
-		error TEXT
-	);`
-	if _, err := db.Exec(createTable); err != nil {
-		return err
-	}
-
-	_, _ = db.Exec(`INSERT INTO summary VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-		cleanTarget, port, cleanProtocol, ipStr, total, succ, fail, loss, rttRes.Min, rttRes.Average, rttRes.Max, duration, time.Now().Format(time.RFC3339))
-
-	tx, err := db.Begin()
-	if err != nil {
-		return err
-	}
-	defer func() { _ = tx.Rollback() }()
-	stmt, err := tx.Prepare(`INSERT INTO probes VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
-	if err != nil {
-		return err
-	}
-	defer func() { _ = stmt.Close() }()
-
-	for _, p := range history {
-		isSucc := 0
-		if p.IsSuccess {
-			isSucc = 1
+	return writeSQLiteAtomically(filePath, func(db *sql.DB) error {
+		if _, err := db.Exec("PRAGMA synchronous = NORMAL;"); err != nil {
+			return err
 		}
-		_, _ = stmt.Exec(p.Timestamp.Format(time.RFC3339), p.Seq, cleanTarget, port, cleanProtocol, p.IP, isSucc, p.RTTMs, p.DNSTimeMs, p.TCPTimeMs, p.TLSTimeMs, p.TTFBMs, p.HTTPStatus, sanitizeExportField(p.Diagnostics), sanitizeExportField(p.Error))
-	}
-	return tx.Commit()
+
+		createTable := `
+		CREATE TABLE summary (
+			target TEXT,
+			port INTEGER,
+			protocol TEXT,
+			ip TEXT,
+			total_probes INTEGER,
+			successful_probes INTEGER,
+			failed_probes INTEGER,
+			loss_percent REAL,
+			min_rtt_ms REAL,
+			avg_rtt_ms REAL,
+			max_rtt_ms REAL,
+			duration TEXT,
+			exported_at TEXT
+		);
+		CREATE TABLE probes (
+			timestamp TEXT,
+			seq INTEGER,
+			target TEXT,
+			port INTEGER,
+			protocol TEXT,
+			ip TEXT,
+			is_success INTEGER,
+			rtt_ms REAL,
+			dns_ms REAL,
+			tcp_ms REAL,
+			tls_ms REAL,
+			ttfb_ms REAL,
+			http_status INTEGER,
+			diagnostics TEXT,
+			error TEXT
+		);`
+		if _, err := db.Exec(createTable); err != nil {
+			return err
+		}
+
+		if _, err := db.Exec(`INSERT INTO summary VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+			cleanTarget, port, cleanProtocol, ipStr, total, succ, fail, loss, rttRes.Min, rttRes.Average, rttRes.Max, duration, time.Now().Format(time.RFC3339)); err != nil {
+			return err
+		}
+
+		tx, err := db.Begin()
+		if err != nil {
+			return err
+		}
+		defer func() { _ = tx.Rollback() }()
+		stmt, err := tx.Prepare(`INSERT INTO probes VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+		if err != nil {
+			return err
+		}
+		defer func() { _ = stmt.Close() }()
+
+		for _, p := range history {
+			isSucc := 0
+			if p.IsSuccess {
+				isSucc = 1
+			}
+			if _, err := stmt.Exec(p.Timestamp.Format(time.RFC3339), p.Seq, cleanTarget, port, cleanProtocol, p.IP, isSucc, p.RTTMs, p.DNSTimeMs, p.TCPTimeMs, p.TLSTimeMs, p.TTFBMs, p.HTTPStatus, sanitizeExportField(p.Diagnostics), sanitizeExportField(p.Error)); err != nil {
+				return err
+			}
+		}
+		return tx.Commit()
+	})
 }
 
 // ExportSingleTargetToWriter streams single-target probe metrics and history directly to an io.Writer.
@@ -352,7 +436,7 @@ func ExportSingleTargetToWriter(w io.Writer, target string, port uint16, protoco
 			if !p.IsSuccess {
 				status = "FAILED"
 			}
-			_ = cw.Write([]string{
+			if err := cw.Write(safeCSVRow([]string{
 				p.Timestamp.Format(time.RFC3339),
 				fmt.Sprintf("%d", p.Seq),
 				cleanTarget,
@@ -366,9 +450,11 @@ func ExportSingleTargetToWriter(w io.Writer, target string, port uint16, protoco
 				fmt.Sprintf("%.2f", p.TLSTimeMs),
 				fmt.Sprintf("%.2f", p.TTFBMs),
 				fmt.Sprintf("%d", p.HTTPStatus),
-				p.Diagnostics,
-				p.Error,
-			})
+				safeCSVCell(p.Diagnostics),
+				safeCSVCell(p.Error),
+			})); err != nil {
+				return err
+			}
 		}
 		cw.Flush()
 		return cw.Error()
@@ -476,16 +562,8 @@ func exportMultiTargetSQLite(targets []FleetTarget, startTime time.Time, history
 		})
 	}
 
-	_ = os.Remove(filePath)
-	db, err := sql.Open("sqlite", filePath)
-	if err != nil {
-		return err
-	}
-	defer func() { _ = db.Close() }()
-
-	_, _ = db.Exec("PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL;")
-
-	createTable := `
+	return writeSQLiteAtomically(filePath, func(db *sql.DB) error {
+		createTable := `
 	CREATE TABLE fleet_summary (
 		target TEXT,
 		protocol TEXT,
@@ -515,38 +593,44 @@ func exportMultiTargetSQLite(targets []FleetTarget, startTime time.Time, history
 		diagnostics TEXT,
 		error TEXT
 	);`
-	if _, err := db.Exec(createTable); err != nil {
-		return err
-	}
+		if _, err := db.Exec(createTable); err != nil {
+			return err
+		}
 
-	tx, err := db.Begin()
-	if err != nil {
-		return err
-	}
-	defer func() { _ = tx.Rollback() }()
-	stmt, err := tx.Prepare(`INSERT INTO fleet_summary VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
-	if err != nil {
-		return err
-	}
-	defer func() { _ = stmt.Close() }()
+		tx, err := db.Begin()
+		if err != nil {
+			return err
+		}
+		defer func() { _ = tx.Rollback() }()
+		stmt, err := tx.Prepare(`INSERT INTO fleet_summary VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+		if err != nil {
+			return err
+		}
+		defer func() { _ = stmt.Close() }()
 
-	elapsed := time.Since(startTime).Round(time.Second).String()
-	for _, s := range summaries {
-		_, _ = stmt.Exec(s.Target, s.Protocol, s.IP, s.Sent, s.Recv, s.LossPercent, s.LastRTTMs, s.AvgRTTMs, s.MaxRTTMs, elapsed, time.Now().Format(time.RFC3339))
-	}
+		elapsed := time.Since(startTime).Round(time.Second).String()
+		for _, s := range summaries {
+			if _, err := stmt.Exec(s.Target, s.Protocol, s.IP, s.Sent, s.Recv, s.LossPercent, s.LastRTTMs, s.AvgRTTMs, s.MaxRTTMs, elapsed, time.Now().Format(time.RFC3339)); err != nil {
+				return err
+			}
+		}
 
-	probeStmt, err := tx.Prepare(`INSERT INTO probes VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
-	if err == nil {
+		probeStmt, err := tx.Prepare(`INSERT INTO probes VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+		if err != nil {
+			return err
+		}
 		defer func() { _ = probeStmt.Close() }()
 		for _, p := range history {
 			isSucc := 0
 			if p.IsSuccess {
 				isSucc = 1
 			}
-			_, _ = probeStmt.Exec(p.Timestamp.Format(time.RFC3339), p.Seq, sanitizeExportField(p.Target), sanitizeExportField(p.Protocol), sanitizeExportField(p.IP), isSucc, p.RTTMs, p.DNSTimeMs, p.TCPTimeMs, p.TLSTimeMs, p.TTFBMs, p.HTTPStatus, sanitizeExportField(p.Diagnostics), sanitizeExportField(p.Error))
+			if _, err := probeStmt.Exec(p.Timestamp.Format(time.RFC3339), p.Seq, sanitizeExportField(p.Target), sanitizeExportField(p.Protocol), sanitizeExportField(p.IP), isSucc, p.RTTMs, p.DNSTimeMs, p.TCPTimeMs, p.TLSTimeMs, p.TTFBMs, p.HTTPStatus, sanitizeExportField(p.Diagnostics), sanitizeExportField(p.Error)); err != nil {
+				return err
+			}
 		}
-	}
-	return tx.Commit()
+		return tx.Commit()
+	})
 }
 
 // ExportMultiTargetToWriter streams multi-target fleet metrics and structured probe events directly to an io.Writer.
@@ -619,37 +703,49 @@ func ExportMultiTargetToWriter(w io.Writer, targets []FleetTarget, startTime tim
 		cw.Comma = delimiter
 		defer cw.Flush()
 
-		_ = cw.Write([]string{"# FLEET TARGET SUMMARY"})
-		_ = cw.Write([]string{"Target", "Protocol", "IP", "Sent", "Recv", "LossPercent", "LastRTTMs", "AvgRTTMs", "MaxRTTMs"})
+		if err := cw.Write([]string{"# FLEET TARGET SUMMARY"}); err != nil {
+			return err
+		}
+		if err := cw.Write([]string{"Target", "Protocol", "IP", "Sent", "Recv", "LossPercent", "LastRTTMs", "AvgRTTMs", "MaxRTTMs"}); err != nil {
+			return err
+		}
 		for _, s := range summaries {
-			_ = cw.Write([]string{
-				s.Target,
-				s.Protocol,
-				s.IP,
+			if err := cw.Write(safeCSVRow([]string{
+				safeCSVCell(s.Target),
+				safeCSVCell(s.Protocol),
+				safeCSVCell(s.IP),
 				fmt.Sprintf("%d", s.Sent),
 				fmt.Sprintf("%d", s.Recv),
 				fmt.Sprintf("%.1f", s.LossPercent),
 				fmt.Sprintf("%.2f", s.LastRTTMs),
 				fmt.Sprintf("%.2f", s.AvgRTTMs),
 				fmt.Sprintf("%.2f", s.MaxRTTMs),
-			})
+			})); err != nil {
+				return err
+			}
 		}
 
 		if len(history) > 0 {
-			_ = cw.Write([]string{})
-			_ = cw.Write([]string{"# PROBE EVENTS"})
-			_ = cw.Write([]string{"Timestamp", "Seq", "Target", "Protocol", "IP", "Status", "RTT_ms", "DNS_ms", "TCP_ms", "TLS_ms", "TTFB_ms", "HTTP_Status", "Diagnostics", "Error"})
+			if err := cw.Write([]string{}); err != nil {
+				return err
+			}
+			if err := cw.Write([]string{"# PROBE EVENTS"}); err != nil {
+				return err
+			}
+			if err := cw.Write([]string{"Timestamp", "Seq", "Target", "Protocol", "IP", "Status", "RTT_ms", "DNS_ms", "TCP_ms", "TLS_ms", "TTFB_ms", "HTTP_Status", "Diagnostics", "Error"}); err != nil {
+				return err
+			}
 			for _, p := range history {
 				status := "SUCCESS"
 				if !p.IsSuccess {
 					status = "FAILED"
 				}
-				_ = cw.Write([]string{
+				if err := cw.Write(safeCSVRow([]string{
 					p.Timestamp.Format(time.RFC3339),
 					fmt.Sprintf("%d", p.Seq),
-					p.Target,
-					p.Protocol,
-					p.IP,
+					safeCSVCell(p.Target),
+					safeCSVCell(p.Protocol),
+					safeCSVCell(p.IP),
 					status,
 					fmt.Sprintf("%.2f", p.RTTMs),
 					fmt.Sprintf("%.2f", p.DNSTimeMs),
@@ -657,9 +753,11 @@ func ExportMultiTargetToWriter(w io.Writer, targets []FleetTarget, startTime tim
 					fmt.Sprintf("%.2f", p.TLSTimeMs),
 					fmt.Sprintf("%.2f", p.TTFBMs),
 					fmt.Sprintf("%d", p.HTTPStatus),
-					p.Diagnostics,
-					p.Error,
-				})
+					safeCSVCell(p.Diagnostics),
+					safeCSVCell(p.Error),
+				})); err != nil {
+					return err
+				}
 			}
 		}
 		cw.Flush()

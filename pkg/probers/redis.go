@@ -61,6 +61,12 @@ func NewRedising(opts RedisOptions) *Redising {
 	}
 }
 
+const (
+	maxRESPBulkLen    = 1 << 20 // 1 MiB cap against malicious oversized bulk strings
+	maxRedisInfoLines = 4096
+	maxRedisInfoKeys  = 1024
+)
+
 // readRESPBulkString reads a RESP bulk string ($<length>\r\n<data>\r\n).
 func readRESPBulkString(reader *bufio.Reader, firstLine string) (string, error) {
 	lenStr := strings.TrimSpace(strings.TrimPrefix(firstLine, "$"))
@@ -70,6 +76,9 @@ func readRESPBulkString(reader *bufio.Reader, firstLine string) (string, error) 
 	}
 	if length < 0 {
 		return "", nil // Nil bulk string
+	}
+	if length > maxRESPBulkLen {
+		return "", fmt.Errorf("redis bulk string length %d exceeds limit %d", length, maxRESPBulkLen)
 	}
 
 	buf := make([]byte, length+2) // data + \r\n
@@ -83,7 +92,10 @@ func readRESPBulkString(reader *bufio.Reader, firstLine string) (string, error) 
 func parseRedisInfo(infoStr string) map[string]string {
 	info := make(map[string]string)
 	lines := strings.Split(infoStr, "\n")
-	for _, l := range lines {
+	for i, l := range lines {
+		if i >= maxRedisInfoLines || len(info) >= maxRedisInfoKeys {
+			break
+		}
 		trimmed := strings.TrimSpace(l)
 		if trimmed == "" || strings.HasPrefix(trimmed, "#") {
 			continue

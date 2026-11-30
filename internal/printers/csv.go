@@ -27,7 +27,7 @@ const (
 )
 
 const (
-	filePermission os.FileMode = 0o644
+	filePermission os.FileMode = 0o600
 	fileFlag       int         = os.O_CREATE | os.O_WRONLY | os.O_TRUNC
 )
 
@@ -220,13 +220,13 @@ func (p *CSVPrinter) PrintProbeSuccess(s *stats.Statistics) {
 	record = append(
 		record,
 		"Reply",
-		s.Hostname,
-		s.IP.String(),
+		utils.SanitizeCSVField(s.Hostname),
+		utils.SanitizeCSVField(s.IP.String()),
 		fmt.Sprint(s.Port),
 	)
 
 	if s.WithSourceAddress {
-		record = append(record, s.SourceAddr())
+		record = append(record, utils.SanitizeCSVField(s.SourceAddr()))
 	}
 
 	record = append(record, fmt.Sprint(s.OngoingSuccessfulProbes), s.RTTStr())
@@ -252,13 +252,13 @@ func (p *CSVPrinter) PrintProbeFailure(s *stats.Statistics) {
 	record = append(
 		record,
 		"No Reply",
-		s.Hostname,
-		s.IP.String(),
+		utils.SanitizeCSVField(s.Hostname),
+		utils.SanitizeCSVField(s.IP.String()),
 		fmt.Sprint(s.Port),
 	)
 
 	if s.WithSourceAddress {
-		record = append(record, s.SourceAddr())
+		record = append(record, utils.SanitizeCSVField(s.SourceAddr()))
 	}
 
 	record = append(record, fmt.Sprint(s.OngoingUnsuccessfulProbes), "0")
@@ -409,7 +409,11 @@ func (p *CSVPrinter) PrintStatistics(s *stats.Statistics) {
 	}
 
 	for _, record := range statistics {
-		if err := p.StatsWriter.Write(record); err != nil {
+		safeRecord := make([]string, len(record))
+		for i, cell := range record {
+			safeRecord[i] = utils.SanitizeCSVField(cell)
+		}
+		if err := p.StatsWriter.Write(safeRecord); err != nil {
 			p.PrintError("Failed to write statistics record: %v", err)
 			return
 		}

@@ -1,0 +1,126 @@
+import { expect, test } from '@playwright/test';
+import { ManagedServer, startNetpingTriggerServer } from './helpers';
+
+test.describe('Phase 0 XSS Neutralization & Security Headers', () => {
+  let srv: ManagedServer;
+
+  test.beforeEach(async () => {
+    srv = await startNetpingTriggerServer({ enableAuth: true });
+  });
+
+  test.afterEach(async () => {
+    if (srv) {
+      await srv.stop();
+    }
+  });
+
+  test('renders malicious HTML/JS probe diagnostics as safe text with zero script execution', async ({ page, request }) => {
+    let dialogFired = false;
+    page.on('dialog', async (d) => {
+      dialogFired = true;
+      await d.dismiss();
+    });
+
+    await page.goto(srv.baseURL);
+    await page.fill('#authTokenInput', srv.token);
+    await page.click('#authSubmitBtn');
+    await expect(page.locator('#authModal')).toBeHidden();
+
+    // Intercept SSE telemetry stream so crafted HTML/JS payloads hit BOTH #logTableBody and multi-target #fleetTableBody + #chartLegend.
+    const xssPayload = `<img src=x onerror="window.__xssExecuted=1"><script>window.__xssExecuted=2</script>`;
+    await page.route('**/api/v1/stream*', async (route) => {
+      const ev1 = JSON.stringify({
+        timestamp: '12:00:00',
+        sequence: 1,
+        success: false,
+        rtt: 10.5,
+        target: `${xssPayload}:80`,
+        hostname: xssPayload,
+        ip: '127.0.0.1',
+        port: 80,
+        protocol: 'HTTP',
+        diagnostics: xssPayload,
+        error: xssPayload,
+        total_sent: 1,
+        total_success: 0,
+        total_failed: 1,
+        packet_loss: 100,
+      });
+      const ev2 = JSON.stringify({
+        timestamp: '12:00:01',
+        sequence: 2,
+        success: true,
+        rtt: 4.2,
+        target: `127.0.0.1:${srv.targetPort}`,
+        hostname: '127.0.0.1',
+        ip: '127.0.0.1',
+        port: srv.targetPort,
+        protocol: 'TCP',
+        diagnostics: 'OK',
+        total_sent: 1,
+        total_success: 1,
+        total_failed: 0,
+        packet_loss: 0,
+      });
+      await route.fulfill({
+        status: 200,
+        headers: {
+          'Content-Type': 'text/event-stream',
+          'Cache-Control': 'no-cache',
+        },
+        body: `data: ${ev1}\n\ndata: ${ev2}\n\n`,
+      });
+    });
+
+    await page.reload();
+    await expect(page.locator('#logTableBody')).toContainText('<img src=x');
+    await expect(page.locator('#fleetTableBody')).toContainText('<img src=x');
+    await expect(page.locator('#fleetTableBody')).toContainText(`127.0.0.1:${srv.targetPort}`);
+
+    // Verify zero XSS globals were executed and zero unexpected <img>/<script> nodes entered #logTableBody, #fleetTableBody, or #chartLegend.
+    const executed = await page.evaluate(() => (window as unknown as Record<string, unknown>).__xssExecuted);
+    expect(executed).toBeUndefined();
+    expect(dialogFired).toBe(false);
+
+    const injectedNodes = await page
+      .locator('#logTableBody img, #logTableBody script, #fleetTableBody img, #fleetTableBody script, #chartLegend img, #chartLegend script')
+      .count();
+    expect(injectedNodes).toBe(0);
+  });
+
+  test('/docs is self-contained with zero external network requests and strict security headers', async ({ page, request }) => {
+    // When auth is enabled, unauthenticated /docs must be rejected with 401.
+    const unauthResp = await request.get(`${srv.baseURL}/docs`);
+    expect(unauthResp.status()).toBe(401);
+
+    const resp = await request.get(`${srv.baseURL}/docs`, {
+      headers: { Authorization: `Bearer ${srv.token}` },
+    });
+    expect(resp.status()).toBe(200);
+    const headers = resp.headers();
+    expect(headers['x-content-type-options']).toBe('nosniff');
+    expect(['DENY', 'SAMEORIGIN']).toContain(headers['x-frame-options']);
+    expect(headers['content-security-policy']).toBeTruthy();
+
+    const body = await resp.text();
+    expect(body).not.toContain('unpkg.com');
+
+    // Unlock in browser so session cookie authorizes navigating to /docs directly.
+    await page.goto(srv.baseURL);
+    await page.fill('#authTokenInput', srv.token);
+    await page.click('#authSubmitBtn');
+    await expect(page.locator('#authModal')).toBeHidden();
+
+    const externalURLs: string[] = [];
+    page.on('request', (req) => {
+      const u = req.url();
+      if (!u.startsWith(srv.baseURL) && !u.startsWith('data:') && !u.startsWith('blob:')) {
+        externalURLs.push(u);
+      }
+    });
+
+    await page.goto(`${srv.baseURL}/docs`);
+    await expect(page.locator('body')).toContainText('netping');
+    expect(externalURLs).toEqual([]);
+  });
+});

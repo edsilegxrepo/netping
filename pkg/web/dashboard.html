@@ -812,6 +812,50 @@
       from { transform: translateY(20px); opacity: 0; }
       to { transform: translateY(0); opacity: 1; }
     }
+
+    .status-indicator.disconnected {
+      background: rgba(244, 63, 94, 0.12);
+      border-color: rgba(244, 63, 94, 0.35);
+      color: var(--accent-rose);
+    }
+
+    .status-indicator.disconnected .status-dot {
+      background: var(--accent-rose);
+      box-shadow: 0 0 8px var(--accent-rose);
+      animation: none;
+    }
+
+    .auth-input-wrap {
+      position: relative;
+      display: flex;
+      align-items: center;
+      width: 100%;
+    }
+
+    .auth-eye-btn {
+      position: absolute;
+      right: 0.65rem;
+      background: transparent;
+      border: none;
+      color: var(--text-muted);
+      cursor: pointer;
+      font-size: 0.95rem;
+      padding: 0.25rem;
+    }
+
+    .auth-eye-btn:hover {
+      color: var(--text-main);
+    }
+
+    .auth-error-msg {
+      display: none;
+      padding: 0.6rem 0.85rem;
+      border-radius: 6px;
+      background: rgba(244, 63, 94, 0.14);
+      border: 1px solid rgba(244, 63, 94, 0.4);
+      color: #FDA4AF;
+      font-size: 0.82rem;
+    }
   </style>
 </head>
 <body>
@@ -920,7 +964,9 @@
           </div>
         </div>
 
-        <div class="status-indicator">
+        <button id="logoutBtn" class="btn" style="display: none; border-color: rgba(244, 63, 94, 0.45); color: #FDA4AF;" onclick="submitAuthLogout()" title="Lock dashboard and clear session">🔒 Lock</button>
+
+        <div id="statusIndicator" class="status-indicator">
           <div class="status-dot"></div>
           <span id="statusText">LIVE MONITORING</span>
         </div>
@@ -1124,9 +1170,43 @@
     </div>
   </div>
 
+  <!-- Zero-Leak Security Guard Authentication Modal (ctop-aligned) -->
+  <div id="authModal" class="modal-backdrop" style="display: none; z-index: 9999; backdrop-filter: blur(16px); background: rgba(11, 15, 25, 0.88);">
+    <div class="modal-dialog" style="max-width: 460px; border: 1px solid rgba(56, 189, 248, 0.35); box-shadow: 0 0 40px rgba(56, 189, 248, 0.18);">
+      <div class="modal-header" style="flex-direction: column; align-items: center; text-align: center; gap: 0.4rem;">
+        <div class="modal-title" style="font-size: 1.15rem;">netping Security Guard</div>
+        <div style="font-size: 0.82rem; color: var(--text-muted);">Authentication Token Required</div>
+      </div>
+      <div class="modal-body" style="display: flex; flex-direction: column; gap: 1rem;">
+        <p style="font-size: 0.83rem; color: var(--text-secondary); line-height: 1.5;">
+          This <code>netping</code> instance is protected with web authentication. Enter the bearer token (stored in <code>~/.config/netping/token</code> or <code>--token-file</code>) to unlock telemetry and controls.
+        </p>
+        <div style="display: flex; flex-direction: column; gap: 0.4rem;">
+          <label for="authTokenInput" style="font-size: 0.75rem; text-transform: uppercase; letter-spacing: 0.05em; color: var(--text-muted); font-weight: 600;">Bearer Token</label>
+          <div class="auth-input-wrap">
+            <input type="password" id="authTokenInput" class="form-input" placeholder="Enter 64-character token..." style="padding-right: 2.5rem;" autocomplete="off" />
+            <button type="button" id="authToggleVisibilityBtn" class="auth-eye-btn" title="Toggle token visibility">👁</button>
+          </div>
+        </div>
+        <div id="authErrorMsg" class="auth-error-msg"></div>
+        <button id="authSubmitBtn" type="button" class="btn btn-primary" style="width: 100%; justify-content: center; padding: 0.65rem; font-weight: 600; font-size: 0.9rem;">
+          🔓 Unlock Dashboard
+        </button>
+      </div>
+    </div>
+  </div>
+
   <div id="toast" class="toast-banner"></div>
 
   <script>
+    // Safe DOM construction helper to eliminate XSS via template interpolation.
+    const makeEl = (tag, opts = {}) => {
+      const el = document.createElement(tag);
+      if (opts.className) el.className = opts.className;
+      if (opts.style) el.style.cssText = opts.style;
+      if (opts.text !== undefined) el.textContent = String(opts.text);
+      return el;
+    };
     // Dynamic Base Path & Reverse Proxy URL Resolver
     const getBasePath = () => {
       let path = window.location.pathname;
@@ -1294,45 +1374,57 @@
       document.getElementById('aggFleetProbes').innerText = totalSent;
     }
 
-    function renderSparkline(rtts, color) {
-      if (!rtts || rtts.length === 0) return '';
+    function appendSparkline(container, rtts, color) {
+      if (!rtts || rtts.length === 0) return;
       const blocks = [' ', '▂', '▃', '▄', '▅', '▆', '▇', '█'];
       const slice = rtts.slice(-15);
       const min = Math.min(...slice);
       const max = Math.max(...slice);
       const range = max - min;
 
-      return slice.map(v => {
-        if (range === 0) return `<span style="color:${color}">▄</span>`;
-        const idx = Math.min(blocks.length - 1, Math.floor(((v - min) / range) * (blocks.length - 1)));
-        return `<span style="color:${color}">${blocks[idx]}</span>`;
-      }).join('');
+      for (const v of slice) {
+        let ch = '▄';
+        if (range !== 0) {
+          const idx = Math.min(blocks.length - 1, Math.floor(((v - min) / range) * (blocks.length - 1)));
+          ch = blocks[idx];
+        }
+        const span = makeEl('span', { text: ch });
+        span.style.color = color;
+        container.appendChild(span);
+      }
     }
 
     function updateFleetTable() {
-      fleetTableBody.innerHTML = '';
-      for (const [name, t] of targetsMap) {
+      fleetTableBody.textContent = '';
+      for (const [, t] of targetsMap) {
         const tr = document.createElement('tr');
         const lossColor = t.lossPercent > 0 ? 'var(--accent-rose)' : 'var(--accent-emerald)';
-        const spark = renderSparkline(t.history.map(h => h.rtt), t.color);
 
-        tr.innerHTML = `
-          <td>
-            <div class="target-pill">
-              <span class="color-dot" style="background-color: ${t.color}; box-shadow: 0 0 8px ${t.color};"></span>
-              <span>${t.target}</span>
-            </div>
-          </td>
-          <td><span class="protocol-tag">${t.protocol}</span></td>
-          <td style="color: var(--text-muted);">${t.ip}</td>
-          <td>${t.sent}</td>
-          <td style="color: var(--accent-emerald);">${t.recv}</td>
-          <td style="color: ${lossColor}; font-weight: 700;">${t.lossPercent.toFixed(1)}%</td>
-          <td style="color: var(--accent-cyan); font-weight: 700;">${t.latestRTT.toFixed(2)}</td>
-          <td>${t.avgRTT.toFixed(2)}</td>
-          <td>${t.maxRTT.toFixed(2)}</td>
-          <td><div style="font-family: monospace; font-size: 0.9rem; letter-spacing: -1px;">${spark}</div></td>
-        `;
+        const tdTarget = document.createElement('td');
+        const pill = makeEl('div', { className: 'target-pill' });
+        const dot = makeEl('span', { className: 'color-dot' });
+        dot.style.backgroundColor = t.color;
+        dot.style.boxShadow = `0 0 8px ${t.color}`;
+        pill.append(dot, makeEl('span', { text: t.target }));
+        tdTarget.appendChild(pill);
+
+        const tdProto = document.createElement('td');
+        tdProto.appendChild(makeEl('span', { className: 'protocol-tag', text: t.protocol }));
+
+        const tdIP = makeEl('td', { style: 'color: var(--text-muted);', text: t.ip });
+        const tdSent = makeEl('td', { text: t.sent });
+        const tdRecv = makeEl('td', { style: 'color: var(--accent-emerald);', text: t.recv });
+        const tdLoss = makeEl('td', { style: `color: ${lossColor}; font-weight: 700;`, text: `${t.lossPercent.toFixed(1)}%` });
+        const tdLat = makeEl('td', { style: 'color: var(--accent-cyan); font-weight: 700;', text: t.latestRTT.toFixed(2) });
+        const tdAvg = makeEl('td', { text: t.avgRTT.toFixed(2) });
+        const tdMax = makeEl('td', { text: t.maxRTT.toFixed(2) });
+
+        const tdSpark = document.createElement('td');
+        const sparkWrap = makeEl('div', { style: 'font-family: monospace; font-size: 0.9rem; letter-spacing: -1px;' });
+        appendSparkline(sparkWrap, t.history.map(h => h.rtt), t.color);
+        tdSpark.appendChild(sparkWrap);
+
+        tr.append(tdTarget, tdProto, tdIP, tdSent, tdRecv, tdLoss, tdLat, tdAvg, tdMax, tdSpark);
         fleetTableBody.appendChild(tr);
       }
     }
@@ -1668,15 +1760,14 @@
           ${latencyCompMode === 'curves' ? `<div class="legend-item"><span class="color-dot" style="background:${phaseColors.total};"></span><span>Total</span></div>` : ''}
         `;
       } else if (targetsMap.size > 1) {
-        chartLegend.innerHTML = '';
+        chartLegend.textContent = '';
         for (const [name, t] of targetsMap) {
-          const item = document.createElement('div');
-          item.className = 'legend-item';
-          item.innerHTML = `
-            <span class="color-dot" style="background-color: ${t.color};"></span>
-            <span>${name}</span>
-            <span style="color:${t.color}; font-weight:700;">(${t.latestRTT.toFixed(1)}ms)</span>
-          `;
+          const item = makeEl('div', { className: 'legend-item' });
+          const dot = makeEl('span', { className: 'color-dot' });
+          dot.style.backgroundColor = t.color;
+          const label = makeEl('span', { text: name });
+          const rttVal = makeEl('span', { style: `color:${t.color}; font-weight:700;`, text: `(${t.latestRTT.toFixed(1)}ms)` });
+          item.append(dot, label, rttVal);
           chartLegend.appendChild(item);
         }
       } else {
@@ -1987,43 +2078,62 @@
           ctx.stroke();
         }
 
-        // Render Tooltip Card
+        // Render Tooltip Card via safe DOM construction (no untrusted innerHTML interpolation).
         if (pointsToHighlight.length > 0) {
           const firstPt = pointsToHighlight[0];
-          let tooltipHTML = `<div style="font-weight:700; color:var(--accent-cyan); border-bottom:1px solid rgba(255,255,255,0.1); padding-bottom:4px; margin-bottom:5px; display:flex; justify-content:space-between; gap:8px;"><span>Seq #${firstPt.item.sequence}</span><span>${firstPt.item.timestamp}</span></div>`;
+          tooltipEl.textContent = '';
+
+          const headerRow = makeEl('div', {
+            style: 'font-weight:700; color:var(--accent-cyan); border-bottom:1px solid rgba(255,255,255,0.1); padding-bottom:4px; margin-bottom:5px; display:flex; justify-content:space-between; gap:8px;'
+          });
+          headerRow.append(
+            makeEl('span', { text: `Seq #${firstPt.item.sequence}` }),
+            makeEl('span', { text: firstPt.item.timestamp || '' })
+          );
+          tooltipEl.appendChild(headerRow);
 
           if (isLatencyCompActive && firstPt.breakdown) {
             const p = firstPt.breakdown;
-            const dnsPct = p.total > 0 ? (p.dns / p.total) * 100 : 0;
-            const tcpPct = p.total > 0 ? (p.tcp / p.total) * 100 : 0;
-            const tlsPct = p.total > 0 ? (p.tls / p.total) * 100 : 0;
-            const srvPct = p.total > 0 ? (p.server / p.total) * 100 : 0;
-
-            tooltipHTML += `
-              <table style="width:100%; font-size:0.75rem; border-collapse:collapse; line-height:1.4;">
-                <tr><td style="color:${phaseColors.dns}; padding:2px 4px;">🟣 DNS Lookup</td><td style="text-align:right; font-weight:600; font-family:monospace;">${p.dns.toFixed(2)} ms</td><td style="text-align:right; opacity:0.75; padding-left:8px; font-family:monospace;">${dnsPct.toFixed(1)}%</td></tr>
-                <tr><td style="color:${phaseColors.tcp}; padding:2px 4px;">🔵 TCP Connect</td><td style="text-align:right; font-weight:600; font-family:monospace;">${p.tcp.toFixed(2)} ms</td><td style="text-align:right; opacity:0.75; padding-left:8px; font-family:monospace;">${tcpPct.toFixed(1)}%</td></tr>
-                <tr><td style="color:${phaseColors.tls}; padding:2px 4px;">🟢 TLS Handshake</td><td style="text-align:right; font-weight:600; font-family:monospace;">${p.tls.toFixed(2)} ms</td><td style="text-align:right; opacity:0.75; padding-left:8px; font-family:monospace;">${tlsPct.toFixed(1)}%</td></tr>
-                <tr><td style="color:${phaseColors.server}; padding:2px 4px;">🟡 Server Wait</td><td style="text-align:right; font-weight:600; font-family:monospace;">${p.server.toFixed(2)} ms</td><td style="text-align:right; opacity:0.75; padding-left:8px; font-family:monospace;">${srvPct.toFixed(1)}%</td></tr>
-                <tr style="border-top:1px solid rgba(255,255,255,0.18); font-weight:700;"><td style="color:${phaseColors.total}; padding:3px 4px;">🔷 Total Latency</td><td style="text-align:right; color:${phaseColors.total}; font-family:monospace;">${p.total.toFixed(2)} ms</td><td style="text-align:right; color:${phaseColors.total}; padding-left:8px; font-family:monospace;">100%</td></tr>
-              </table>
-            `;
+            const pct = (v) => `${(p.total > 0 ? (v / p.total) * 100 : 0).toFixed(1)}%`;
+            const tbl = makeEl('table', { style: 'width:100%; font-size:0.75rem; border-collapse:collapse; line-height:1.4;' });
+            const phaseRows = [
+              ['🟣 DNS Lookup', phaseColors.dns, `${p.dns.toFixed(2)} ms`, pct(p.dns), false],
+              ['🔵 TCP Connect', phaseColors.tcp, `${p.tcp.toFixed(2)} ms`, pct(p.tcp), false],
+              ['🟢 TLS Handshake', phaseColors.tls, `${p.tls.toFixed(2)} ms`, pct(p.tls), false],
+              ['🟡 Server Wait', phaseColors.server, `${p.server.toFixed(2)} ms`, pct(p.server), false],
+              ['🔷 Total Latency', phaseColors.total, `${p.total.toFixed(2)} ms`, '100%', true]
+            ];
+            for (const [label, col, msTxt, pctTxt, isTotal] of phaseRows) {
+              const tr = makeEl('tr', isTotal ? { style: 'border-top:1px solid rgba(255,255,255,0.18); font-weight:700;' } : {});
+              tr.append(
+                makeEl('td', { style: `color:${col}; padding:${isTotal ? '3px' : '2px'} 4px;`, text: label }),
+                makeEl('td', { style: `text-align:right; font-weight:${isTotal ? '700' : '600'}; font-family:monospace; color:${isTotal ? col : 'inherit'};`, text: msTxt }),
+                makeEl('td', { style: `text-align:right; opacity:${isTotal ? '1' : '0.75'}; padding-left:8px; font-family:monospace; color:${isTotal ? col : 'inherit'};`, text: pctTxt })
+              );
+              tbl.appendChild(tr);
+            }
+            tooltipEl.appendChild(tbl);
           } else {
             for (const pt of pointsToHighlight) {
-              const rttStr = pt.item.success ? `${pt.item.rtt.toFixed(2)} ms` : '<span style="color:var(--accent-rose)">FAILED</span>';
+              const row = makeEl('div', { style: 'display:flex; align-items:center; gap:6px; margin-top:3px;' });
+              const dot = makeEl('span', { className: 'color-dot' });
+              dot.style.backgroundColor = pt.color;
+              const nameEl = makeEl('span', { style: 'font-weight:600;', text: `${pt.targetName}:` });
+              const rttEl = makeEl('span', {
+                style: `color:${pt.item.success ? 'var(--text-main)' : 'var(--accent-rose)'}; font-weight:700;`,
+                text: pt.item.success ? `${pt.item.rtt.toFixed(2)} ms` : 'FAILED'
+              });
+              row.append(dot, nameEl, rttEl);
               const cleanDiag = formatTooltipDiags(pt.item.diagnostics);
-              const diagStr = cleanDiag ? ` <span style="opacity:0.75; font-size:0.75rem; color:var(--text-secondary);">(${cleanDiag})</span>` : '';
-              tooltipHTML += `
-                <div style="display:flex; align-items:center; gap:6px; margin-top:3px;">
-                  <span class="color-dot" style="background-color:${pt.color};"></span>
-                  <span style="font-weight:600;">${pt.targetName}:</span>
-                  <span style="color:${pt.item.success ? 'var(--text-main)' : 'var(--accent-rose)'}; font-weight:700;">${rttStr}</span>
-                  ${diagStr}
-                </div>
-              `;
+              if (cleanDiag) {
+                row.appendChild(makeEl('span', {
+                  style: 'opacity:0.75; font-size:0.75rem; color:var(--text-secondary);',
+                  text: `(${cleanDiag})`
+                }));
+              }
+              tooltipEl.appendChild(row);
             }
           }
-          tooltipEl.innerHTML = tooltipHTML;
           tooltipEl.style.display = 'block';
 
           let tooltipLeft = hoverState.x + 15;
@@ -2238,8 +2348,19 @@
       startTime = Date.now();
       drawChart();
       try {
-        await fetch(api('/api/v1/reset'), { method: 'POST' });
-      } catch (e) {}
+        const resp = await fetch(api('/api/v1/reset'), { method: 'POST' });
+        if (resp.status === 401) {
+          handleUnauthorizedState('Authentication required to reset telemetry.');
+          return;
+        }
+        if (!resp.ok) {
+          showToast(`✖ Reset failed (HTTP ${resp.status})`, true);
+          return;
+        }
+      } catch (e) {
+        showToast('✖ Error resetting dashboard telemetry', true);
+        return;
+      }
       showToast('✔ Dashboard chart & probe data reset');
     }
 
@@ -2312,12 +2433,17 @@
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ format: fmtKey, path: path })
         });
-        const res = await resp.json();
-        if (res.success) {
+        if (resp.status === 401) {
+          closeExportModal();
+          handleUnauthorizedState('Session expired. Please unlock the dashboard again.');
+          return;
+        }
+        const res = await resp.json().catch(() => ({}));
+        if (resp.ok && res.success) {
           showToast(`✔ Saved export to ${res.path}`);
           closeExportModal();
         } else {
-          showToast(`✖ Export failed: ${res.error}`, true);
+          showToast(`✖ Export failed: ${res.error || 'HTTP ' + resp.status}`, true);
         }
       } catch (err) {
         showToast(`✖ Error saving export: ${err.message}`, true);
@@ -2988,6 +3114,11 @@
 
     // Keyboard navigation
     window.addEventListener('keydown', (e) => {
+      const authModal = document.getElementById('authModal');
+      if (authModal && authModal.style.display === 'flex') {
+        return;
+      }
+
       const modal = document.getElementById('exportModal');
       const isExportOpen = modal && modal.style.display === 'flex';
       const apiModal = document.getElementById('apiSpecsModal');
@@ -3017,10 +3148,179 @@
       }
     });
 
+    // =========================================================================
+    // Authentication & Session Guard (ctop-aligned token & cookie workflow)
+    // =========================================================================
+    let activeSSE = null;
+    let sessionIdleTimeoutSec = 1800;
+    let lastUserActivityTime = Date.now();
+    let sessionIdleCheckTimer = null;
+
+    function setConnectionStatus(label, isDisconnected) {
+      const statusEl = document.getElementById('statusIndicator');
+      const textEl = document.getElementById('statusText');
+      if (textEl) textEl.textContent = label;
+      if (statusEl) {
+        if (isDisconnected) statusEl.classList.add('disconnected');
+        else statusEl.classList.remove('disconnected');
+      }
+    }
+
+    function showAuthModal(msg) {
+      const modal = document.getElementById('authModal');
+      const errEl = document.getElementById('authErrorMsg');
+      const input = document.getElementById('authTokenInput');
+      if (modal) modal.style.display = 'flex';
+      if (errEl) {
+        if (msg) {
+          errEl.textContent = msg;
+          errEl.style.display = 'block';
+        } else {
+          errEl.style.display = 'none';
+          errEl.textContent = '';
+        }
+      }
+      if (input) setTimeout(() => input.focus(), 20);
+    }
+
+    function hideAuthModal() {
+      const modal = document.getElementById('authModal');
+      const errEl = document.getElementById('authErrorMsg');
+      if (modal) modal.style.display = 'none';
+      if (errEl) {
+        errEl.style.display = 'none';
+        errEl.textContent = '';
+      }
+    }
+
+    function handleUnauthorizedState(msg) {
+      if (activeSSE) {
+        activeSSE.close();
+        activeSSE = null;
+      }
+      if (sessionIdleCheckTimer) {
+        clearInterval(sessionIdleCheckTimer);
+        sessionIdleCheckTimer = null;
+      }
+      const logoutBtn = document.getElementById('logoutBtn');
+      if (logoutBtn) logoutBtn.style.display = 'none';
+      setConnectionStatus('LOCKED', true);
+      showAuthModal(msg);
+    }
+
+    function resetUserActivity() {
+      lastUserActivityTime = Date.now();
+    }
+
+    ['mousemove', 'mousedown', 'keydown', 'scroll', 'touchstart'].forEach(evt => {
+      window.addEventListener(evt, resetUserActivity, { passive: true });
+    });
+
+    function startSessionIdleChecker() {
+      if (sessionIdleCheckTimer) clearInterval(sessionIdleCheckTimer);
+      if (sessionIdleTimeoutSec <= 0) return;
+      sessionIdleCheckTimer = setInterval(() => {
+        const idleDuration = (Date.now() - lastUserActivityTime) / 1000;
+        if (idleDuration >= sessionIdleTimeoutSec) {
+          const logoutBtn = document.getElementById('logoutBtn');
+          if (logoutBtn && logoutBtn.style.display !== 'none') {
+            fetch(api('/api/v1/auth/logout'), { method: 'POST' }).catch(() => {});
+            handleUnauthorizedState(`Session expired after ${Math.max(1, Math.round(sessionIdleTimeoutSec / 60))} minute(s) of inactivity.`);
+          }
+        }
+      }, 5000);
+    }
+
+    async function submitAuthLogin() {
+      const input = document.getElementById('authTokenInput');
+      const errEl = document.getElementById('authErrorMsg');
+      const submitBtn = document.getElementById('authSubmitBtn');
+      const token = input ? input.value.trim() : '';
+
+      if (!token) {
+        if (errEl) {
+          errEl.textContent = 'Please enter an authentication token.';
+          errEl.style.display = 'block';
+        }
+        return;
+      }
+
+      if (errEl) errEl.style.display = 'none';
+      if (submitBtn) {
+        submitBtn.disabled = true;
+        submitBtn.textContent = 'Verifying...';
+      }
+
+      try {
+        const resp = await fetch(api('/api/v1/auth/login'), {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ token: token })
+        });
+        if (resp.status === 429) {
+          if (errEl) {
+            errEl.textContent = 'Too many failed login attempts. Please retry after 60 seconds.';
+            errEl.style.display = 'block';
+          }
+          return;
+        }
+        if (!resp.ok) {
+          if (errEl) {
+            errEl.textContent = 'Invalid authentication token.';
+            errEl.style.display = 'block';
+          }
+          return;
+        }
+
+        hideAuthModal();
+        if (input) input.value = '';
+        const logoutBtn = document.getElementById('logoutBtn');
+        if (logoutBtn) logoutBtn.style.display = 'inline-flex';
+        resetUserActivity();
+        startSessionIdleChecker();
+        setConnectionStatus('LIVE MONITORING', false);
+        await loadInitialMetrics();
+        initSSE();
+      } catch (err) {
+        if (errEl) {
+          errEl.textContent = 'Network error verifying token. Ensure netping is running.';
+          errEl.style.display = 'block';
+        }
+      } finally {
+        if (submitBtn) {
+          submitBtn.disabled = false;
+          submitBtn.textContent = '🔓 Unlock Dashboard';
+        }
+      }
+    }
+
+    async function submitAuthLogout() {
+      try {
+        await fetch(api('/api/v1/auth/logout'), { method: 'POST' });
+      } catch (_) {}
+      handleUnauthorizedState('Logged out successfully.');
+    }
+
+    document.getElementById('authSubmitBtn')?.addEventListener('click', submitAuthLogin);
+    document.getElementById('authTokenInput')?.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter') {
+        e.preventDefault();
+        submitAuthLogin();
+      }
+    });
+    document.getElementById('authToggleVisibilityBtn')?.addEventListener('click', () => {
+      const inp = document.getElementById('authTokenInput');
+      if (inp) inp.type = inp.type === 'password' ? 'text' : 'password';
+    });
+
     // Load initial metrics snapshot via REST API
     async function loadInitialMetrics() {
       try {
         const resp = await fetch(api('/api/v1/metrics'));
+        if (resp.status === 401) {
+          handleUnauthorizedState('Authentication required.');
+          return;
+        }
         if (!resp.ok) return;
         const m = await resp.json();
         if (m.targets && m.targets.length > 0) {
@@ -3043,96 +3343,163 @@
         }
       } catch (e) {}
     }
-    loadInitialMetrics();
 
-    // Connect to Server-Sent Events (SSE) stream
-    const evtSource = new EventSource(api('/api/v1/stream'));
-
-    evtSource.onmessage = function(e) {
-      const data = JSON.parse(e.data);
-
-      const tgtName = data.target || ((data.ip && data.port) ? `${data.ip}:${data.port}` : (data.ip || 'target'));
-      const tState = getTargetColor(tgtName);
-
-      tState.protocol = data.protocol || tState.protocol;
-      if (data.ip) tState.ip = data.ip;
-      tState.sent = data.total_sent || (tState.sent + 1);
-      tState.recv = data.total_success !== undefined ? data.total_success : (data.success ? tState.recv + 1 : tState.recv);
-      tState.failed = data.total_failed !== undefined ? data.total_failed : (!data.success ? tState.failed + 1 : tState.failed);
-      tState.lossPercent = data.packet_loss !== undefined ? data.packet_loss : (tState.sent > 0 ? (tState.failed / tState.sent) * 100 : 0);
-
-      if (data.success) {
-        tState.latestRTT = data.rtt;
-      }
-      tState.avgRTT = data.avg_rtt || tState.latestRTT;
-      tState.minRTT = data.min_rtt || tState.latestRTT;
-      tState.maxRTT = data.max_rtt || tState.latestRTT;
-
-      tState.history.push(data);
-      if (tState.history.length > maxDataPoints) {
-        tState.history.shift();
+    function initSSE() {
+      if (activeSSE) {
+        activeSSE.close();
+        activeSSE = null;
       }
 
-      checkFleetMode();
+      const evtSource = new EventSource(api('/api/v1/stream'));
+      activeSSE = evtSource;
 
-      // Update Single-Target View if only 1 target
-      if (!isFleetMode) {
-        document.getElementById('targetBadge').innerText = tgtName;
-        document.getElementById('protoBadge').innerText = tState.protocol;
+      evtSource.onopen = function() {
+        setConnectionStatus('LIVE MONITORING', false);
+      };
 
-        document.getElementById('kpiCurrentRTT').innerText = data.success ? `${data.rtt.toFixed(2)} ms` : 'FAILED';
-        document.getElementById('kpiCurrentRTT').style.color = data.success ? 'var(--accent-cyan)' : 'var(--accent-rose)';
-        document.getElementById('kpiJitter').innerText = `Jitter: ${data.jitter ? data.jitter.toFixed(2) : '0.00'} ms`;
+      evtSource.onerror = function() {
+        setConnectionStatus('DISCONNECTED', true);
+        fetch(api('/api/v1/auth/status'))
+          .then(r => r.ok ? r.json() : null)
+          .then(st => {
+            if (st && st.auth_enabled && !st.authenticated) {
+              handleUnauthorizedState('Session expired. Please unlock the dashboard again.');
+            }
+          })
+          .catch(() => {});
+      };
 
-        document.getElementById('kpiLoss').innerText = `${tState.lossPercent.toFixed(1)}%`;
-        document.getElementById('kpiLoss').style.color = tState.lossPercent > 0 ? 'var(--accent-rose)' : 'var(--accent-emerald)';
-        document.getElementById('kpiLossCounts').innerText = `${tState.failed} lost / ${tState.sent} sent`;
+      evtSource.onmessage = function(e) {
+        setConnectionStatus('LIVE MONITORING', false);
+        const data = JSON.parse(e.data);
 
-        document.getElementById('kpiAvgRTT').innerText = `${tState.avgRTT.toFixed(2)} ms`;
-        document.getElementById('kpiMinMax').innerText = `Min: ${tState.minRTT.toFixed(2)} | Max: ${tState.maxRTT.toFixed(2)}`;
+        const tgtName = data.target || ((data.ip && data.port) ? `${data.ip}:${data.port}` : (data.ip || 'target'));
+        const tState = getTargetColor(tgtName);
 
-        document.getElementById('kpiP95').innerText = `${(data.p95_rtt || tState.avgRTT).toFixed(2)} ms`;
-        document.getElementById('kpiP99').innerText = `P99: ${(data.p99_rtt || tState.maxRTT).toFixed(2)} ms`;
-        document.getElementById('kpiTotalProbes').innerText = `Total Probes: ${tState.sent}`;
-      }
+        tState.protocol = data.protocol || tState.protocol;
+        if (data.ip) tState.ip = data.ip;
+        tState.sent = data.total_sent || (tState.sent + 1);
+        tState.recv = data.total_success !== undefined ? data.total_success : (data.success ? tState.recv + 1 : tState.recv);
+        tState.failed = data.total_failed !== undefined ? data.total_failed : (!data.success ? tState.failed + 1 : tState.failed);
+        tState.lossPercent = data.packet_loss !== undefined ? data.packet_loss : (tState.sent > 0 ? (tState.failed / tState.sent) * 100 : 0);
 
-      drawChart();
-
-      // Append to Live Stream Table
-      const tr = document.createElement('tr');
-      const badge = data.success ? '<span class="badge-success">✔ SUCCESS</span>' : '<span class="badge-fail">✖ FAILED</span>';
-      const rttText = data.success ? data.rtt.toFixed(2) : '-';
-      const diag = data.error ? data.error : (data.diagnostics ? data.diagnostics : (data.http_status ? `HTTP ${data.http_status}` : 'OK'));
-      const endpoint = (data.ip && data.port) ? `${data.ip}:${data.port}` : (data.ip || '-');
-
-      tr.innerHTML = `
-        <td>${badge}</td>
-        <td>${data.timestamp}</td>
-        <td>#${data.sequence}</td>
-        <td>
-          <div style="display:flex; align-items:center; gap:0.4rem;">
-            <span class="color-dot" style="background-color: ${tState.color};"></span>
-            <span style="font-weight:600;">${tgtName}</span>
-          </div>
-        </td>
-        <td><span class="protocol-tag">${tState.protocol}</span></td>
-        <td style="color:${data.success ? 'var(--accent-cyan)' : 'var(--accent-rose)'}; font-weight:700;">${rttText}</td>
-        <td style="color:var(--text-muted);">${endpoint}</td>
-        <td>${diag}</td>
-      `;
-
-      if (currentFilterQuery) {
-        const rowText = tr.innerText.toLowerCase();
-        if (!rowText.includes(currentFilterQuery)) {
-          tr.style.display = 'none';
+        if (data.success) {
+          tState.latestRTT = data.rtt;
         }
-      }
+        tState.avgRTT = data.avg_rtt || tState.latestRTT;
+        tState.minRTT = data.min_rtt || tState.latestRTT;
+        tState.maxRTT = data.max_rtt || tState.latestRTT;
 
-      tableBody.insertBefore(tr, tableBody.firstChild);
-      if (tableBody.children.length > 100) {
-        tableBody.removeChild(tableBody.lastChild);
+        tState.history.push(data);
+        if (tState.history.length > maxDataPoints) {
+          tState.history.shift();
+        }
+
+        checkFleetMode();
+
+        // Update Single-Target View if only 1 target
+        if (!isFleetMode) {
+          document.getElementById('targetBadge').innerText = tgtName;
+          document.getElementById('protoBadge').innerText = tState.protocol;
+
+          document.getElementById('kpiCurrentRTT').innerText = data.success ? `${data.rtt.toFixed(2)} ms` : 'FAILED';
+          document.getElementById('kpiCurrentRTT').style.color = data.success ? 'var(--accent-cyan)' : 'var(--accent-rose)';
+          document.getElementById('kpiJitter').innerText = `Jitter: ${data.jitter ? data.jitter.toFixed(2) : '0.00'} ms`;
+
+          document.getElementById('kpiLoss').innerText = `${tState.lossPercent.toFixed(1)}%`;
+          document.getElementById('kpiLoss').style.color = tState.lossPercent > 0 ? 'var(--accent-rose)' : 'var(--accent-emerald)';
+          document.getElementById('kpiLossCounts').innerText = `${tState.failed} lost / ${tState.sent} sent`;
+
+          document.getElementById('kpiAvgRTT').innerText = `${tState.avgRTT.toFixed(2)} ms`;
+          document.getElementById('kpiMinMax').innerText = `Min: ${tState.minRTT.toFixed(2)} | Max: ${tState.maxRTT.toFixed(2)}`;
+
+          document.getElementById('kpiP95').innerText = `${(data.p95_rtt || tState.avgRTT).toFixed(2)} ms`;
+          document.getElementById('kpiP99').innerText = `P99: ${(data.p99_rtt || tState.maxRTT).toFixed(2)} ms`;
+          document.getElementById('kpiTotalProbes').innerText = `Total Probes: ${tState.sent}`;
+        }
+
+        drawChart();
+
+        // Append to Live Stream Table via safe DOM nodes (prevents DOM XSS from remote banners/errors).
+        const tr = document.createElement('tr');
+        const tdStatus = document.createElement('td');
+        tdStatus.appendChild(makeEl('span', {
+          className: data.success ? 'badge-success' : 'badge-fail',
+          text: data.success ? '✔ SUCCESS' : '✖ FAILED'
+        }));
+
+        const tdTime = makeEl('td', { text: data.timestamp || '' });
+        const tdSeq = makeEl('td', { text: `#${data.sequence}` });
+
+        const tdTarget = document.createElement('td');
+        const tgtWrap = makeEl('div', { style: 'display:flex; align-items:center; gap:0.4rem;' });
+        const dot = makeEl('span', { className: 'color-dot' });
+        dot.style.backgroundColor = tState.color;
+        tgtWrap.append(dot, makeEl('span', { style: 'font-weight:600;', text: tgtName }));
+        tdTarget.appendChild(tgtWrap);
+
+        const tdProto = document.createElement('td');
+        tdProto.appendChild(makeEl('span', { className: 'protocol-tag', text: tState.protocol }));
+
+        const rttText = data.success ? data.rtt.toFixed(2) : '-';
+        const tdRtt = makeEl('td', {
+          style: `color:${data.success ? 'var(--accent-cyan)' : 'var(--accent-rose)'}; font-weight:700;`,
+          text: rttText
+        });
+
+        const endpoint = (data.ip && data.port) ? `${data.ip}:${data.port}` : (data.ip || '-');
+        const tdEndpoint = makeEl('td', { style: 'color:var(--text-muted);', text: endpoint });
+
+        const diag = data.error ? data.error : (data.diagnostics ? data.diagnostics : (data.http_status ? `HTTP ${data.http_status}` : 'OK'));
+        const tdDiag = makeEl('td', { text: diag });
+
+        tr.append(tdStatus, tdTime, tdSeq, tdTarget, tdProto, tdRtt, tdEndpoint, tdDiag);
+
+        if (currentFilterQuery) {
+          const rowText = tr.innerText.toLowerCase();
+          if (!rowText.includes(currentFilterQuery)) {
+            tr.style.display = 'none';
+          }
+        }
+
+        tableBody.insertBefore(tr, tableBody.firstChild);
+        if (tableBody.children.length > 100) {
+          tableBody.removeChild(tableBody.lastChild);
+        }
+      };
+    }
+
+    async function checkAuthStatus() {
+      try {
+        const resp = await fetch(api('/api/v1/auth/status'));
+        if (!resp.ok) {
+          handleUnauthorizedState();
+          return;
+        }
+        const st = await resp.json();
+        if (typeof st.session_timeout === 'number') {
+          sessionIdleTimeoutSec = st.session_timeout;
+        }
+        if (st.authenticated) {
+          hideAuthModal();
+          const logoutBtn = document.getElementById('logoutBtn');
+          if (logoutBtn) logoutBtn.style.display = st.auth_enabled ? 'inline-flex' : 'none';
+          if (st.auth_enabled) {
+            resetUserActivity();
+            startSessionIdleChecker();
+          }
+          setConnectionStatus('LIVE MONITORING', false);
+          await loadInitialMetrics();
+          initSSE();
+        } else {
+          handleUnauthorizedState();
+        }
+      } catch (err) {
+        handleUnauthorizedState('Unable to verify authentication status.');
       }
-    };
+    }
+
+    checkAuthStatus();
   </script>
 </body>
 </html>

@@ -225,7 +225,7 @@ func GenerateSparkline(samples []float32, maxBlocks int) string {
 	return sb.String()
 }
 
-// SanitizeSingleLine strips newlines, tabs, and unprintable control characters,
+// SanitizeSingleLine strips newlines, tabs, ESC/ANSI control bytes, and unprintable control characters,
 // collapsing whitespace runs into single spaces for clean TUI, REST, SSE, and HTML representation.
 func SanitizeSingleLine(s string) string {
 	if s == "" {
@@ -235,7 +235,7 @@ func SanitizeSingleLine(s string) string {
 	b.Grow(len(s))
 	lastWasSpace := false
 	for _, r := range s {
-		if r == '\n' || r == '\r' || r == '\t' || r == '\v' || r == '\f' || (r < 32 && r != '\x1b') {
+		if r == '\n' || r == '\r' || r == '\t' || r == '\v' || r == '\f' || r < 32 || r == 127 {
 			if !lastWasSpace {
 				b.WriteByte(' ')
 				lastWasSpace = true
@@ -251,4 +251,17 @@ func SanitizeSingleLine(s string) string {
 		}
 	}
 	return strings.TrimSpace(b.String())
+}
+
+// SanitizeCSVField neutralizes spreadsheet formula injection (CWE-1236) in untrusted CSV/TSV cells
+// by prefixing a single quote when a cell starts with '=', '+', '-', '@', tab, or carriage return.
+func SanitizeCSVField(s string) string {
+	if s == "" {
+		return ""
+	}
+	switch s[0] {
+	case '=', '+', '-', '@', '\t', '\r':
+		return "'" + s
+	}
+	return s
 }

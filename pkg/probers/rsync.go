@@ -140,8 +140,10 @@ func (r *Rsyncing) Ping(ctx context.Context) ProbeResult {
 	// Query available modules using #list command
 	_ = conn.SetDeadline(time.Now().Add(r.timeout / 2))
 	if _, err := conn.Write([]byte("#list\n")); err == nil {
+		const maxRsyncListLines = 1024
+		const maxRsyncModules = 256
 		var modules []string
-		for {
+		for lineCount := 0; lineCount < maxRsyncListLines; lineCount++ {
 			line, err := reader.ReadString('\n')
 			if err != nil {
 				break
@@ -150,7 +152,7 @@ func (r *Rsyncing) Ping(ctx context.Context) ProbeResult {
 			if strings.HasPrefix(trimmed, "@RSYNCD: EXIT") || strings.HasPrefix(trimmed, "@RSYNCD: AUTHREQD") || strings.HasPrefix(trimmed, "@ERROR:") {
 				break
 			}
-			if trimmed != "" && !strings.HasPrefix(trimmed, "@RSYNCD:") && !strings.HasPrefix(trimmed, "@ERROR:") {
+			if trimmed != "" && !strings.HasPrefix(trimmed, "@RSYNCD:") && !strings.HasPrefix(trimmed, "@ERROR:") && len(modules) < maxRsyncModules {
 				modFields := strings.Fields(trimmed)
 				if len(modFields) > 0 {
 					modules = append(modules, modFields[0])

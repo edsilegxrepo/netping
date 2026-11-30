@@ -1,5 +1,22 @@
 # Changelog
 
+## v0.6.4 - 2026-11-20
+
+- **Web Authentication Overhaul (`ctop`-Aligned Session Security)**:
+  - Replaced the Argon2id keystore (`--generate-api-key`, `--api-key-store`, `--api-key-hash`) with pure-stdlib, constant-time bearer token authentication (`--web-auth-token`, `--persistent-token`, `--token-file`, `NETPING_WEB_AUTH_TOKEN`), removing `golang.org/x/crypto` from `go.mod` and eliminating `GO-2026-5932`.
+  - Added server-side session management with `HttpOnly; SameSite=Strict` cookies (`/api/v1/auth/login`, `/api/v1/auth/logout`, `/api/v1/auth/status`), per-IP exponential backoff rate limiting (`429 Too Many Requests`), configurable session idle lock (`--session-timeout`), and the interactive `#authModal` Security Guard UI (`#logoutBtn` lock trigger and `DISCONNECTED` SSE indicator) in the Web Dashboard.
+  - Enforced TLS guardrails (`--web-tls-cert`, `--web-tls-key`) for remote web/metrics binds, loopback-only defaults (`127.0.0.1:3000`) on `--listen` / `--trigger-mode`, strict origin allowlisting (`--web-cors-origin`, removing wildcard `*`), and unauthenticated remote `--trigger-mode` protection (`--allow-insecure-trigger`).
+- **XSS Neutralization & Web API Security Hardening**:
+  - Eliminated DOM XSS vectors across the Web Dashboard (`dashboard.html`) by replacing `.innerHTML` template interpolation in event logs, fleet tables, sparklines, tooltips, and legends with safe DOM element creation (`textContent`).
+  - Added strict response security headers (`Content-Security-Policy`, `X-Content-Type-Options: nosniff`, `X-Frame-Options: SAMEORIGIN`, `Referrer-Policy: no-referrer`), URL query-token rejection, export path sandboxing (`--web-export-dir`), `POST`/`DELETE` enforcement on `/api/v1/reset`, `http.MaxBytesReader` payload caps, and a self-contained `/docs` OpenAPI viewer with zero external CDN dependencies.
+- **SSRF, Protocol DoS & Export Durability Fixes**:
+  - Added `validateJWKSURL` SSRF validation in the SSO/OIDC prober to block private, loopback, link-local metadata, and disallowed schemes on public IdP probes.
+  - Hardened Redis (`RESP` bulk size cap), SSH (pre-banner line limit), Memcached & Rsync (line/key caps), and WebSocket (pre-dial CRLF rejection, CSPRNG frame masking keys, response body closure) probers against DoS and injection attacks.
+  - Neutralized CSV/TSV formula injection (CWE-1236) and ANSI/DEL escape sequences in exports/logs, tightened file permissions to `0600`, replaced async subprocess export saving with synchronous atomic temp-file (`Sync` + `Rename`) and atomic SQLite writes, and refactored `cmd/netping.go` (`main() -> os.Exit(run())`) so deferred printer flushing and ephemeral token cleanup always execute on exit.
+- **Testing & Cross-Platform Verification**:
+  - Expanded security unit tests across `pkg/auth`, `pkg/web`, `pkg/probers`, `pkg/utils`, `internal/config`, `internal/printers`, and `cmd`.
+  - Added a Playwright headless Chromium E2E security suite (`tests/e2e/playwright/`) covering `#authModal` login/logout sessions, `429` rate limiting, XSS neutralization, and self-contained `/docs` headers; verified across both Windows and WSL Linux with `go test -race`, `gosec`, `govulncheck`, and Chromium Playwright.
+
 ## v0.6.3 - 2026-08-28
 
 - **WAF-Resilient Probing & Detection Engine (`--waf`)**:

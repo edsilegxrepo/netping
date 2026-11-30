@@ -227,19 +227,20 @@ func TestWebServer_REST_Endpoints(t *testing.T) {
 	assert.Equal(t, "application/json", wExport.Header().Get("Content-Type"))
 	assert.Contains(t, wExport.Body.String(), `"target":"example.com:443"`)
 
-	// Test GET /api (Swagger UI HTML)
+	// Test GET /api (Self-contained OpenAPI Docs HTML)
 	reqDocs := httptest.NewRequest(http.MethodGet, "/api", nil)
 	wDocs := httptest.NewRecorder()
 	server.handleAPIDocs(wDocs, reqDocs)
 	assert.Equal(t, http.StatusOK, wDocs.Code)
-	assert.Contains(t, wDocs.Body.String(), "SwaggerUIBundle")
+	assert.Contains(t, wDocs.Body.String(), "Netping REST API (OpenAPI 3.0.3)")
+	assert.NotContains(t, wDocs.Body.String(), "unpkg.com")
 
-	// Test GET /api/ (Swagger UI HTML with trailing slash)
+	// Test GET /api/ (OpenAPI Docs HTML with trailing slash)
 	reqDocsSlash := httptest.NewRequest(http.MethodGet, "/api/", nil)
 	wDocsSlash := httptest.NewRecorder()
 	server.handleAPIDocs(wDocsSlash, reqDocsSlash)
 	assert.Equal(t, http.StatusOK, wDocsSlash.Code)
-	assert.Contains(t, wDocsSlash.Body.String(), "SwaggerUIBundle")
+	assert.Contains(t, wDocsSlash.Body.String(), "Netping REST API (OpenAPI 3.0.3)")
 
 	// Test GET /api/openapi.json (OpenAPI 3.0 JSON spec)
 	reqSpec := httptest.NewRequest(http.MethodGet, "/api/openapi.json", nil)
@@ -282,7 +283,8 @@ func TestWebServer_REST_Endpoints(t *testing.T) {
 	wDocsAlias := httptest.NewRecorder()
 	server.handleAPIDocs(wDocsAlias, reqDocsAlias)
 	assert.Equal(t, http.StatusOK, wDocsAlias.Code)
-	assert.Contains(t, wDocsAlias.Body.String(), "SwaggerUIBundle")
+	assert.Contains(t, wDocsAlias.Body.String(), "Netping REST API (OpenAPI 3.0.3)")
+	assert.NotContains(t, wDocsAlias.Body.String(), "unpkg.com")
 }
 
 func TestBroadcaster_SetMaxHistory_Trimming(t *testing.T) {
@@ -345,6 +347,7 @@ func TestWebServer_Export_HostSave_AllFormats(t *testing.T) {
 
 	server := NewServer("127.0.0.1:0", st, broadcaster)
 	tmpDir := t.TempDir()
+	server.SetExportDir(tmpDir)
 
 	// Verify streaming GET export delivers TTFB fields
 	t.Run("streaming_export_csv_json", func(t *testing.T) {
@@ -385,13 +388,12 @@ func TestWebServer_Export_HostSave_AllFormats(t *testing.T) {
 			err := json.Unmarshal(w.Body.Bytes(), &res)
 			require.NoError(t, err)
 			assert.True(t, res.Success)
-			assert.Equal(t, outPath, res.Path)
+			assert.Equal(t, filepath.Base(outPath), filepath.Base(res.Path))
+			assert.True(t, strings.EqualFold(outPath, res.Path), "expected %s (case-insensitive), got %s", outPath, res.Path)
 
-			// Verify async background writer completes file creation within 2 seconds
-			assert.Eventually(t, func() bool {
-				info, err := os.Stat(outPath)
-				return err == nil && info.Size() > 0
-			}, 2*time.Second, 50*time.Millisecond, "expected output file %s to be created by async worker", outPath)
+			info, statErr := os.Stat(res.Path)
+			require.NoError(t, statErr)
+			assert.True(t, info.Size() > 0, "expected synchronous export file %s to exist with data", res.Path)
 		})
 	}
 }
@@ -492,14 +494,6 @@ func TestWebServer_Concurrent_SSE_Clients(t *testing.T) {
 	wg.Wait()
 }
 
-type mockValidator struct {
-	validKey string
-}
-
-func (m *mockValidator) ValidateKey(rawKey string) bool {
-	return rawKey == m.validKey
-}
-
 type mockExecutor struct{}
 
 func (m *mockExecutor) Execute(ctx context.Context, req TriggerRequest) (*TriggerResponse, error) {
@@ -515,39 +509,62 @@ func (m *mockExecutor) Execute(ctx context.Context, req TriggerRequest) (*Trigge
 func TestWebServer_TriggerAPI(t *testing.T) {
 	broadcaster := NewBroadcaster()
 	server := NewServer("127.0.0.1:0", nil, broadcaster)
-	validator := &mockValidator{validKey: "np_live_secretkey123"}
-	server.SetKeyValidator(validator)
+	token := strings.Repeat("a", 64)
+	require.NoError(t, server.EnableAuthWithToken(token))
 	server.SetDynamicExecutor(&mockExecutor{})
 
+	newLocalReq := func(method, target, body string) *http.Request {
+		var r *http.Request
+		if body != "" {
+			r = httptest.NewRequest(method, target, strings.NewReader(body))
+		} else {
+			r = httptest.NewRequest(method, target, nil)
+		}
+		r.RemoteAddr = "127.0.0.1:54321"
+		r.Host = "127.0.0.1:3000"
+		return r
+	}
+
 	// 1. Unauthenticated -> 401
-	req := httptest.NewRequest(http.MethodPost, "/api/v1/trigger", strings.NewReader(`{"target":"example.com:80"}`))
+	req := newLocalReq(http.MethodPost, "/api/v1/trigger", `{"target":"example.com:80"}`)
 	w := httptest.NewRecorder()
-	server.handleTrigger(w, req)
+	server.ServeHTTP(w, req)
 	assert.Equal(t, http.StatusUnauthorized, w.Code)
 	assert.Contains(t, w.Body.String(), `"unauthorized"`)
 
-	// 2. Preflight OPTIONS -> 204
-	reqOpt := httptest.NewRequest(http.MethodOptions, "/api/v1/trigger", nil)
+	// 2. Preflight OPTIONS from allowed origin -> 204 (never wildcard *)
+	server.SetAllowedCORSOrigins("https://dash.example.com")
+	reqOpt := newLocalReq(http.MethodOptions, "/api/v1/trigger", "")
+	reqOpt.Header.Set("Origin", "https://dash.example.com")
 	wOpt := httptest.NewRecorder()
-	server.handleTrigger(wOpt, reqOpt)
+	server.ServeHTTP(wOpt, reqOpt)
 	assert.Equal(t, http.StatusNoContent, wOpt.Code)
-	assert.Equal(t, "*", wOpt.Header().Get("Access-Control-Allow-Origin"))
+	assert.Equal(t, "https://dash.example.com", wOpt.Header().Get("Access-Control-Allow-Origin"))
+
+	// Disallowed CORS preflight -> 403
+	reqBadCORS := newLocalReq(http.MethodOptions, "/api/v1/trigger", "")
+	reqBadCORS.Header.Set("Origin", "https://evil.example.com")
+	wBadCORS := httptest.NewRecorder()
+	server.ServeHTTP(wBadCORS, reqBadCORS)
+	assert.Equal(t, http.StatusForbidden, wBadCORS.Code)
+	assert.Empty(t, wBadCORS.Header().Get("Access-Control-Allow-Origin"))
 
 	// 3. Authenticated X-API-Key -> 200
-	reqAuth := httptest.NewRequest(http.MethodPost, "/api/v1/trigger", strings.NewReader(`{"target":"example.com:80"}`))
-	reqAuth.Header.Set("X-API-Key", "np_live_secretkey123")
+	reqAuth := newLocalReq(http.MethodPost, "/api/v1/trigger", `{"target":"example.com:80"}`)
+	reqAuth.Header.Set("X-API-Key", token)
 	wAuth := httptest.NewRecorder()
-	server.handleTrigger(wAuth, reqAuth)
+	server.ServeHTTP(wAuth, reqAuth)
 	assert.Equal(t, http.StatusOK, wAuth.Code)
 	assert.Contains(t, wAuth.Body.String(), `"example.com:80"`)
 
 	// 4. Trigger Status -> 200
-	reqStatus := httptest.NewRequest(http.MethodGet, "/api/v1/trigger/status", nil)
-	reqStatus.Header.Set("Authorization", "Bearer np_live_secretkey123")
+	reqStatus := newLocalReq(http.MethodGet, "/api/v1/trigger/status", "")
+	reqStatus.Header.Set("Authorization", "Bearer "+token)
 	wStatus := httptest.NewRecorder()
-	server.handleTriggerStatus(wStatus, reqStatus)
+	server.ServeHTTP(wStatus, reqStatus)
 	assert.Equal(t, http.StatusOK, wStatus.Code)
 	assert.Contains(t, wStatus.Body.String(), `"mode":"trigger"`)
+	assert.Contains(t, wStatus.Body.String(), `"auth_enabled":true`)
 }
 
 func TestWebServer_URLPrefixAndSubpathRouting(t *testing.T) {
@@ -674,4 +691,181 @@ func TestLatencyComparison_BreakdownDeliveryAndDashboard(t *testing.T) {
 	// 5. Verify fleet mode restrictions in HTML script
 	assert.Contains(t, html, "if (isFleetMode) return;")
 	assert.Contains(t, html, "itemLatencyComp.disabled = isChartHidden || isFleetMode;")
+}
+
+func TestWebServer_Phase0SecurityAndSessionFlow(t *testing.T) {
+	broadcaster := NewBroadcaster()
+	server := NewServer("127.0.0.1:0", nil, broadcaster)
+	token, err := server.EnableAuth()
+	require.NoError(t, err)
+	server.SetDynamicExecutor(&mockExecutor{})
+	server.SetSessionIdleTimeout(15 * time.Minute)
+
+	// 1. Root SPA `/` stays accessible pre-login so `#authModal` can render, while API routes require auth.
+	reqRoot := httptest.NewRequest(http.MethodGet, "/", nil)
+	reqRoot.RemoteAddr = "127.0.0.1:50000"
+	reqRoot.Host = "127.0.0.1:3000"
+	wRoot := httptest.NewRecorder()
+	server.ServeHTTP(wRoot, reqRoot)
+	assert.Equal(t, http.StatusOK, wRoot.Code)
+
+	for _, route := range []string{"/api/v1/health", "/api/v1/metrics", "/api/v1/targets", "/api/v1/probes", "/api/v1/config/history", "/api/v1/export?format=json", "/api/openapi.json", "/docs"} {
+		r := httptest.NewRequest(http.MethodGet, route, nil)
+		r.RemoteAddr = "127.0.0.1:50000"
+		r.Host = "127.0.0.1:3000"
+		w := httptest.NewRecorder()
+		server.ServeHTTP(w, r)
+		assert.Equal(t, http.StatusUnauthorized, w.Code, "expected 401 on %s without credentials", route)
+	}
+
+	// 2. Zero-Leak Policy: ?token= / ?auth= query params must be rejected (401).
+	for _, qp := range []string{"/?token=" + token, "/api/v1/health?auth=" + token} {
+		r := httptest.NewRequest(http.MethodGet, qp, nil)
+		r.RemoteAddr = "127.0.0.1:50000"
+		r.Host = "127.0.0.1:3000"
+		w := httptest.NewRecorder()
+		server.ServeHTTP(w, r)
+		assert.Equal(t, http.StatusUnauthorized, w.Code)
+	}
+
+	// 3. Remote / proxied plaintext HTTP must be rejected with 403 Forbidden.
+	reqRemoteHTTP := httptest.NewRequest(http.MethodGet, "/api/v1/auth/status", nil)
+	reqRemoteHTTP.RemoteAddr = "198.51.100.25:43210"
+	reqRemoteHTTP.Host = "netping.internal"
+	wRemoteHTTP := httptest.NewRecorder()
+	server.ServeHTTP(wRemoteHTTP, reqRemoteHTTP)
+	assert.Equal(t, http.StatusForbidden, wRemoteHTTP.Code)
+
+	// Proxied HTTPS passes TLS gate.
+	reqRemoteHTTPS := httptest.NewRequest(http.MethodGet, "/api/v1/auth/status", nil)
+	reqRemoteHTTPS.RemoteAddr = "198.51.100.25:43210"
+	reqRemoteHTTPS.Host = "netping.internal"
+	reqRemoteHTTPS.Header.Set("X-Forwarded-Proto", "https")
+	wRemoteHTTPS := httptest.NewRecorder()
+	server.ServeHTTP(wRemoteHTTPS, reqRemoteHTTPS)
+	assert.Equal(t, http.StatusOK, wRemoteHTTPS.Code)
+	assert.Contains(t, wRemoteHTTPS.Body.String(), `"authenticated":false`)
+
+	// 4. Rate limiter blocks 6th failed login within 1 minute -> 429 Too Many Requests.
+	for i := 0; i < 5; i++ {
+		rBad := httptest.NewRequest(http.MethodPost, "/api/v1/auth/login", strings.NewReader(`{"token":"wrong"}`))
+		rBad.RemoteAddr = "127.0.0.1:50001"
+		rBad.Host = "127.0.0.1:3000"
+		wBad := httptest.NewRecorder()
+		server.ServeHTTP(wBad, rBad)
+		assert.Equal(t, http.StatusUnauthorized, wBad.Code)
+	}
+	r429 := httptest.NewRequest(http.MethodPost, "/api/v1/auth/login", strings.NewReader(`{"token":"wrong"}`))
+	r429.RemoteAddr = "127.0.0.1:50001"
+	r429.Host = "127.0.0.1:3000"
+	w429 := httptest.NewRecorder()
+	server.ServeHTTP(w429, r429)
+	assert.Equal(t, http.StatusTooManyRequests, w429.Code)
+
+	// 5. Valid login from fresh IP sets HttpOnly + SameSite=Strict cookie & unlocks routes.
+	loginBody := fmt.Sprintf(`{"token":%q}`, token)
+	rGood := httptest.NewRequest(http.MethodPost, "/api/v1/auth/login", strings.NewReader(loginBody))
+	rGood.RemoteAddr = "127.0.0.2:50002"
+	rGood.Host = "127.0.0.1:3000"
+	wGood := httptest.NewRecorder()
+	server.ServeHTTP(wGood, rGood)
+	assert.Equal(t, http.StatusOK, wGood.Code)
+	cookies := wGood.Result().Cookies()
+	require.Len(t, cookies, 1)
+	assert.Equal(t, sessionCookieName, cookies[0].Name)
+	assert.True(t, cookies[0].HttpOnly)
+	assert.Equal(t, http.SameSiteStrictMode, cookies[0].SameSite)
+
+	rWithCookie := httptest.NewRequest(http.MethodPost, "/api/v1/trigger", strings.NewReader(`{"target":"example.com:80"}`))
+	rWithCookie.RemoteAddr = "127.0.0.2:50002"
+	rWithCookie.Host = "127.0.0.1:3000"
+	rWithCookie.AddCookie(cookies[0])
+	wWithCookie := httptest.NewRecorder()
+	server.ServeHTTP(wWithCookie, rWithCookie)
+	assert.Equal(t, http.StatusOK, wWithCookie.Code)
+
+	// 6. Logout revokes session cookie cleanly.
+	rLogout := httptest.NewRequest(http.MethodPost, "/api/v1/auth/logout", nil)
+	rLogout.RemoteAddr = "127.0.0.2:50002"
+	rLogout.Host = "127.0.0.1:3000"
+	rLogout.AddCookie(cookies[0])
+	wLogout := httptest.NewRecorder()
+	server.ServeHTTP(wLogout, rLogout)
+	assert.Equal(t, http.StatusOK, wLogout.Code)
+
+	rAfterLogout := httptest.NewRequest(http.MethodGet, "/api/v1/metrics", nil)
+	rAfterLogout.RemoteAddr = "127.0.0.2:50002"
+	rAfterLogout.Host = "127.0.0.1:3000"
+	rAfterLogout.AddCookie(cookies[0])
+	wAfterLogout := httptest.NewRecorder()
+	server.ServeHTTP(wAfterLogout, rAfterLogout)
+	assert.Equal(t, http.StatusUnauthorized, wAfterLogout.Code)
+
+	// 7. Air-gap /api/docs must not reference unpkg.com external CDN scripts.
+	rDocs := httptest.NewRequest(http.MethodGet, "/api/docs", nil)
+	rDocs.RemoteAddr = "127.0.0.2:50002"
+	rDocs.Host = "127.0.0.1:3000"
+	rDocs.Header.Set("Authorization", "Bearer "+token)
+	wDocs := httptest.NewRecorder()
+	server.ServeHTTP(wDocs, rDocs)
+	assert.Equal(t, http.StatusOK, wDocs.Code)
+	assert.NotContains(t, wDocs.Body.String(), "unpkg.com")
+}
+
+func TestWebServer_ExportSandboxAndResetMethods(t *testing.T) {
+	broadcaster := NewBroadcaster()
+	server := NewServer("127.0.0.1:0", nil, broadcaster)
+
+	// GET /api/v1/reset rejected with 405 Method Not Allowed.
+	rGetReset := httptest.NewRequest(http.MethodGet, "/api/v1/reset", nil)
+	wGetReset := httptest.NewRecorder()
+	server.ServeHTTP(wGetReset, rGetReset)
+	assert.Equal(t, http.StatusMethodNotAllowed, wGetReset.Code)
+
+	// Host-side POST /api/v1/export denied (403) when --web-export-dir is unset.
+	rNoDir := httptest.NewRequest(http.MethodPost, "/api/v1/export", strings.NewReader(`{"format":"json","path":"/tmp/pwn.json"}`))
+	wNoDir := httptest.NewRecorder()
+	server.ServeHTTP(wNoDir, rNoDir)
+	assert.Equal(t, http.StatusForbidden, wNoDir.Code)
+
+	// Path traversal escaping --web-export-dir rejected (403).
+	allowDir := t.TempDir()
+	outsideDir := t.TempDir()
+	server.SetExportDir(allowDir)
+
+	rEscape := httptest.NewRequest(http.MethodPost, "/api/v1/export", strings.NewReader(`{"format":"json","path":"../escape.json"}`))
+	wEscape := httptest.NewRecorder()
+	server.ServeHTTP(wEscape, rEscape)
+	assert.Equal(t, http.StatusForbidden, wEscape.Code)
+
+	rAbsEscape := httptest.NewRequest(http.MethodPost, "/api/v1/export", strings.NewReader(fmt.Sprintf(`{"format":"json","path":%q}`, filepath.Join(outsideDir, "bad.json"))))
+	wAbsEscape := httptest.NewRecorder()
+	server.ServeHTTP(wAbsEscape, rAbsEscape)
+	assert.Equal(t, http.StatusForbidden, wAbsEscape.Code)
+
+	// Valid relative export inside allowDir succeeds cleanly.
+	rInside := httptest.NewRequest(http.MethodPost, "/api/v1/export", strings.NewReader(`{"format":"json","path":"nested/report.json"}`))
+	wInside := httptest.NewRecorder()
+	server.ServeHTTP(wInside, rInside)
+	assert.Equal(t, http.StatusOK, wInside.Code)
+	_, err := os.Stat(filepath.Join(allowDir, "nested", "report.json"))
+	assert.NoError(t, err)
+}
+
+func TestWebServer_StartLoopbackAndTriggerGuardrails(t *testing.T) {
+	// 1. Trigger mode bound to non-loopback without auth or explicit opt-in is refused.
+	srvUnauth := NewServer("0.0.0.0:0", nil, NewBroadcaster())
+	srvUnauth.SetDynamicExecutor(&mockExecutor{})
+	err := srvUnauth.Start(context.Background())
+	assert.Error(t, err)
+	assert.Contains(t, err.Error(), "refusing to bind unauthenticated trigger API")
+
+	// 2. Auth enabled without TLS automatically restricts bind address to 127.0.0.1.
+	srvAuth := NewServer("0.0.0.0:0", nil, NewBroadcaster())
+	_, err = srvAuth.EnableAuth()
+	require.NoError(t, err)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	require.NoError(t, srvAuth.Start(ctx))
+	assert.True(t, strings.HasPrefix(srvAuth.Addr(), "127.0.0.1:"), "expected loopback restriction, got %s", srvAuth.Addr())
 }

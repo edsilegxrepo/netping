@@ -151,8 +151,10 @@ func (m *Memcacheding) Ping(ctx context.Context) ProbeResult {
 	// Send `stats\r\n` to harvest server telemetry
 	_ = conn.SetDeadline(time.Now().Add(m.timeout / 2))
 	if _, err := conn.Write([]byte("stats\r\n")); err == nil {
+		const maxMemcachedStatLines = 2048
+		const maxMemcachedStatKeys = 1024
 		statsMap := make(map[string]string)
-		for {
+		for lineCount := 0; lineCount < maxMemcachedStatLines; lineCount++ {
 			sLine, err := reader.ReadString('\n')
 			if err != nil {
 				break
@@ -161,7 +163,7 @@ func (m *Memcacheding) Ping(ctx context.Context) ProbeResult {
 			if sTrim == "END" || sTrim == "ERROR" {
 				break
 			}
-			if strings.HasPrefix(sTrim, "STAT ") {
+			if strings.HasPrefix(sTrim, "STAT ") && len(statsMap) < maxMemcachedStatKeys {
 				fields := strings.Fields(sTrim)
 				if len(fields) >= 3 {
 					statsMap[fields[1]] = fields[2]

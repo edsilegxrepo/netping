@@ -21,6 +21,7 @@ import (
 	"math"
 	"net"
 	"net/netip"
+	"slices"
 	"sync"
 	"time"
 
@@ -121,10 +122,14 @@ func NewStatistics(opts Options) *Statistics {
 }
 
 func (s *Statistics) IPStr() string {
+	s.Mu.RLock()
+	defer s.Mu.RUnlock()
 	return s.IP.String()
 }
 
 func (s *Statistics) PortStr() string {
+	s.Mu.RLock()
+	defer s.Mu.RUnlock()
 	return fmt.Sprint(s.Port)
 }
 
@@ -138,14 +143,20 @@ func (s *Statistics) SourceAddr() string {
 }
 
 func (s *Statistics) StartTimeFormatted() string {
+	s.Mu.RLock()
+	defer s.Mu.RUnlock()
 	return s.StartTime.Format(time.DateTime)
 }
 
 func (s *Statistics) EndTimeFormatted() string {
+	s.Mu.RLock()
+	defer s.Mu.RUnlock()
 	return s.EndTime.Format(time.DateTime)
 }
 
 func (s *Statistics) ProtocolStr() string {
+	s.Mu.RLock()
+	defer s.Mu.RUnlock()
 	return string(s.Protocol)
 }
 
@@ -153,6 +164,62 @@ func (s *Statistics) RTTStr() string {
 	s.Mu.RLock()
 	defer s.Mu.RUnlock()
 	return fmt.Sprintf("%.3f", s.LatestRTT)
+}
+
+func (s *Statistics) HostnameCopy() string {
+	s.Mu.RLock()
+	defer s.Mu.RUnlock()
+	return s.Hostname
+}
+
+func (s *Statistics) IsDestIP() bool {
+	s.Mu.RLock()
+	defer s.Mu.RUnlock()
+	return s.DestIsIP
+}
+
+func (s *Statistics) IsDestDown() bool {
+	s.Mu.RLock()
+	defer s.Mu.RUnlock()
+	return s.DestWasDown
+}
+
+func (s *Statistics) SetEndTime(t time.Time) {
+	s.Mu.Lock()
+	defer s.Mu.Unlock()
+	s.EndTime = t
+}
+
+// PrepareForPrintStats atomically updates live longest streaks and RTT aggregate summary before printing.
+func (s *Statistics) PrepareForPrintStats(calc func([]float32) RTTResult) {
+	s.Mu.Lock()
+	defer s.Mu.Unlock()
+
+	if s.DestWasDown && !s.StartOfDowntime.IsZero() {
+		setLongestDurationLocked(s.StartOfDowntime, time.Since(s.StartOfDowntime), &s.LongestDowntime)
+	} else if !s.StartOfUptime.IsZero() {
+		setLongestDurationLocked(s.StartOfUptime, time.Since(s.StartOfUptime), &s.LongestUptime)
+	}
+	s.RTTResults = calc(slices.Clone(s.RTT))
+}
+
+func (s *Statistics) IncrementRetriedHostnameLookups() uint {
+	s.Mu.Lock()
+	defer s.Mu.Unlock()
+	s.RetriedHostnameLookups++
+	return s.RetriedHostnameLookups
+}
+
+func (s *Statistics) UpdateResolvedIP(newIP netip.Addr, now time.Time) {
+	s.Mu.Lock()
+	defer s.Mu.Unlock()
+	s.IP = newIP
+	if len(s.HostnameChanges) == 0 || s.HostnameChanges[len(s.HostnameChanges)-1].Addr != newIP {
+		s.HostnameChanges = append(s.HostnameChanges, HostnameChange{
+			Addr: newIP,
+			When: now,
+		})
+	}
 }
 
 // RTTResult holds statistics for round-trip times (RTT) results.
@@ -214,7 +281,10 @@ type Snapshot struct {
 func (s *Statistics) RecordSuccess(rtt float32, now time.Time) {
 	s.Mu.Lock()
 	defer s.Mu.Unlock()
+	s.recordSuccessLocked(rtt, now)
+}
 
+func (s *Statistics) recordSuccessLocked(rtt float32, now time.Time) {
 	s.TotalSuccessfulProbes++
 	s.Successful++
 	s.HasResults = true
@@ -250,6 +320,54 @@ func (s *Statistics) RecordSuccess(rtt float32, now time.Time) {
 	}
 }
 
+func setLongestDurationLocked(startTime time.Time, duration time.Duration, lt *LongestTime) {
+	if duration > lt.Duration {
+		lt.Start = startTime
+		lt.End = startTime.Add(duration)
+		lt.Duration = duration
+	}
+}
+
+// RecordSuccessWithDetails atomically records a successful probe together with protocol diagnostics,
+// phase timings, and uptime/downtime streak recovery under a single lock acquisition.
+func (s *Statistics) RecordSuccessWithDetails(
+	rtt float32,
+	now time.Time,
+	localAddr net.Addr,
+	diag string,
+	dns, tcp, tls, ttfb time.Duration,
+	httpStatus int,
+	certExpiry time.Time,
+) (wasDown bool, downDuration time.Duration) {
+	s.Mu.Lock()
+	defer s.Mu.Unlock()
+
+	s.recordSuccessLocked(rtt, now)
+	if localAddr != nil {
+		s.LocalAddr = localAddr
+	}
+	s.LatestDiagnostics = diag
+	s.LatestDNSTime = dns
+	s.LatestTCPTime = tcp
+	s.LatestTLSTime = tls
+	s.LatestTTFB = ttfb
+	s.LatestHTTPStatus = httpStatus
+	s.LatestCertExpiry = certExpiry
+
+	if s.DestWasDown {
+		s.DestWasDown = false
+		downDuration = now.Sub(s.StartOfDowntime)
+		s.TotalDowntime += downDuration
+		s.DownTime = downDuration
+		setLongestDurationLocked(s.StartOfDowntime, downDuration, &s.LongestDown)
+		s.StartOfUptime = now
+		wasDown = true
+	} else if s.StartOfUptime.IsZero() {
+		s.StartOfUptime = now
+	}
+	return wasDown, downDuration
+}
+
 // RecordFailure updates statistics for a failed probe in O(1) time.
 func (s *Statistics) RecordFailure(reason string, now time.Time) {
 	s.Mu.Lock()
@@ -261,6 +379,139 @@ func (s *Statistics) RecordFailure(reason string, now time.Time) {
 	s.OngoingSuccessfulProbes = 0
 	s.LastUnsuccessfulProbe = now
 	s.LastFailureReason = reason
+}
+
+// RecordFailureWithDowntime atomically records a failed probe and starts downtime tracking if needed.
+func (s *Statistics) RecordFailureWithDowntime(reason string, now time.Time) (ongoingUnsuccessful uint) {
+	s.Mu.Lock()
+	defer s.Mu.Unlock()
+
+	s.TotalUnsuccessfulProbes++
+	s.Failed++
+	s.OngoingUnsuccessfulProbes++
+	s.OngoingSuccessfulProbes = 0
+	s.LastUnsuccessfulProbe = now
+	s.LastFailureReason = reason
+
+	if !s.DestWasDown {
+		s.DestWasDown = true
+		s.StartOfDowntime = now
+	}
+	return s.OngoingUnsuccessfulProbes
+}
+
+// Finalize closes active uptime or downtime streaks at end of probing.
+func (s *Statistics) Finalize(now time.Time) {
+	s.Mu.Lock()
+	defer s.Mu.Unlock()
+
+	s.EndTime = now
+	s.UpTime = s.EndTime.Sub(s.StartTime)
+
+	if s.DestWasDown {
+		if !s.StartOfDowntime.IsZero() {
+			downDuration := s.EndTime.Sub(s.StartOfDowntime)
+			s.TotalDowntime += downDuration
+			s.DownTime = downDuration
+			setLongestDurationLocked(s.StartOfDowntime, downDuration, &s.LongestDown)
+		}
+	} else if !s.StartOfUptime.IsZero() {
+		upDuration := s.EndTime.Sub(s.StartOfUptime)
+		s.TotalUptime += upDuration
+		setLongestDurationLocked(s.StartOfUptime, upDuration, &s.LongestUp)
+	}
+}
+
+// ViewSnapshot provides a complete immutable copy of Statistics safe for concurrent rendering/export without holding locks.
+type ViewSnapshot struct {
+	Hostname                  string
+	IP                        string
+	Port                      uint16
+	Protocol                  string
+	SourceAddr                string
+	DestIsIP                  bool
+	WithTimestamp             bool
+	WithSourceAddress         bool
+	WithDiags                 bool
+	OngoingSuccessfulProbes   uint
+	OngoingUnsuccessfulProbes uint
+	TotalSuccessfulProbes     uint
+	TotalUnsuccessfulProbes   uint
+	LastSuccessfulProbe       time.Time
+	LastUnsuccessfulProbe     time.Time
+	LastFailureReason         string
+	LatestRTT                 float32
+	LatestDiagnostics         string
+	LatestDNSTime             time.Duration
+	LatestTCPTime             time.Duration
+	LatestTLSTime             time.Duration
+	LatestTTFB                time.Duration
+	LatestHTTPStatus          int
+	LatestCertExpiry          time.Time
+	DownTime                  time.Duration
+	TotalUptime               time.Duration
+	TotalDowntime             time.Duration
+	LongestUp                 LongestTime
+	LongestDown               LongestTime
+	RetriedHostnameLookups    uint
+	HostnameChanges           []HostnameChange
+	RTTResults                RTTResult
+	RTT                       []float32
+	Jitter                    float32
+	StartTime                 time.Time
+	EndTime                   time.Time
+}
+
+// View captures an immutable full ViewSnapshot under RLock for lock-free formatting and I/O.
+func (s *Statistics) View() ViewSnapshot {
+	s.Mu.RLock()
+	defer s.Mu.RUnlock()
+
+	return ViewSnapshot{
+		Hostname:                  s.Hostname,
+		IP:                        s.IP.String(),
+		Port:                      s.Port,
+		Protocol:                  string(s.Protocol),
+		SourceAddr:                localAddrStr(s.LocalAddr),
+		DestIsIP:                  s.DestIsIP,
+		WithTimestamp:             s.WithTimestamp,
+		WithSourceAddress:         s.WithSourceAddress,
+		WithDiags:                 s.WithDiags,
+		OngoingSuccessfulProbes:   s.OngoingSuccessfulProbes,
+		OngoingUnsuccessfulProbes: s.OngoingUnsuccessfulProbes,
+		TotalSuccessfulProbes:     s.TotalSuccessfulProbes,
+		TotalUnsuccessfulProbes:   s.TotalUnsuccessfulProbes,
+		LastSuccessfulProbe:       s.LastSuccessfulProbe,
+		LastUnsuccessfulProbe:     s.LastUnsuccessfulProbe,
+		LastFailureReason:         s.LastFailureReason,
+		LatestRTT:                 s.LatestRTT,
+		LatestDiagnostics:         s.LatestDiagnostics,
+		LatestDNSTime:             s.LatestDNSTime,
+		LatestTCPTime:             s.LatestTCPTime,
+		LatestTLSTime:             s.LatestTLSTime,
+		LatestTTFB:                s.LatestTTFB,
+		LatestHTTPStatus:          s.LatestHTTPStatus,
+		LatestCertExpiry:          s.LatestCertExpiry,
+		DownTime:                  s.DownTime,
+		TotalUptime:               s.TotalUptime,
+		TotalDowntime:             s.TotalDowntime,
+		LongestUp:                 s.LongestUp,
+		LongestDown:               s.LongestDown,
+		RetriedHostnameLookups:    s.RetriedHostnameLookups,
+		HostnameChanges:           slices.Clone(s.HostnameChanges),
+		RTTResults:                s.RTTResults,
+		RTT:                       slices.Clone(s.RTT),
+		Jitter:                    s.Jitter,
+		StartTime:                 s.StartTime,
+		EndTime:                   s.EndTime,
+	}
+}
+
+func localAddrStr(addr net.Addr) string {
+	if addr == nil {
+		return ""
+	}
+	return addr.String()
 }
 
 // Snapshot returns an immutable point-in-time snapshot of the statistics.

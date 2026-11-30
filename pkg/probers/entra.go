@@ -21,16 +21,17 @@ import (
 
 // EntraOptions defines configuration parameters for the Microsoft Entra ID prober.
 type EntraOptions struct {
-	Hostname  string
-	TenantID  string
-	IP        netip.Addr
-	Port      uint16
-	URI       string
-	Timeout   time.Duration
-	TLSConfig *tls.Config
-	Dialer    *net.Dialer
-	UseIPv4   bool
-	UseIPv6   bool
+	Hostname   string
+	TenantID   string
+	IP         netip.Addr
+	Port       uint16
+	URI        string
+	Timeout    time.Duration
+	SkipVerify bool
+	TLSConfig  *tls.Config
+	Dialer     *net.Dialer
+	UseIPv4    bool
+	UseIPv6    bool
 }
 
 // Entraing implements probers.Pinger for Microsoft Entra ID (Azure Active Directory) endpoints.
@@ -93,16 +94,7 @@ func NewEntraing(opts EntraOptions) *Entraing {
 	if timeout <= 0 {
 		timeout = 5 * time.Second
 	}
-	tlsConfig := opts.TLSConfig
-	if tlsConfig == nil {
-		tlsConfig = &tls.Config{
-			InsecureSkipVerify: false,
-			MinVersion:         tls.VersionTLS12,
-		}
-	}
-	if tlsConfig.ServerName == "" && opts.Hostname != "" {
-		tlsConfig.ServerName = opts.Hostname
-	}
+	tlsConfig := buildProberTLSConfig(opts.Hostname, opts.SkipVerify, opts.TLSConfig)
 	dialer := opts.Dialer
 	if dialer == nil {
 		dialer = &net.Dialer{
@@ -141,51 +133,12 @@ func (e *Entraing) Ping(ctx context.Context) ProbeResult {
 		return ProbeResult{RTT: time.Since(start), Err: fmt.Errorf("invalid entra target url: %w", err)}
 	}
 
-	var dnsStart, dnsDone time.Time
-	var tcpStart, tcpDone time.Time
-	var tlsStart, tlsDone time.Time
-	var firstByte time.Time
-	var localAddr net.Addr
-	var certExpiry time.Time
-	var tlsState *tls.ConnectionState
-
-	trace := &httptrace.ClientTrace{
-		DNSStart: func(info httptrace.DNSStartInfo) {
-			dnsStart = time.Now()
-		},
-		DNSDone: func(info httptrace.DNSDoneInfo) {
-			dnsDone = time.Now()
-		},
-		ConnectStart: func(network, addr string) {
-			tcpStart = time.Now()
-		},
-		ConnectDone: func(network, addr string, err error) {
-			tcpDone = time.Now()
-		},
-		TLSHandshakeStart: func() {
-			tlsStart = time.Now()
-		},
-		TLSHandshakeDone: func(state tls.ConnectionState, err error) {
-			tlsDone = time.Now()
-			tlsState = &state
-			if len(state.PeerCertificates) > 0 {
-				certExpiry = state.PeerCertificates[0].NotAfter
-			}
-		},
-		GotConn: func(info httptrace.GotConnInfo) {
-			if info.Conn != nil {
-				localAddr = info.Conn.LocalAddr()
-			}
-		},
-		GotFirstResponseByte: func() {
-			firstByte = time.Now()
-		},
-	}
+	tc := NewHTTPTraceCollector(start)
 
 	reqCtx, cancel := context.WithTimeout(ctx, e.timeout)
 	defer cancel()
 
-	httpReq, err := http.NewRequestWithContext(httptrace.WithClientTrace(reqCtx, trace), http.MethodGet, reqURL.String(), nil)
+	httpReq, err := http.NewRequestWithContext(httptrace.WithClientTrace(reqCtx, tc.ClientTrace()), http.MethodGet, reqURL.String(), nil)
 	if err != nil {
 		return ProbeResult{RTT: time.Since(start), Err: fmt.Errorf("failed to create entra http request: %w", err)}
 	}
@@ -219,16 +172,17 @@ func (e *Entraing) Ping(ctx context.Context) ProbeResult {
 
 	resp, err := client.Do(httpReq)
 	rtt := time.Since(start)
+	snap := tc.Snapshot()
 
 	if err != nil {
 		return ProbeResult{
-			LocalAddr:  localAddr,
+			LocalAddr:  snap.LocalAddr,
 			RTT:        rtt,
-			DNSTime:    timeSubOrZero(dnsDone, dnsStart),
-			TCPTime:    timeSubOrZero(tcpDone, tcpStart),
-			TLSTime:    timeSubOrZero(tlsDone, tlsStart),
-			TTFB:       timeSubOrZero(firstByte, start),
-			CertExpiry: certExpiry,
+			DNSTime:    snap.DNSTime,
+			TCPTime:    snap.TCPTime,
+			TLSTime:    snap.TLSTime,
+			TTFB:       snap.TTFB,
+			CertExpiry: snap.CertExpiry,
 			Err:        err,
 		}
 	}
@@ -237,44 +191,49 @@ func (e *Entraing) Ping(ctx context.Context) ProbeResult {
 	bodyBytes, err := io.ReadAll(io.LimitReader(resp.Body, 512*1024))
 	if err != nil && err != io.EOF {
 		return ProbeResult{
-			LocalAddr:  localAddr,
+			LocalAddr:  snap.LocalAddr,
 			RTT:        rtt,
 			HTTPStatus: resp.StatusCode,
-			DNSTime:    timeSubOrZero(dnsDone, dnsStart),
-			TCPTime:    timeSubOrZero(tcpDone, tcpStart),
-			TLSTime:    timeSubOrZero(tlsDone, tlsStart),
-			TTFB:       timeSubOrZero(firstByte, start),
-			CertExpiry: certExpiry,
+			DNSTime:    snap.DNSTime,
+			TCPTime:    snap.TCPTime,
+			TLSTime:    snap.TLSTime,
+			TTFB:       snap.TTFB,
+			CertExpiry: snap.CertExpiry,
 			Err:        fmt.Errorf("failed to read entra response body: %w", err),
 		}
 	}
 
 	if resp.StatusCode < 200 || resp.StatusCode >= 400 {
 		return ProbeResult{
-			LocalAddr:  localAddr,
+			LocalAddr:  snap.LocalAddr,
 			RTT:        rtt,
 			HTTPStatus: resp.StatusCode,
-			DNSTime:    timeSubOrZero(dnsDone, dnsStart),
-			TCPTime:    timeSubOrZero(tcpDone, tcpStart),
-			TLSTime:    timeSubOrZero(tlsDone, tlsStart),
-			TTFB:       timeSubOrZero(firstByte, start),
-			CertExpiry: certExpiry,
+			DNSTime:    snap.DNSTime,
+			TCPTime:    snap.TCPTime,
+			TLSTime:    snap.TLSTime,
+			TTFB:       snap.TTFB,
+			CertExpiry: snap.CertExpiry,
 			Err:        fmt.Errorf("entra discovery returned non-success HTTP status %d %s", resp.StatusCode, resp.Status),
 		}
 	}
 
+	var tlsState *tls.ConnectionState
+	if snap.HasTLSState {
+		st := snap.TLSState
+		tlsState = &st
+	}
 	diags := e.parseDiagnostics(bodyBytes, client, ctx, tlsState)
 
 	return ProbeResult{
-		LocalAddr:   localAddr,
+		LocalAddr:   snap.LocalAddr,
 		RTT:         rtt,
 		HTTPStatus:  resp.StatusCode,
 		Diagnostics: diags,
-		DNSTime:     timeSubOrZero(dnsDone, dnsStart),
-		TCPTime:     timeSubOrZero(tcpDone, tcpStart),
-		TLSTime:     timeSubOrZero(tlsDone, tlsStart),
-		TTFB:        timeSubOrZero(firstByte, start),
-		CertExpiry:  certExpiry,
+		DNSTime:     snap.DNSTime,
+		TCPTime:     snap.TCPTime,
+		TLSTime:     snap.TLSTime,
+		TTFB:        snap.TTFB,
+		CertExpiry:  snap.CertExpiry,
 		Err:         nil,
 	}
 }
@@ -282,35 +241,12 @@ func (e *Entraing) Ping(ctx context.Context) ProbeResult {
 // buildTargetURL constructs the canonical Microsoft Entra ID OpenID discovery URL.
 func (e *Entraing) buildTargetURL() (*url.URL, error) {
 	raw := e.uri
-	if raw == "" {
-		raw = e.hostname
-	}
-	if raw == "" && e.ip.IsValid() {
-		raw = e.ip.String()
-	}
-	if raw == "" {
+	if raw == "" && e.hostname == "" && !e.ip.IsValid() {
 		raw = "login.microsoftonline.com"
 	}
-
-	if !strings.HasPrefix(raw, "http://") && !strings.HasPrefix(raw, "https://") {
-		if e.port == 80 {
-			raw = "http://" + raw
-		} else {
-			raw = "https://" + raw
-		}
-	}
-
-	parsed, err := url.Parse(raw)
+	parsed, err := parseOrBuildHTTPURL(raw, e.hostname, e.ip, e.port, e.port == 80, 80, 443)
 	if err != nil {
-		return nil, err
-	}
-
-	if parsed.Host == "" {
-		return nil, fmt.Errorf("invalid host in entra url: %s", raw)
-	}
-
-	if e.port != 0 && e.port != 443 && e.port != 80 && !strings.Contains(parsed.Host, ":") {
-		parsed.Host = net.JoinHostPort(parsed.Host, fmt.Sprintf("%d", e.port))
+		return nil, fmt.Errorf("entra url: %w", err)
 	}
 
 	// Auto-append discovery path if root

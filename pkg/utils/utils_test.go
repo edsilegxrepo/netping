@@ -33,6 +33,8 @@ func TestSecondsToDuration(t *testing.T) {
 	assert.Equal(t, time.Second, SecondsToDuration(1.0))
 	assert.Equal(t, 500*time.Millisecond, SecondsToDuration(0.5))
 	assert.Equal(t, 2*time.Millisecond, SecondsToDuration(0.002))
+	assert.Equal(t, 500*time.Microsecond, SecondsToDuration(0.0005))
+	assert.Equal(t, 1500*time.Nanosecond, SecondsToDuration(0.0000015))
 }
 
 func TestMaxDuration(t *testing.T) {

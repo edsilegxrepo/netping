@@ -27,6 +27,7 @@ type QueueOptions struct {
 	Port       uint16
 	UseTLS     bool
 	SkipVerify bool
+	TLSConfig  *tls.Config
 	Timeout    time.Duration
 	Dialer     *net.Dialer
 }
@@ -39,6 +40,7 @@ type Queueing struct {
 	port       uint16
 	useTLS     bool
 	skipVerify bool
+	tlsConfig  *tls.Config
 	timeout    time.Duration
 	dialer     *net.Dialer
 }
@@ -74,6 +76,7 @@ func NewQueueing(opts QueueOptions) *Queueing {
 		port:       port,
 		useTLS:     opts.UseTLS,
 		skipVerify: opts.SkipVerify,
+		tlsConfig:  opts.TLSConfig,
 		timeout:    opts.Timeout,
 		dialer:     d,
 	}
@@ -93,13 +96,7 @@ func (q *Queueing) Ping(ctx context.Context) ProbeResult {
 	var err error
 
 	if q.useTLS {
-		tlsConfig := &tls.Config{
-			ServerName: targetHost,
-			// #nosec G402 -- user-configurable TLS verification flag for message queue probing
-			// nosemgrep: problem-based-packs.insecure-transport.go-stdlib.bypass-tls-verification.bypass-tls-verification -- user-configurable TLS verification flag
-			InsecureSkipVerify: q.skipVerify,
-			MinVersion:         tls.VersionTLS12,
-		}
+		tlsConfig := buildProberTLSConfig(targetHost, q.skipVerify, q.tlsConfig)
 		tlsDialer := &tls.Dialer{
 			NetDialer: q.dialer,
 			Config:    tlsConfig,

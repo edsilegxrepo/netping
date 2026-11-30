@@ -24,6 +24,8 @@ type DNSQueryOptions struct {
 	Domain     string
 	IsDoH      bool
 	IsDoT      bool
+	SkipVerify bool
+	TLSConfig  *tls.Config
 	Timeout    time.Duration
 	Dialer     *net.Dialer
 }
@@ -37,6 +39,8 @@ type DNSQueryProber struct {
 	queryIdx   uint64
 	isDoH      bool
 	isDoT      bool
+	skipVerify bool
+	tlsConfig  *tls.Config
 	timeout    time.Duration
 	dialer     *net.Dialer
 	httpClient *http.Client
@@ -79,14 +83,8 @@ func NewDNSQueryProber(opts DNSQueryOptions) *DNSQueryProber {
 	if opts.IsDoH {
 		tr := &http.Transport{
 			DisableKeepAlives: true,
-			// #nosec G402 -- diagnostic DoH prober measuring endpoint latency
-			// nosemgrep: problem-based-packs.insecure-transport.go-stdlib.bypass-tls-verification.bypass-tls-verification -- diagnostic prober measuring latency
-			TLSClientConfig: &tls.Config{
-				ServerName:         opts.Nameserver,
-				InsecureSkipVerify: true,
-				MinVersion:         tls.VersionTLS12,
-			},
-			DialContext: d.DialContext,
+			TLSClientConfig:   buildProberTLSConfig(opts.Nameserver, opts.SkipVerify, opts.TLSConfig),
+			DialContext:       d.DialContext,
 		}
 		client = &http.Client{
 			Transport: tr,
@@ -101,6 +99,8 @@ func NewDNSQueryProber(opts DNSQueryOptions) *DNSQueryProber {
 		domains:    domains,
 		isDoH:      opts.IsDoH,
 		isDoT:      opts.IsDoT,
+		skipVerify: opts.SkipVerify,
+		tlsConfig:  opts.TLSConfig,
 		timeout:    opts.Timeout,
 		dialer:     d,
 		httpClient: client,
@@ -244,8 +244,9 @@ func dissectDNSResponse(msg []byte) (*parsedDNSReply, error) {
 	offset := 12
 	// Skip Question section
 	for i := 0; i < int(qdCount); i++ {
-		_, newOffset, err := parseDNSName(msg, offset)
-		if err != nil {
+		_, newOffset, qErr := parseDNSName(msg, offset)
+		if qErr != nil {
+			offset = len(msg)
 			break
 		}
 		offset = newOffset + 4 // Skip Type (2) + Class (2)
@@ -255,48 +256,21 @@ func dissectDNSResponse(msg []byte) (*parsedDNSReply, error) {
 	}
 
 	var answers []string
-	var minTTL uint32 = 0
+	var minTTL uint32
 
-	// Parse Answer section
-	for i := 0; i < int(anCount); i++ {
-		if offset >= len(msg) {
+	// Parse Answer section (best-effort over partial/truncated RRs)
+	for i := 0; i < int(anCount) && offset < len(msg); i++ {
+		answer, ttl, nextOffset, ok := parseDNSAnswerRR(msg, offset)
+		if !ok {
 			break
 		}
-		_, newOffset, err := parseDNSName(msg, offset)
-		if err != nil {
-			break
-		}
-		offset = newOffset
-		if offset+10 > len(msg) {
-			break
-		}
-
-		rrType := binary.BigEndian.Uint16(msg[offset : offset+2])
-		ttl := binary.BigEndian.Uint32(msg[offset+4 : offset+8])
-		rdLength := int(binary.BigEndian.Uint16(msg[offset+8 : offset+10]))
-		offset += 10
-
 		if minTTL == 0 || (ttl > 0 && ttl < minTTL) {
 			minTTL = ttl
 		}
-
-		if offset+rdLength > len(msg) {
-			break
+		if answer != "" {
+			answers = append(answers, answer)
 		}
-
-		rdata := msg[offset : offset+rdLength]
-		if rrType == 1 && rdLength == 4 { // Type A (IPv4)
-			answers = append(answers, net.IP(rdata).String())
-		} else if rrType == 28 && rdLength == 16 { // Type AAAA (IPv6)
-			answers = append(answers, net.IP(rdata).String())
-		} else if rrType == 5 { // CNAME
-			cname, _, err := parseDNSName(msg, offset)
-			if err == nil && cname != "" {
-				answers = append(answers, fmt.Sprintf("CNAME->%s", cname))
-			}
-		}
-
-		offset += rdLength
+		offset = nextOffset
 	}
 
 	return &parsedDNSReply{
@@ -307,6 +281,36 @@ func dissectDNSResponse(msg []byte) (*parsedDNSReply, error) {
 		QuestionsCnt: qdCount,
 		AnswersCnt:   anCount,
 	}, nil
+}
+
+// parseDNSAnswerRR parses a single Resource Record from an answer section at offset.
+func parseDNSAnswerRR(msg []byte, offset int) (string, uint32, int, bool) {
+	_, rrOffset, nameErr := parseDNSName(msg, offset)
+	if nameErr != nil || rrOffset+10 > len(msg) {
+		return "", 0, len(msg), false
+	}
+
+	rrType := binary.BigEndian.Uint16(msg[rrOffset : rrOffset+2])
+	ttl := binary.BigEndian.Uint32(msg[rrOffset+4 : rrOffset+8])
+	rdLength := int(binary.BigEndian.Uint16(msg[rrOffset+8 : rrOffset+10]))
+	rdataStart := rrOffset + 10
+	if rdataStart+rdLength > len(msg) {
+		return "", 0, len(msg), false
+	}
+
+	rdata := msg[rdataStart : rdataStart+rdLength]
+	var answer string
+	switch {
+	case rrType == 1 && rdLength == 4:
+		answer = net.IP(rdata).String()
+	case rrType == 28 && rdLength == 16:
+		answer = net.IP(rdata).String()
+	case rrType == 5:
+		if cname, _, cnameErr := parseDNSName(msg, rdataStart); cnameErr == nil && cname != "" {
+			answer = fmt.Sprintf("CNAME->%s", cname)
+		}
+	}
+	return answer, ttl, rdataStart + rdLength, true
 }
 
 // Ping sends a DNS query over UDP, DoT (TLS 853), or DoH (HTTPS 443) and extracts deep diagnostics.
@@ -324,10 +328,7 @@ func (d *DNSQueryProber) Ping(ctx context.Context) ProbeResult {
 		if target == "" {
 			target = d.ip.String()
 		}
-		url := fmt.Sprintf("https://%s:%d/dns-query", target, d.port)
-		if d.port == 443 {
-			url = fmt.Sprintf("https://%s/dns-query", target)
-		}
+		url := buildHTTPTargetURL("https", target, d.port, d.port != 443, "/dns-query")
 
 		req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(queryBytes))
 		if err != nil {
@@ -401,13 +402,7 @@ func (d *DNSQueryProber) Ping(ctx context.Context) ProbeResult {
 
 	if d.isDoT {
 		// DoT (RFC 7858 - DNS over TLS)
-		// #nosec G402 -- diagnostic DoT prober measuring endpoint latency
-		// nosemgrep: problem-based-packs.insecure-transport.go-stdlib.bypass-tls-verification.bypass-tls-verification -- diagnostic prober measuring latency
-		tlsConfig := &tls.Config{
-			ServerName:         target,
-			InsecureSkipVerify: true,
-			MinVersion:         tls.VersionTLS12,
-		}
+		tlsConfig := buildProberTLSConfig(target, d.skipVerify, d.tlsConfig)
 		tlsDialer := &tls.Dialer{
 			NetDialer: d.dialer,
 			Config:    tlsConfig,

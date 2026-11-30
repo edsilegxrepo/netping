@@ -17,22 +17,26 @@ import (
 )
 
 type WSOptions struct {
-	Hostname string
-	IP       netip.Addr
-	Port     uint16
-	UseTLS   bool
-	Timeout  time.Duration
-	Dialer   *net.Dialer
+	Hostname   string
+	IP         netip.Addr
+	Port       uint16
+	UseTLS     bool
+	SkipVerify bool
+	TLSConfig  *tls.Config
+	Timeout    time.Duration
+	Dialer     *net.Dialer
 }
 
 // WSing implements Pinger for WebSocket (RFC 6455) upgrade and Ping/Pong frame validation.
 type WSing struct {
-	hostname string
-	ip       netip.Addr
-	port     uint16
-	useTLS   bool
-	timeout  time.Duration
-	dialer   *net.Dialer
+	hostname   string
+	ip         netip.Addr
+	port       uint16
+	useTLS     bool
+	skipVerify bool
+	tlsConfig  *tls.Config
+	timeout    time.Duration
+	dialer     *net.Dialer
 }
 
 // NewWSing constructs a new WebSocket prober.
@@ -52,12 +56,14 @@ func NewWSing(opts WSOptions) *WSing {
 	}
 
 	return &WSing{
-		hostname: opts.Hostname,
-		ip:       opts.IP,
-		port:     port,
-		useTLS:   opts.UseTLS,
-		timeout:  opts.Timeout,
-		dialer:   d,
+		hostname:   opts.Hostname,
+		ip:         opts.IP,
+		port:       port,
+		useTLS:     opts.UseTLS,
+		skipVerify: opts.SkipVerify,
+		tlsConfig:  opts.TLSConfig,
+		timeout:    opts.Timeout,
+		dialer:     d,
 	}
 }
 
@@ -83,10 +89,7 @@ func (w *WSing) Ping(ctx context.Context) ProbeResult {
 	var err error
 
 	if w.useTLS {
-		tlsConfig := &tls.Config{
-			ServerName: targetHost,
-			MinVersion: tls.VersionTLS12,
-		}
+		tlsConfig := buildProberTLSConfig(targetHost, w.skipVerify, w.tlsConfig)
 		tlsDialer := &tls.Dialer{
 			NetDialer: w.dialer,
 			Config:    tlsConfig,

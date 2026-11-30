@@ -2,6 +2,7 @@ package probers
 
 import (
 	"context"
+	"encoding/binary"
 	"fmt"
 	"net"
 	"net/netip"
@@ -35,36 +36,88 @@ func NewICMPing(opts ICMPOptions) ICMPing {
 	}
 }
 
-// Ping sends an ICMP Echo Request and awaits an Echo Reply.
+func openICMPSocket(isIPv6 bool) (conn net.PacketConn, unprivileged bool, err error) {
+	network := "ip4:icmp"
+	bindAddr := "0.0.0.0"
+	if isIPv6 {
+		network = "ip6:ipv6-icmp"
+		bindAddr = "::"
+	}
+	pc, err := net.ListenPacket(network, bindAddr)
+	if err == nil {
+		return pc, false, nil
+	}
+	unprivPC, unprivErr := listenUnprivilegedICMP(isIPv6)
+	if unprivErr == nil {
+		return unprivPC, true, nil
+	}
+	return nil, false, err
+}
+
+// parseICMPEchoReply validates an incoming ICMP Echo Reply packet's type, code, identifier (on raw sockets), and sequence.
+func parseICMPEchoReply(buf []byte, isIPv6 bool, expectedPID, expectedSeq uint16, unprivileged bool) (ttl int, ok bool) {
+	icmpMsg := buf
+	if !isIPv6 && !unprivileged && len(buf) >= 20 && (buf[0]>>4) == 4 {
+		ihl := int(buf[0]&0x0f) * 4
+		if ihl < 20 || len(buf) < ihl+8 {
+			return 0, false
+		}
+		ttl = int(buf[8])
+		icmpMsg = buf[ihl:]
+	}
+	if len(icmpMsg) < 8 {
+		return 0, false
+	}
+
+	expectedType := byte(0) // IPv4 Echo Reply
+	if isIPv6 {
+		expectedType = byte(129) // IPv6 Echo Reply
+	}
+	if icmpMsg[0] != expectedType || icmpMsg[1] != 0 {
+		return 0, false
+	}
+
+	replyID := binary.BigEndian.Uint16(icmpMsg[4:6])
+	replySeq := binary.BigEndian.Uint16(icmpMsg[6:8])
+	if !unprivileged && replyID != expectedPID {
+		return 0, false
+	}
+	if replySeq != expectedSeq {
+		return 0, false
+	}
+	return ttl, true
+}
+
+// Ping sends an ICMP Echo Request and awaits a matching Echo Reply.
 func (i ICMPing) Ping(ctx context.Context) ProbeResult {
 	start := time.Now()
-
-	network := "ip4:icmp"
-	if i.useIPv6 {
-		network = "ip6:ipv6-icmp"
+	timeout := i.timeout
+	if timeout <= 0 {
+		timeout = 2 * time.Second
 	}
 
-	conn, err := net.DialTimeout(network, i.ip.String(), i.timeout)
+	pc, unprivileged, err := openICMPSocket(i.useIPv6)
 	if err != nil {
-		network = "udp4"
-		if i.useIPv6 {
-			network = "udp6"
-		}
-		conn, err = net.DialTimeout(network, i.ip.String(), i.timeout)
-		if err != nil {
-			return ProbeResult{
-				RTT: time.Since(start),
-				Err: fmt.Errorf("icmp socket dial failed: %w", err),
-			}
+		return ProbeResult{
+			RTT: time.Since(start),
+			Err: fmt.Errorf("icmp socket open failed: %w", err),
 		}
 	}
-	defer func() { _ = conn.Close() }()
+	defer func() { _ = pc.Close() }()
 
-	_ = conn.SetDeadline(time.Now().Add(i.timeout))
+	deadline := time.Now().Add(timeout)
+	if ctxDeadline, has := ctx.Deadline(); has && ctxDeadline.Before(deadline) {
+		deadline = ctxDeadline
+	}
+	_ = pc.SetDeadline(deadline)
+	stopWatch := context.AfterFunc(ctx, func() {
+		_ = pc.SetReadDeadline(time.Now())
+	})
+	defer stopWatch()
 
-	seq := atomic.AddUint32(&icmpSeq, 1) & 0xffff
+	seq := uint16(atomic.AddUint32(&icmpSeq, 1) & 0xffff)
 	// #nosec G115 -- PID masked to 16-bit ICMP identifier
-	pid := uint32(os.Getpid()) & 0xffff
+	pid := uint16(os.Getpid()) & 0xffff
 
 	icmpType := byte(8)
 	if i.useIPv6 {
@@ -76,50 +129,56 @@ func (i ICMPing) Ping(ctx context.Context) ProbeResult {
 	packet[1] = 0
 	packet[2] = 0
 	packet[3] = 0
-	packet[4] = byte(pid >> 8)
-	packet[5] = byte(pid & 0xff)
-	packet[6] = byte(seq >> 8)
-	packet[7] = byte(seq & 0xff)
+	binary.BigEndian.PutUint16(packet[4:6], pid)
+	binary.BigEndian.PutUint16(packet[6:8], seq)
 	copy(packet[8:], []byte("tcping ICMP echo probe payload"))
 
 	if !i.useIPv6 {
 		csum := computeChecksum(packet)
-		packet[2] = byte(csum >> 8)
-		packet[3] = byte(csum & 0xff)
+		binary.BigEndian.PutUint16(packet[2:4], csum)
 	}
 
-	if _, err := conn.Write(packet); err != nil {
+	var dstAddr net.Addr
+	if unprivileged {
+		dstAddr = &net.UDPAddr{IP: i.ip.AsSlice()}
+	} else {
+		dstAddr = &net.IPAddr{IP: i.ip.AsSlice()}
+	}
+
+	if _, err := pc.WriteTo(packet, dstAddr); err != nil {
 		return ProbeResult{
-			LocalAddr: conn.LocalAddr(),
+			LocalAddr: pc.LocalAddr(),
 			RTT:       time.Since(start),
 			Err:       fmt.Errorf("icmp send failed: %w", err),
 		}
 	}
 
-	reply := make([]byte, 1024)
-	n, err := conn.Read(reply)
-	rtt := time.Since(start)
-	if err != nil {
-		return ProbeResult{
-			LocalAddr: conn.LocalAddr(),
-			RTT:       rtt,
-			Err:       err,
+	reply := make([]byte, 1500)
+	for {
+		n, _, err := pc.ReadFrom(reply)
+		rtt := time.Since(start)
+		if err != nil {
+			return ProbeResult{
+				LocalAddr: pc.LocalAddr(),
+				RTT:       rtt,
+				Err:       err,
+			}
 		}
-	}
 
-	var diagParts []string
-	diagParts = append(diagParts, fmt.Sprintf("Seq: %d", seq))
-	diagParts = append(diagParts, fmt.Sprintf("Bytes: %d", n))
-	if n >= 9 && reply[0] == 0x45 {
-		ttl := reply[8]
-		diagParts = append(diagParts, fmt.Sprintf("TTL: %d", ttl))
-	}
-
-	return ProbeResult{
-		LocalAddr:   conn.LocalAddr(),
-		RTT:         rtt,
-		Diagnostics: strings.Join(diagParts, ", "),
-		Err:         nil,
+		if ttl, matched := parseICMPEchoReply(reply[:n], i.useIPv6, pid, seq, unprivileged); matched {
+			var diagParts []string
+			diagParts = append(diagParts, fmt.Sprintf("Seq: %d", seq))
+			diagParts = append(diagParts, fmt.Sprintf("Bytes: %d", n))
+			if ttl > 0 {
+				diagParts = append(diagParts, fmt.Sprintf("TTL: %d", ttl))
+			}
+			return ProbeResult{
+				LocalAddr:   pc.LocalAddr(),
+				RTT:         rtt,
+				Diagnostics: strings.Join(diagParts, ", "),
+				Err:         nil,
+			}
+		}
 	}
 }
 

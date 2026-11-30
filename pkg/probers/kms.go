@@ -31,16 +31,17 @@ const (
 
 // KMSOptions defines configuration parameters for KMS and Secrets Vault probers.
 type KMSOptions struct {
-	Type      KMSType
-	Hostname  string
-	IP        netip.Addr
-	Port      uint16
-	URI       string
-	Timeout   time.Duration
-	TLSConfig *tls.Config
-	Dialer    *net.Dialer
-	UseIPv4   bool
-	UseIPv6   bool
+	Type       KMSType
+	Hostname   string
+	IP         netip.Addr
+	Port       uint16
+	URI        string
+	Timeout    time.Duration
+	SkipVerify bool
+	TLSConfig  *tls.Config
+	Dialer     *net.Dialer
+	UseIPv4    bool
+	UseIPv6    bool
 }
 
 // KMSing implements probers.Pinger for Key Management Services and Secrets Vaults.
@@ -88,16 +89,7 @@ func NewKMSing(opts KMSOptions) *KMSing {
 	if timeout <= 0 {
 		timeout = 5 * time.Second
 	}
-	tlsConfig := opts.TLSConfig
-	if tlsConfig == nil {
-		tlsConfig = &tls.Config{
-			InsecureSkipVerify: false,
-			MinVersion:         tls.VersionTLS12,
-		}
-	}
-	if tlsConfig.ServerName == "" && opts.Hostname != "" {
-		tlsConfig.ServerName = opts.Hostname
-	}
+	tlsConfig := buildProberTLSConfig(opts.Hostname, opts.SkipVerify, opts.TLSConfig)
 	dialer := opts.Dialer
 	if dialer == nil {
 		dialer = &net.Dialer{
@@ -131,51 +123,12 @@ func (k *KMSing) Ping(ctx context.Context) ProbeResult {
 		return ProbeResult{RTT: time.Since(start), Err: fmt.Errorf("invalid kms target url: %w", err)}
 	}
 
-	var dnsStart, dnsDone time.Time
-	var tcpStart, tcpDone time.Time
-	var tlsStart, tlsDone time.Time
-	var firstByte time.Time
-	var localAddr net.Addr
-	var certExpiry time.Time
-	var tlsState *tls.ConnectionState
-
-	trace := &httptrace.ClientTrace{
-		DNSStart: func(info httptrace.DNSStartInfo) {
-			dnsStart = time.Now()
-		},
-		DNSDone: func(info httptrace.DNSDoneInfo) {
-			dnsDone = time.Now()
-		},
-		ConnectStart: func(network, addr string) {
-			tcpStart = time.Now()
-		},
-		ConnectDone: func(network, addr string, err error) {
-			tcpDone = time.Now()
-		},
-		TLSHandshakeStart: func() {
-			tlsStart = time.Now()
-		},
-		TLSHandshakeDone: func(state tls.ConnectionState, err error) {
-			tlsDone = time.Now()
-			tlsState = &state
-			if len(state.PeerCertificates) > 0 {
-				certExpiry = state.PeerCertificates[0].NotAfter
-			}
-		},
-		GotConn: func(info httptrace.GotConnInfo) {
-			if info.Conn != nil {
-				localAddr = info.Conn.LocalAddr()
-			}
-		},
-		GotFirstResponseByte: func() {
-			firstByte = time.Now()
-		},
-	}
+	tc := NewHTTPTraceCollector(start)
 
 	reqCtx, cancel := context.WithTimeout(ctx, k.timeout)
 	defer cancel()
 
-	httpReq, err := http.NewRequestWithContext(httptrace.WithClientTrace(reqCtx, trace), http.MethodGet, reqURL.String(), nil)
+	httpReq, err := http.NewRequestWithContext(httptrace.WithClientTrace(reqCtx, tc.ClientTrace()), http.MethodGet, reqURL.String(), nil)
 	if err != nil {
 		return ProbeResult{RTT: time.Since(start), Err: fmt.Errorf("failed to create kms http request: %w", err)}
 	}
@@ -217,16 +170,17 @@ func (k *KMSing) Ping(ctx context.Context) ProbeResult {
 
 	resp, err := client.Do(httpReq)
 	rtt := time.Since(start)
+	snap := tc.Snapshot()
 
 	if err != nil {
 		return ProbeResult{
-			LocalAddr:  localAddr,
+			LocalAddr:  snap.LocalAddr,
 			RTT:        rtt,
-			DNSTime:    timeSubOrZero(dnsDone, dnsStart),
-			TCPTime:    timeSubOrZero(tcpDone, tcpStart),
-			TLSTime:    timeSubOrZero(tlsDone, tlsStart),
-			TTFB:       timeSubOrZero(firstByte, start),
-			CertExpiry: certExpiry,
+			DNSTime:    snap.DNSTime,
+			TCPTime:    snap.TCPTime,
+			TLSTime:    snap.TLSTime,
+			TTFB:       snap.TTFB,
+			CertExpiry: snap.CertExpiry,
 			Err:        err,
 		}
 	}
@@ -235,14 +189,14 @@ func (k *KMSing) Ping(ctx context.Context) ProbeResult {
 	bodyBytes, err := io.ReadAll(io.LimitReader(resp.Body, 512*1024))
 	if err != nil && err != io.EOF {
 		return ProbeResult{
-			LocalAddr:  localAddr,
+			LocalAddr:  snap.LocalAddr,
 			RTT:        rtt,
 			HTTPStatus: resp.StatusCode,
-			DNSTime:    timeSubOrZero(dnsDone, dnsStart),
-			TCPTime:    timeSubOrZero(tcpDone, tcpStart),
-			TLSTime:    timeSubOrZero(tlsDone, tlsStart),
-			TTFB:       timeSubOrZero(firstByte, start),
-			CertExpiry: certExpiry,
+			DNSTime:    snap.DNSTime,
+			TCPTime:    snap.TCPTime,
+			TLSTime:    snap.TLSTime,
+			TTFB:       snap.TTFB,
+			CertExpiry: snap.CertExpiry,
 			Err:        fmt.Errorf("failed to read kms response body: %w", err),
 		}
 	}
@@ -279,30 +233,35 @@ func (k *KMSing) Ping(ctx context.Context) ProbeResult {
 
 	if !isAcceptedStatus {
 		return ProbeResult{
-			LocalAddr:  localAddr,
+			LocalAddr:  snap.LocalAddr,
 			RTT:        rtt,
 			HTTPStatus: resp.StatusCode,
-			DNSTime:    timeSubOrZero(dnsDone, dnsStart),
-			TCPTime:    timeSubOrZero(tcpDone, tcpStart),
-			TLSTime:    timeSubOrZero(tlsDone, tlsStart),
-			TTFB:       timeSubOrZero(firstByte, start),
-			CertExpiry: certExpiry,
+			DNSTime:    snap.DNSTime,
+			TCPTime:    snap.TCPTime,
+			TLSTime:    snap.TLSTime,
+			TTFB:       snap.TTFB,
+			CertExpiry: snap.CertExpiry,
 			Err:        fmt.Errorf("kms endpoint returned non-operational HTTP status %d %s", resp.StatusCode, resp.Status),
 		}
 	}
 
+	var tlsState *tls.ConnectionState
+	if snap.HasTLSState {
+		st := snap.TLSState
+		tlsState = &st
+	}
 	diags := k.parseDiagnostics(detectedType, resp, bodyBytes, tlsState)
 
 	return ProbeResult{
-		LocalAddr:   localAddr,
+		LocalAddr:   snap.LocalAddr,
 		RTT:         rtt,
 		HTTPStatus:  resp.StatusCode,
 		Diagnostics: diags,
-		DNSTime:     timeSubOrZero(dnsDone, dnsStart),
-		TCPTime:     timeSubOrZero(tcpDone, tcpStart),
-		TLSTime:     timeSubOrZero(tlsDone, tlsStart),
-		TTFB:        timeSubOrZero(firstByte, start),
-		CertExpiry:  certExpiry,
+		DNSTime:     snap.DNSTime,
+		TCPTime:     snap.TCPTime,
+		TLSTime:     snap.TLSTime,
+		TTFB:        snap.TTFB,
+		CertExpiry:  snap.CertExpiry,
 		Err:         nil,
 	}
 }
@@ -310,39 +269,14 @@ func (k *KMSing) Ping(ctx context.Context) ProbeResult {
 // buildTargetURL classifies the provider and formats the URL.
 func (k *KMSing) buildTargetURL() (*url.URL, KMSType, error) {
 	raw := k.uri
-	if raw == "" {
-		raw = k.hostname
-	}
-	if raw == "" && k.ip.IsValid() {
-		raw = k.ip.String()
-	}
-	if raw == "" {
+	if raw == "" && k.hostname == "" && !k.ip.IsValid() {
 		raw = "127.0.0.1:8200"
 	}
-
 	detectedType := k.kmsType
-
-	// Add default scheme if missing
-	if !strings.HasPrefix(raw, "http://") && !strings.HasPrefix(raw, "https://") {
-		if k.port == 8200 || strings.Contains(raw, ":8200") {
-			raw = "http://" + raw
-		} else {
-			raw = "https://" + raw
-		}
-	}
-
-	parsed, err := url.Parse(raw)
+	useHTTP := k.port == 8200 || strings.Contains(raw, ":8200")
+	parsed, err := parseOrBuildHTTPURL(raw, k.hostname, k.ip, k.port, useHTTP, 0, 0)
 	if err != nil {
-		return nil, detectedType, err
-	}
-
-	if parsed.Host == "" {
-		return nil, detectedType, fmt.Errorf("invalid host in kms url: %s", raw)
-	}
-
-	// Apply port if provided explicitly and not in host
-	if k.port != 0 && !strings.Contains(parsed.Host, ":") {
-		parsed.Host = net.JoinHostPort(parsed.Host, fmt.Sprintf("%d", k.port))
+		return nil, detectedType, fmt.Errorf("kms url: %w", err)
 	}
 
 	// Detect provider heuristics if AUTO

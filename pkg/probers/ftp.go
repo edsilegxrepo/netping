@@ -14,24 +14,28 @@ import (
 
 // FTPOptions holds configuration for the FTP/FTPS prober.
 type FTPOptions struct {
-	Hostname string
-	IP       netip.Addr
-	Port     uint16
-	UseTLS   bool // Implicit FTPS (port 990)
-	StartTLS bool // Explicit FTPS via AUTH TLS (port 21)
-	Timeout  time.Duration
-	Dialer   *net.Dialer
+	Hostname   string
+	IP         netip.Addr
+	Port       uint16
+	UseTLS     bool // Implicit FTPS (port 990)
+	StartTLS   bool // Explicit FTPS via AUTH TLS (port 21)
+	SkipVerify bool
+	TLSConfig  *tls.Config
+	Timeout    time.Duration
+	Dialer     *net.Dialer
 }
 
 // FTPing implements Pinger for FTP and FTPS protocols with FEAT harvesting and TLS dissection.
 type FTPing struct {
-	hostname string
-	ip       netip.Addr
-	port     uint16
-	useTLS   bool
-	startTLS bool
-	timeout  time.Duration
-	dialer   *net.Dialer
+	hostname   string
+	ip         netip.Addr
+	port       uint16
+	useTLS     bool
+	startTLS   bool
+	skipVerify bool
+	tlsConfig  *tls.Config
+	timeout    time.Duration
+	dialer     *net.Dialer
 }
 
 // NewFTPing constructs a new FTP/FTPS prober.
@@ -51,13 +55,15 @@ func NewFTPing(opts FTPOptions) *FTPing {
 	}
 
 	return &FTPing{
-		hostname: opts.Hostname,
-		ip:       opts.IP,
-		port:     port,
-		useTLS:   opts.UseTLS,
-		startTLS: opts.StartTLS,
-		timeout:  opts.Timeout,
-		dialer:   d,
+		hostname:   opts.Hostname,
+		ip:         opts.IP,
+		port:       port,
+		useTLS:     opts.UseTLS,
+		startTLS:   opts.StartTLS,
+		skipVerify: opts.SkipVerify,
+		tlsConfig:  opts.TLSConfig,
+		timeout:    opts.Timeout,
+		dialer:     d,
 	}
 }
 
@@ -100,13 +106,7 @@ func (f *FTPing) Ping(ctx context.Context) ProbeResult {
 	var err error
 
 	if f.useTLS {
-		// #nosec G402 -- diagnostic FTPS prober measuring connection latency
-		// nosemgrep: problem-based-packs.insecure-transport.go-stdlib.bypass-tls-verification.bypass-tls-verification -- diagnostic prober measuring latency
-		tlsConfig := &tls.Config{
-			ServerName:         targetHost,
-			InsecureSkipVerify: true,
-			MinVersion:         tls.VersionTLS12,
-		}
+		tlsConfig := buildProberTLSConfig(targetHost, f.skipVerify, f.tlsConfig)
 		tlsDialer := &tls.Dialer{
 			NetDialer: f.dialer,
 			Config:    tlsConfig,
@@ -179,13 +179,7 @@ func (f *FTPing) Ping(ctx context.Context) ProbeResult {
 			}
 		}
 
-		// #nosec G402 -- diagnostic AUTH TLS prober measuring handshake latency
-		// nosemgrep: problem-based-packs.insecure-transport.go-stdlib.bypass-tls-verification.bypass-tls-verification -- diagnostic prober measuring latency
-		tlsConn := tls.Client(conn, &tls.Config{
-			ServerName:         targetHost,
-			InsecureSkipVerify: true,
-			MinVersion:         tls.VersionTLS12,
-		})
+		tlsConn := tls.Client(conn, buildProberTLSConfig(targetHost, f.skipVerify, f.tlsConfig))
 		if err := tlsConn.HandshakeContext(ctx); err != nil {
 			return ProbeResult{
 				LocalAddr: conn.LocalAddr(),

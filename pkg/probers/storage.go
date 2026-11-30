@@ -27,6 +27,7 @@ type StorageOptions struct {
 	IP         netip.Addr
 	Port       uint16
 	SkipVerify bool
+	TLSConfig  *tls.Config
 	Timeout    time.Duration
 	Dialer     *net.Dialer
 }
@@ -67,21 +68,11 @@ func NewStorageing(opts StorageOptions) *Storageing {
 		}
 	}
 
-	var url string
-	switch opts.Type {
-	case StorageAzureBlob:
-		if strings.Contains(target, "blob.core.windows.net") || strings.Contains(target, "dfs.core.windows.net") {
-			url = fmt.Sprintf("https://%s:%d/?comp=list", target, port)
-		} else {
-			url = fmt.Sprintf("https://%s:%d/", target, port)
-		}
-	case StorageGCS:
-		url = fmt.Sprintf("https://%s:%d/", target, port)
-	case StorageS3:
-		fallthrough
-	default:
-		url = fmt.Sprintf("https://%s:%d/", target, port)
+	suffix := "/"
+	if opts.Type == StorageAzureBlob && (strings.Contains(target, "blob.core.windows.net") || strings.Contains(target, "dfs.core.windows.net")) {
+		suffix = "/?comp=list"
 	}
+	targetURL := buildHTTPTargetURL("https", target, port, true, suffix)
 
 	dialContext := (&net.Dialer{Timeout: opts.Timeout}).DialContext
 	if opts.Dialer != nil {
@@ -90,14 +81,8 @@ func NewStorageing(opts StorageOptions) *Storageing {
 
 	tr := &http.Transport{
 		DisableKeepAlives: true,
-		TLSClientConfig: &tls.Config{
-			ServerName: opts.Hostname,
-			// #nosec G402 -- user-configurable TLS verification flag for storage probing
-			// nosemgrep: problem-based-packs.insecure-transport.go-stdlib.bypass-tls-verification.bypass-tls-verification -- user-configurable TLS verification flag
-			InsecureSkipVerify: opts.SkipVerify,
-			MinVersion:         tls.VersionTLS12,
-		},
-		DialContext: dialContext,
+		TLSClientConfig:   buildProberTLSConfig(opts.Hostname, opts.SkipVerify, opts.TLSConfig),
+		DialContext:       dialContext,
 	}
 
 	client := &http.Client{
@@ -114,47 +99,17 @@ func NewStorageing(opts StorageOptions) *Storageing {
 		ip:          opts.IP,
 		port:        port,
 		timeout:     opts.Timeout,
-		url:         url,
+		url:         targetURL,
 		httpClient:  client,
 	}
 }
 
 // Ping executes an unauthenticated request to the Cloud Storage endpoint and measures end-to-end timing.
 func (s *Storageing) Ping(ctx context.Context) ProbeResult {
-	var (
-		dnsStart, dnsEnd time.Time
-		tcpStart, tcpEnd time.Time
-		tlsStart, tlsEnd time.Time
-		localAddr        net.Addr
-	)
+	start := time.Now()
+	tc := NewHTTPTraceCollector(start)
 
-	trace := &httptrace.ClientTrace{
-		DNSStart: func(_ httptrace.DNSStartInfo) { dnsStart = time.Now() },
-		DNSDone:  func(_ httptrace.DNSDoneInfo) { dnsEnd = time.Now() },
-		ConnectStart: func(_, _ string) {
-			if dnsStart.IsZero() {
-				dnsStart = time.Now()
-				dnsEnd = dnsStart
-			}
-			tcpStart = time.Now()
-		},
-		ConnectDone: func(_, _ string, _ error) { tcpEnd = time.Now() },
-		TLSHandshakeStart: func() {
-			if tcpStart.IsZero() {
-				tcpStart = time.Now()
-				tcpEnd = tcpStart
-			}
-			tlsStart = time.Now()
-		},
-		TLSHandshakeDone: func(_ tls.ConnectionState, _ error) { tlsEnd = time.Now() },
-		GotConn: func(info httptrace.GotConnInfo) {
-			if info.Conn != nil {
-				localAddr = info.Conn.LocalAddr()
-			}
-		},
-	}
-
-	reqCtx := httptrace.WithClientTrace(ctx, trace)
+	reqCtx := httptrace.WithClientTrace(ctx, tc.ClientTrace())
 	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, s.url, nil)
 	if err != nil {
 		return ProbeResult{Err: err}
@@ -164,12 +119,13 @@ func (s *Storageing) Ping(ctx context.Context) ProbeResult {
 		req.Header.Set("x-ms-version", "2023-08-03")
 	}
 
-	start := time.Now()
+	start = time.Now()
 	resp, err := s.httpClient.Do(req)
 	rtt := time.Since(start)
+	snap := tc.Snapshot()
 	if err != nil {
 		return ProbeResult{
-			LocalAddr: localAddr,
+			LocalAddr: snap.LocalAddr,
 			RTT:       rtt,
 			Err:       err,
 		}
@@ -177,16 +133,9 @@ func (s *Storageing) Ping(ctx context.Context) ProbeResult {
 	defer func() { _ = resp.Body.Close() }()
 	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
 
-	var dnsTime, tcpTime, tlsTime time.Duration
-	if !dnsStart.IsZero() && !dnsEnd.IsZero() {
-		dnsTime = dnsEnd.Sub(dnsStart)
-	}
-	if !tcpStart.IsZero() && !tcpEnd.IsZero() {
-		tcpTime = tcpEnd.Sub(tcpStart)
-	}
-	if !tlsStart.IsZero() && !tlsEnd.IsZero() {
-		tlsTime = tlsEnd.Sub(tlsStart)
-	}
+	dnsTime := snap.DNSTime
+	tcpTime := snap.TCPTime
+	tlsTime := snap.TLSTime
 
 	var certExpiry time.Time
 	if resp.TLS != nil && len(resp.TLS.PeerCertificates) > 0 {
@@ -211,7 +160,7 @@ func (s *Storageing) Ping(ctx context.Context) ProbeResult {
 	}
 
 	return ProbeResult{
-		LocalAddr:   localAddr,
+		LocalAddr:   snap.LocalAddr,
 		RTT:         rtt,
 		DNSTime:     dnsTime,
 		TCPTime:     tcpTime,

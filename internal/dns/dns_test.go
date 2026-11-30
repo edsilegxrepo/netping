@@ -220,3 +220,47 @@ func TestUnmapAddresses(t *testing.T) {
 		t.Errorf("expected %v, got %v", ip4, unmapped)
 	}
 }
+
+func TestSelectAddress_V6FallbackAndTimeout(t *testing.T) {
+	r := NewResolver("", 350*time.Millisecond, false, false)
+	if r.timeout != 350*time.Millisecond {
+		t.Fatalf("expected timeout 350ms, got %v", r.timeout)
+	}
+
+	v6Only := []netip.Addr{netip.MustParseAddr("2001:db8::1")}
+	selected, err := r.selectAddress("v6only.example", v6Only)
+	if err != nil {
+		t.Fatalf("expected IPv6 fallback when no IPv4 exists, got error: %v", err)
+	}
+	if selected != v6Only[0] {
+		t.Fatalf("expected %v, got %v", v6Only[0], selected)
+	}
+
+	if _, err := selectRandomIP(nil); err == nil {
+		t.Fatalf("expected error from selectRandomIP(nil)")
+	}
+}
+
+func TestRetryResolveHostname_ConcurrentRace(t *testing.T) {
+	r := NewResolver("", time.Second, false, false)
+	s := stats.NewStatistics(stats.Options{
+		Hostname: "127.0.0.1",
+		IP:       netip.MustParseAddr("127.0.0.1"),
+		Port:     80,
+	})
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for i := 0; i < 50; i++ {
+			_ = r.RetryResolveHostname(s)
+		}
+	}()
+	for i := 0; i < 50; i++ {
+		_ = s.IPStr()
+		_ = s.HostnameCopy()
+		_ = s.View()
+		_ = HasGlobalIPv6()
+	}
+	<-done
+}

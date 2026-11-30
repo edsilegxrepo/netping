@@ -1,5 +1,22 @@
 # Changelog
 
+## v0.6.5 - 2026-11-21
+
+- **Concurrency, Data Race Elimination & Lock-Free Snapshots**:
+  - Locked `Statistics` getters (`IPStr`, `PortStr`, `StartTimeFormatted`, `EndTimeFormatted`, `ProtocolStr`), added atomic stat mutators (`RecordSuccessWithDetails`, `RecordFailureWithDowntime`, `UpdateResolvedIP`, `PrepareForPrintStats`, `Finalize`), and introduced `Statistics.View() ViewSnapshot` alongside `Snapshot()` so HTTP handlers, Prometheus exporters, DNS retries, and all printers (`plain`, `color`, `json`, `csv`, `sqlite3`, `dashboard`) read immutable snapshots without data races or recursive lock deadlocks.
+  - Added `HTTPTraceCollector` (`pkg/probers/httptrace_helper.go`) to synchronize `httptrace.ClientTrace` callbacks across transport goroutines (`http`, `sso`, `winrm`, `entra`, `kms`, `o365`, `storage`).
+  - Fixed `DynamicEngine` outer `probeLoop` exit on `ctx.Done()`, removed `runtime.LockOSThread()` across probers, and added cancel-aware semaphore acquisition, per-probe timeouts, uptime/downtime `Finalize`, and `--resolve-every-probe` support to `MultiProber`.
+- **Bounded Memory & Shutdown Synchronization**:
+  - Capped TUI dashboard `probeHistory` at `maxTUIProbeHistory = 2000` (`appendProbeHistory` with `clear`), completed `cloneStats` field copying, and replaced sleep-based `DashboardPrinter` / `MultiDashboardPrinter` shutdown with `doneCh` channel synchronization.
+  - Added capacity-and-TTL eviction (`SetStatsLimits`, 4096 entries / 24h TTL) to `DynamicTargetRegistry`, and added history slice compaction (`trimProbeHistory` + `clear`) in `web.Broadcaster`.
+- **Protocol, Network, DNS & TLS Driver Fixes**:
+  - **gRPC**: Sent proper 5-byte length-prefixed request frame, drained `resp.Body` before reading HTTP/2 `Trailer` headers, respected `opts.IP` and `UseTLS`, and bracketed IPv6 hosts.
+  - **ICMP & Traceroute**: Added unprivileged Linux `SOCK_DGRAM` ICMP fallback (`icmp_socket_linux.go`), `context.AfterFunc` deadline unblocking, Echo Reply validation (`parseICMPEchoReply`), IPv6 hop-limit support (`ttl_posix.go`, `ttl_windows.go`), ICMP `TimeExceeded`/`DestUnreachable` listener (`parseTracerouteICMPReply`), `ECONNREFUSED` vs drop classification, and 250ms bounded reverse DNS lookups.
+  - **DNS, NIC, Utils & Prometheus**: Fixed dual-stack IPv6 selection in `selectAddress`, added 30s `HasGlobalIPv6()` cache, honored `NewResolver` timeouts, fixed `selectRandomIP` error returns, added `DialerForNetwork` with invalid-target guards, fixed `SecondsToDuration` sub-millisecond precision, and added multi-target Prometheus `Jitter`/uptime/downtime parity.
+  - **Uniform TLS Verification & IPv6 URLs**: Added configurable `--tls-skip-verify` and `--tls-ca` flags wired through `FactoryOptions` and `buildProberTLSConfig` across all TLS/HTTP probers, standardized IPv6 bracketed URL formatting (`buildHTTPTargetURL`, `parseOrBuildHTTPURL`), extracted `parseDNSAnswerRR`, and resolved all strict `golangci-lint` (`bodyclose`, `nilerr`, `unparam`, `unused`, `errcheck`) findings.
+- **Testing & Cross-Platform Verification**:
+  - Added concurrent `-race`, gRPC HTTP/2 trailer, ICMP/traceroute parsing, LRU/TTL registry eviction, TUI history bounding, IPv6 URL/TLS config, DNS/NIC, `MultiProber`, and sub-millisecond timing unit tests; verified with `go vet`, strict `golangci-lint` (`0 issues`), `go test -race -count=1 ./...`, and integration tests on both Windows and WSL Linux.
+
 ## v0.6.4 - 2026-11-20
 
 - **Web Authentication Overhaul (`ctop`-Aligned Session Security)**:

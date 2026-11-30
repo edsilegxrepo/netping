@@ -149,21 +149,21 @@ func (p *CSVPrinter) Done() {
 
 // Shutdown sets the end time, prints statistics, and calls Done().
 func (p *CSVPrinter) Shutdown(s *stats.Statistics) {
-	s.EndTime = time.Now()
+	s.SetEndTime(time.Now())
 	PrintStats(p, s)
 	p.Done()
 }
 
-func (p *CSVPrinter) writeProbeHeader(s *stats.Statistics) error {
+func (p *CSVPrinter) writeProbeHeader(v stats.ViewSnapshot) error {
 	headers := []string{}
 
-	if s.WithTimestamp {
+	if v.WithTimestamp {
 		headers = append(headers, colTimestamp)
 	}
 
 	headers = append(headers, colStatus, colHostname, colIP, colPort)
 
-	if s.WithSourceAddress {
+	if v.WithSourceAddress {
 		headers = append(headers, colSourceAddress)
 	}
 
@@ -195,41 +195,43 @@ func (p *CSVPrinter) writeStatsHeader() error {
 
 // PrintStart logs the beginning of a TCPing session.
 func (p *CSVPrinter) PrintStart(s *stats.Statistics) {
+	v := s.View()
 	p.mu.Lock()
 	defer p.mu.Unlock()
 
 	if !p.headerWritten {
-		_ = p.writeProbeHeader(s)
+		_ = p.writeProbeHeader(v)
 		_ = p.writeStatsHeader()
 		p.headerWritten = true
-		fmt.Printf("TCPinging %s on port %d - saving the results to: %s\n", s.Hostname, s.Port, p.ProbeFile.Name())
+		fmt.Printf("TCPinging %s on port %d - saving the results to: %s\n", v.Hostname, v.Port, p.ProbeFile.Name())
 	}
 }
 
 // PrintProbeSuccess logs a successful probe to the CSV file.
 func (p *CSVPrinter) PrintProbeSuccess(s *stats.Statistics) {
+	v := s.View()
 	p.mu.Lock()
 	defer p.mu.Unlock()
 
 	record := []string{}
 
-	if s.WithTimestamp {
+	if v.WithTimestamp {
 		record = append(record, time.Now().Format(time.DateTime))
 	}
 
 	record = append(
 		record,
 		"Reply",
-		utils.SanitizeCSVField(s.Hostname),
-		utils.SanitizeCSVField(s.IP.String()),
-		fmt.Sprint(s.Port),
+		utils.SanitizeCSVField(v.Hostname),
+		utils.SanitizeCSVField(v.IP),
+		fmt.Sprint(v.Port),
 	)
 
-	if s.WithSourceAddress {
-		record = append(record, utils.SanitizeCSVField(s.SourceAddr()))
+	if v.WithSourceAddress {
+		record = append(record, utils.SanitizeCSVField(v.SourceAddr))
 	}
 
-	record = append(record, fmt.Sprint(s.OngoingSuccessfulProbes), s.RTTStr())
+	record = append(record, fmt.Sprint(v.OngoingSuccessfulProbes), fmt.Sprintf("%.3f", v.LatestRTT))
 
 	if err := p.ProbeWriter.Write(record); err != nil {
 		p.PrintError("Failed to write success record: %v", err)
@@ -240,28 +242,29 @@ func (p *CSVPrinter) PrintProbeSuccess(s *stats.Statistics) {
 
 // PrintProbeFailure logs a failed probe attempt to the CSV file.
 func (p *CSVPrinter) PrintProbeFailure(s *stats.Statistics) {
+	v := s.View()
 	p.mu.Lock()
 	defer p.mu.Unlock()
 
 	record := []string{}
 
-	if s.WithTimestamp {
+	if v.WithTimestamp {
 		record = append(record, time.Now().Format(time.DateTime))
 	}
 
 	record = append(
 		record,
 		"No Reply",
-		utils.SanitizeCSVField(s.Hostname),
-		utils.SanitizeCSVField(s.IP.String()),
-		fmt.Sprint(s.Port),
+		utils.SanitizeCSVField(v.Hostname),
+		utils.SanitizeCSVField(v.IP),
+		fmt.Sprint(v.Port),
 	)
 
-	if s.WithSourceAddress {
-		record = append(record, utils.SanitizeCSVField(s.SourceAddr()))
+	if v.WithSourceAddress {
+		record = append(record, utils.SanitizeCSVField(v.SourceAddr))
 	}
 
-	record = append(record, fmt.Sprint(s.OngoingUnsuccessfulProbes), "0")
+	record = append(record, fmt.Sprint(v.OngoingUnsuccessfulProbes), "0")
 
 	if err := p.ProbeWriter.Write(record); err != nil {
 		p.PrintError("Failed to write failure record: %v", err)
@@ -282,6 +285,7 @@ func (p *CSVPrinter) PrintRetryingToResolve(hostname string) {
 
 // PrintStatistics logs TCPing statistics to a CSV file.
 func (p *CSVPrinter) PrintStatistics(s *stats.Statistics) {
+	v := s.View()
 	p.mu.Lock()
 	defer p.mu.Unlock()
 
@@ -289,16 +293,16 @@ func (p *CSVPrinter) PrintStatistics(s *stats.Statistics) {
 
 	statistics := [][]string{
 		{"Timestamp", timestamp},
-		{"IP Address", s.IPStr()},
+		{"IP Address", v.IP},
 	}
 
-	if s.IPStr() != s.Hostname {
-		statistics = append(statistics, []string{"Hostname", s.Hostname})
+	if v.IP != v.Hostname {
+		statistics = append(statistics, []string{"Hostname", v.Hostname})
 	}
 
-	statistics = append(statistics, []string{"Port", fmt.Sprintf("%d", s.Port)})
+	statistics = append(statistics, []string{"Port", fmt.Sprintf("%d", v.Port)})
 
-	totalDuration := s.TotalDowntime + s.TotalUptime
+	totalDuration := v.TotalDowntime + v.TotalUptime
 	statistics = append(statistics, []string{
 		"Total Duration",
 		fmt.Sprintf("%.0f", totalDuration.Seconds()),
@@ -307,31 +311,31 @@ func (p *CSVPrinter) PrintStatistics(s *stats.Statistics) {
 
 	statistics = append(statistics, []string{
 		"Total Uptime",
-		utils.DurationToString(s.TotalUptime),
+		utils.DurationToString(v.TotalUptime),
 	},
 	)
 	statistics = append(statistics, []string{
 		"Total Downtime",
-		utils.DurationToString(s.TotalDowntime),
+		utils.DurationToString(v.TotalDowntime),
 	},
 	)
 
-	totalPackets := s.TotalSuccessfulProbes + s.TotalUnsuccessfulProbes
-	packetLoss := (float32(s.TotalUnsuccessfulProbes) / float32(totalPackets)) * 100
+	totalPackets := v.TotalSuccessfulProbes + v.TotalUnsuccessfulProbes
+	packetLoss := (float32(v.TotalUnsuccessfulProbes) / float32(totalPackets)) * 100
 
 	if math.IsNaN(float64(packetLoss)) {
 		packetLoss = 0
 	}
 
 	statistics = append(statistics, []string{"Total Packets", fmt.Sprintf("%d", totalPackets)})
-	statistics = append(statistics, []string{"Total Successful Packets", fmt.Sprintf("%d", s.TotalSuccessfulProbes)})
-	statistics = append(statistics, []string{"Total Unsuccessful Packets", fmt.Sprintf("%d", s.TotalUnsuccessfulProbes)})
+	statistics = append(statistics, []string{"Total Successful Packets", fmt.Sprintf("%d", v.TotalSuccessfulProbes)})
+	statistics = append(statistics, []string{"Total Unsuccessful Packets", fmt.Sprintf("%d", v.TotalUnsuccessfulProbes)})
 	statistics = append(statistics, []string{"Total Packet Loss Percentage", fmt.Sprintf("%.2f", packetLoss)})
 
-	if s.LongestUp.Duration != 0 {
-		longestUptime := fmt.Sprintf("%.0f", s.LongestUp.Duration.Seconds())
-		longestConsecutiveUptimeStart := s.LongestUp.Start.Format(time.DateTime)
-		longestConsecutiveUptimeEnd := s.LongestUp.End.Format(time.DateTime)
+	if v.LongestUp.Duration != 0 {
+		longestUptime := fmt.Sprintf("%.0f", v.LongestUp.Duration.Seconds())
+		longestConsecutiveUptimeStart := v.LongestUp.Start.Format(time.DateTime)
+		longestConsecutiveUptimeEnd := v.LongestUp.End.Format(time.DateTime)
 
 		statistics = append(statistics, []string{"Longest Uptime", longestUptime})
 		statistics = append(statistics, []string{"Longest Consecutive Uptime Start", longestConsecutiveUptimeStart})
@@ -342,10 +346,10 @@ func (p *CSVPrinter) PrintStatistics(s *stats.Statistics) {
 		statistics = append(statistics, []string{"Longest Consecutive Uptime End", "Never"})
 	}
 
-	if s.LongestDown.Duration != 0 {
-		longestDowntime := fmt.Sprintf("%.0f", s.LongestDown.Duration.Seconds())
-		longestConsecutiveDowntimeStart := s.LongestDown.Start.Format(time.DateTime)
-		longestConsecutiveDowntimeEnd := s.LongestDown.End.Format(time.DateTime)
+	if v.LongestDown.Duration != 0 {
+		longestDowntime := fmt.Sprintf("%.0f", v.LongestDown.Duration.Seconds())
+		longestConsecutiveDowntimeStart := v.LongestDown.Start.Format(time.DateTime)
+		longestConsecutiveDowntimeEnd := v.LongestDown.End.Format(time.DateTime)
 
 		statistics = append(statistics, []string{"Longest Downtime", longestDowntime})
 		statistics = append(statistics, []string{"Longest Consecutive Downtime Start", longestConsecutiveDowntimeStart})
@@ -356,21 +360,21 @@ func (p *CSVPrinter) PrintStatistics(s *stats.Statistics) {
 		statistics = append(statistics, []string{"Longest Consecutive Downtime End", "Never"})
 	}
 
-	if s.RetriedHostnameLookups > 0 {
-		statistics = append(statistics, []string{"Hostname Resolve Retries", fmt.Sprintf("%d", s.RetriedHostnameLookups)})
+	if v.RetriedHostnameLookups > 0 {
+		statistics = append(statistics, []string{"Hostname Resolve Retries", fmt.Sprintf("%d", v.RetriedHostnameLookups)})
 	}
 
-	if len(s.HostnameChanges) > 1 {
+	if len(v.HostnameChanges) > 1 {
 		var changes []string
-		for i := 0; i < len(s.HostnameChanges)-1; i++ {
-			if s.HostnameChanges[i].Addr.String() == "" {
+		for i := 0; i < len(v.HostnameChanges)-1; i++ {
+			if v.HostnameChanges[i].Addr.String() == "" {
 				continue
 			}
 
 			changes = append(changes, fmt.Sprintf("from %s to %s at %v",
-				s.HostnameChanges[i].Addr.String(),
-				s.HostnameChanges[i+1].Addr.String(),
-				s.HostnameChanges[i+1].When.Format(time.DateTime),
+				v.HostnameChanges[i].Addr.String(),
+				v.HostnameChanges[i+1].Addr.String(),
+				v.HostnameChanges[i+1].When.Format(time.DateTime),
 			))
 		}
 		statistics = append(statistics, []string{"Hostname Changes", strings.Join(changes, " | ")})
@@ -378,32 +382,32 @@ func (p *CSVPrinter) PrintStatistics(s *stats.Statistics) {
 		statistics = append(statistics, []string{"Hostname Changes", "Never changed"})
 	}
 
-	if s.LastSuccessfulProbe.IsZero() {
+	if v.LastSuccessfulProbe.IsZero() {
 		statistics = append(statistics, []string{"Last Successful Probe", "Never succeeded"})
 	} else {
-		statistics = append(statistics, []string{"Last Successful Probe", s.LastSuccessfulProbe.Format(time.DateTime)})
+		statistics = append(statistics, []string{"Last Successful Probe", v.LastSuccessfulProbe.Format(time.DateTime)})
 	}
 
-	if s.LastUnsuccessfulProbe.IsZero() {
+	if v.LastUnsuccessfulProbe.IsZero() {
 		statistics = append(statistics, []string{"Last Unsuccessful Probe", "Never failed"})
 	} else {
-		statistics = append(statistics, []string{"Last Unsuccessful Probe", s.LastUnsuccessfulProbe.Format(time.DateTime)})
+		statistics = append(statistics, []string{"Last Unsuccessful Probe", v.LastUnsuccessfulProbe.Format(time.DateTime)})
 	}
 
-	if s.RTTResults.HasResults {
-		statistics = append(statistics, []string{"Latency Min", fmt.Sprintf("%.3f", s.RTTResults.Min)})
-		statistics = append(statistics, []string{"Latency Avg", fmt.Sprintf("%.3f", s.RTTResults.Average)})
-		statistics = append(statistics, []string{"Latency Max", fmt.Sprintf("%.3f", s.RTTResults.Max)})
+	if v.RTTResults.HasResults {
+		statistics = append(statistics, []string{"Latency Min", fmt.Sprintf("%.3f", v.RTTResults.Min)})
+		statistics = append(statistics, []string{"Latency Avg", fmt.Sprintf("%.3f", v.RTTResults.Average)})
+		statistics = append(statistics, []string{"Latency Max", fmt.Sprintf("%.3f", v.RTTResults.Max)})
 	} else {
 		statistics = append(statistics, []string{"Latency Min", "N/A"})
 		statistics = append(statistics, []string{"Latency Avg", "N/A"})
 		statistics = append(statistics, []string{"Latency Max", "N/A"})
 	}
 
-	statistics = append(statistics, []string{"Start Timestamp", s.StartTime.Format(time.DateTime)})
+	statistics = append(statistics, []string{"Start Timestamp", v.StartTime.Format(time.DateTime)})
 
-	if !s.EndTime.IsZero() {
-		statistics = append(statistics, []string{"End Timestamp", s.EndTime.Format(time.DateTime)})
+	if !v.EndTime.IsZero() {
+		statistics = append(statistics, []string{"End Timestamp", v.EndTime.Format(time.DateTime)})
 	} else {
 		statistics = append(statistics, []string{"End Timestamp", "In progress"})
 	}

@@ -28,16 +28,17 @@ const wsmanIdentifyRequest = `<?xml version="1.0" encoding="UTF-8"?>
 
 // WinRMOptions defines configuration parameters for the WinRM prober.
 type WinRMOptions struct {
-	Hostname  string
-	IP        netip.Addr
-	Port      uint16
-	UseTLS    bool
-	URI       string
-	Timeout   time.Duration
-	TLSConfig *tls.Config
-	Dialer    *net.Dialer
-	UseIPv4   bool
-	UseIPv6   bool
+	Hostname   string
+	IP         netip.Addr
+	Port       uint16
+	UseTLS     bool
+	URI        string
+	Timeout    time.Duration
+	SkipVerify bool
+	TLSConfig  *tls.Config
+	Dialer     *net.Dialer
+	UseIPv4    bool
+	UseIPv6    bool
 }
 
 // WinRMing implements probers.Pinger for Windows Remote Management (WS-Management).
@@ -75,16 +76,7 @@ func NewWinRMing(opts WinRMOptions) *WinRMing {
 	if timeout <= 0 {
 		timeout = 5 * time.Second
 	}
-	tlsConfig := opts.TLSConfig
-	if tlsConfig == nil {
-		tlsConfig = &tls.Config{
-			InsecureSkipVerify: false,
-			MinVersion:         tls.VersionTLS12,
-		}
-	}
-	if tlsConfig.ServerName == "" && opts.Hostname != "" {
-		tlsConfig.ServerName = opts.Hostname
-	}
+	tlsConfig := buildProberTLSConfig(opts.Hostname, opts.SkipVerify, opts.TLSConfig)
 	dialer := opts.Dialer
 	if dialer == nil {
 		dialer = &net.Dialer{
@@ -113,52 +105,13 @@ func (w *WinRMing) Ping(ctx context.Context) ProbeResult {
 		return ProbeResult{RTT: time.Since(start), Err: fmt.Errorf("invalid winrm target url: %w", err)}
 	}
 
-	var dnsStart, dnsDone time.Time
-	var tcpStart, tcpDone time.Time
-	var tlsStart, tlsDone time.Time
-	var firstByte time.Time
-	var localAddr net.Addr
-	var certExpiry time.Time
-	var tlsState *tls.ConnectionState
-
-	trace := &httptrace.ClientTrace{
-		DNSStart: func(info httptrace.DNSStartInfo) {
-			dnsStart = time.Now()
-		},
-		DNSDone: func(info httptrace.DNSDoneInfo) {
-			dnsDone = time.Now()
-		},
-		ConnectStart: func(network, addr string) {
-			tcpStart = time.Now()
-		},
-		ConnectDone: func(network, addr string, err error) {
-			tcpDone = time.Now()
-		},
-		TLSHandshakeStart: func() {
-			tlsStart = time.Now()
-		},
-		TLSHandshakeDone: func(state tls.ConnectionState, err error) {
-			tlsDone = time.Now()
-			tlsState = &state
-			if len(state.PeerCertificates) > 0 {
-				certExpiry = state.PeerCertificates[0].NotAfter
-			}
-		},
-		GotConn: func(info httptrace.GotConnInfo) {
-			if info.Conn != nil {
-				localAddr = info.Conn.LocalAddr()
-			}
-		},
-		GotFirstResponseByte: func() {
-			firstByte = time.Now()
-		},
-	}
+	tc := NewHTTPTraceCollector(start)
 
 	reqCtx, cancel := context.WithTimeout(ctx, w.timeout)
 	defer cancel()
 
 	bodyReader := bytes.NewReader([]byte(wsmanIdentifyRequest))
-	httpReq, err := http.NewRequestWithContext(httptrace.WithClientTrace(reqCtx, trace), http.MethodPost, reqURL.String(), bodyReader)
+	httpReq, err := http.NewRequestWithContext(httptrace.WithClientTrace(reqCtx, tc.ClientTrace()), http.MethodPost, reqURL.String(), bodyReader)
 	if err != nil {
 		return ProbeResult{RTT: time.Since(start), Err: fmt.Errorf("failed to create winrm http request: %w", err)}
 	}
@@ -192,16 +145,17 @@ func (w *WinRMing) Ping(ctx context.Context) ProbeResult {
 
 	resp, err := client.Do(httpReq)
 	rtt := time.Since(start)
+	snap := tc.Snapshot()
 
 	if err != nil {
 		return ProbeResult{
-			LocalAddr:  localAddr,
+			LocalAddr:  snap.LocalAddr,
 			RTT:        rtt,
-			DNSTime:    timeSubOrZero(dnsDone, dnsStart),
-			TCPTime:    timeSubOrZero(tcpDone, tcpStart),
-			TLSTime:    timeSubOrZero(tlsDone, tlsStart),
-			TTFB:       timeSubOrZero(firstByte, start),
-			CertExpiry: certExpiry,
+			DNSTime:    snap.DNSTime,
+			TCPTime:    snap.TCPTime,
+			TLSTime:    snap.TLSTime,
+			TTFB:       snap.TTFB,
+			CertExpiry: snap.CertExpiry,
 			Err:        err,
 		}
 	}
@@ -210,14 +164,14 @@ func (w *WinRMing) Ping(ctx context.Context) ProbeResult {
 	bodyBytes, err := io.ReadAll(io.LimitReader(resp.Body, 512*1024))
 	if err != nil && err != io.EOF {
 		return ProbeResult{
-			LocalAddr:  localAddr,
+			LocalAddr:  snap.LocalAddr,
 			RTT:        rtt,
 			HTTPStatus: resp.StatusCode,
-			DNSTime:    timeSubOrZero(dnsDone, dnsStart),
-			TCPTime:    timeSubOrZero(tcpDone, tcpStart),
-			TLSTime:    timeSubOrZero(tlsDone, tlsStart),
-			TTFB:       timeSubOrZero(firstByte, start),
-			CertExpiry: certExpiry,
+			DNSTime:    snap.DNSTime,
+			TCPTime:    snap.TCPTime,
+			TLSTime:    snap.TLSTime,
+			TTFB:       snap.TTFB,
+			CertExpiry: snap.CertExpiry,
 			Err:        fmt.Errorf("failed to read winrm response body: %w", err),
 		}
 	}
@@ -225,66 +179,44 @@ func (w *WinRMing) Ping(ctx context.Context) ProbeResult {
 	// Status 200 OK or 401 Unauthorized (with WWW-Authenticate challenge) indicates a live, responding WinRM service
 	if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusUnauthorized {
 		return ProbeResult{
-			LocalAddr:  localAddr,
+			LocalAddr:  snap.LocalAddr,
 			RTT:        rtt,
 			HTTPStatus: resp.StatusCode,
-			DNSTime:    timeSubOrZero(dnsDone, dnsStart),
-			TCPTime:    timeSubOrZero(tcpDone, tcpStart),
-			TLSTime:    timeSubOrZero(tlsDone, tlsStart),
-			TTFB:       timeSubOrZero(firstByte, start),
-			CertExpiry: certExpiry,
+			DNSTime:    snap.DNSTime,
+			TCPTime:    snap.TCPTime,
+			TLSTime:    snap.TLSTime,
+			TTFB:       snap.TTFB,
+			CertExpiry: snap.CertExpiry,
 			Err:        fmt.Errorf("winrm endpoint returned unexpected HTTP status %d %s", resp.StatusCode, resp.Status),
 		}
 	}
 
+	var tlsState *tls.ConnectionState
+	if snap.HasTLSState {
+		st := snap.TLSState
+		tlsState = &st
+	}
 	diags := w.parseDiagnostics(resp, bodyBytes, tlsState)
 
 	return ProbeResult{
-		LocalAddr:   localAddr,
+		LocalAddr:   snap.LocalAddr,
 		RTT:         rtt,
 		HTTPStatus:  resp.StatusCode,
 		Diagnostics: diags,
-		DNSTime:     timeSubOrZero(dnsDone, dnsStart),
-		TCPTime:     timeSubOrZero(tcpDone, tcpStart),
-		TLSTime:     timeSubOrZero(tlsDone, tlsStart),
-		TTFB:        timeSubOrZero(firstByte, start),
-		CertExpiry:  certExpiry,
+		DNSTime:     snap.DNSTime,
+		TCPTime:     snap.TCPTime,
+		TLSTime:     snap.TLSTime,
+		TTFB:        snap.TTFB,
+		CertExpiry:  snap.CertExpiry,
 		Err:         nil,
 	}
 }
 
 // buildTargetURL constructs the canonical WinRM HTTP/HTTPS URL.
 func (w *WinRMing) buildTargetURL() (*url.URL, error) {
-	raw := w.uri
-	if raw == "" {
-		raw = w.hostname
-	}
-	if raw == "" && w.ip.IsValid() {
-		raw = w.ip.String()
-	}
-	if raw == "" {
-		return nil, fmt.Errorf("no target host or uri specified for winrm")
-	}
-
-	if !strings.HasPrefix(raw, "http://") && !strings.HasPrefix(raw, "https://") {
-		if w.useTLS {
-			raw = "https://" + raw
-		} else {
-			raw = "http://" + raw
-		}
-	}
-
-	parsed, err := url.Parse(raw)
+	parsed, err := parseOrBuildHTTPURL(w.uri, w.hostname, w.ip, w.port, !w.useTLS, 80, 443)
 	if err != nil {
-		return nil, err
-	}
-
-	if parsed.Host == "" {
-		return nil, fmt.Errorf("invalid host in winrm url: %s", raw)
-	}
-
-	if !strings.Contains(parsed.Host, ":") && w.port != 0 && w.port != 80 && w.port != 443 {
-		parsed.Host = net.JoinHostPort(parsed.Host, fmt.Sprintf("%d", w.port))
+		return nil, fmt.Errorf("winrm url: %w", err)
 	}
 
 	if parsed.Path == "" || parsed.Path == "/" {

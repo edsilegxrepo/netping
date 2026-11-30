@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"net/netip"
 	"path/filepath"
+	"sync"
 	"testing"
 	"time"
 
@@ -189,4 +190,43 @@ func TestGenerateDefaultExportPath(t *testing.T) {
 	p2 := GenerateDefaultExportPath(true, FormatJSON)
 	assert.Contains(t, p2, "fleet")
 	assert.Contains(t, p2, ".json")
+}
+
+func TestPrinters_ConcurrentStatsRace(t *testing.T) {
+	s := stats.NewStatistics(stats.Options{
+		Hostname: "race.printer.local",
+		IP:       netip.MustParseAddr("127.0.0.1"),
+		Port:     443,
+		Protocol: "HTTPS",
+	})
+	var buf bytes.Buffer
+	jp := &JSONPrinter{encoder: json.NewEncoder(&buf)}
+	var mu sync.Mutex
+
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		for i := 0; i < 60; i++ {
+			s.RecordSuccessWithDetails(float32(i%10)+1, time.Now(), nil, "HTTP/2 200", time.Millisecond, time.Millisecond, time.Millisecond, time.Millisecond, 200, time.Time{})
+			if i%4 == 0 {
+				s.RecordFailureWithDowntime("timeout", time.Now())
+			}
+			if i%7 == 0 {
+				s.UpdateResolvedIP(netip.MustParseAddr("127.0.0.2"), time.Now())
+			}
+		}
+		s.Finalize(time.Now())
+	}()
+	go func() {
+		defer wg.Done()
+		for i := 0; i < 60; i++ {
+			mu.Lock()
+			jp.PrintProbeSuccess(s)
+			jp.PrintProbeFailure(s)
+			jp.PrintStatistics(s)
+			mu.Unlock()
+		}
+	}()
+	wg.Wait()
 }

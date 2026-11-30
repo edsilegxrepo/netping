@@ -99,6 +99,8 @@ func buildPingerForTarget(tCfg config.TargetConfig, cfg config.Config, dialer *n
 		StartTLS:    cfg.StartTLS,
 		FastClose:   cfg.FastClose,
 		URI:         tCfg.URI,
+		SkipVerify:  cfg.TLSSkipVerify,
+		TLSConfig:   cfg.TLSConfig,
 		HTTPMethod:  method,
 		UserAgent:   ua,
 		WAFMode:     waf,
@@ -506,6 +508,8 @@ func run() int {
 			InitialRetryBackoff: cfg.InitialRetryBackoff,
 			MaxRetryBackoff:     cfg.MaxRetryBackoff,
 			RetryJitter:         cfg.RetryJitter,
+			ResolveEveryProbe:   cfg.ResolveEveryProbe,
+			Resolver:            cfg.Resolver,
 			HideLiveLogs:        multiDash != nil,
 			OnProbeEvent:        onMultiProbe,
 		})

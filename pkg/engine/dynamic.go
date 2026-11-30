@@ -152,11 +152,12 @@ func (e *DynamicEngine) Execute(ctx context.Context, req TriggerRequest) (*Trigg
 	var lastRes probers.ProbeResult
 	var lastErrStr, lastErrCode string
 
+	probeLoop:
 	for i := uint(1); i <= count; i++ {
 		if i > 1 {
 			select {
 			case <-ctx.Done():
-				break
+				break probeLoop
 			case <-time.After(interval):
 			}
 		}
@@ -211,27 +212,22 @@ func (e *DynamicEngine) Execute(ctx context.Context, req TriggerRequest) (*Trigg
 		if isFailure {
 			lastErrStr = res.Err.Error()
 			lastErrCode = utils.ClassifyError(res.Err)
-			stat.Mu.Lock()
-			stat.OngoingSuccessfulProbes = 0
-			stat.OngoingUnsuccessfulProbes++
-			stat.Failed++
-			stat.TotalUnsuccessfulProbes++
-			stat.LastUnsuccessfulProbe = now
-			stat.LastFailureReason = lastErrCode
-			stat.Mu.Unlock()
+			stat.RecordFailure(lastErrCode, now)
 		} else {
 			lastErrStr = ""
 			lastErrCode = ""
-			stat.RecordSuccess(float32(rttMs), now)
-			stat.Mu.Lock()
-			stat.LatestDiagnostics = res.Diagnostics
-			stat.LatestDNSTime = res.DNSTime
-			stat.LatestTCPTime = res.TCPTime
-			stat.LatestTLSTime = res.TLSTime
-			stat.LatestTTFB = res.TTFB
-			stat.LatestHTTPStatus = res.HTTPStatus
-			stat.LatestCertExpiry = res.CertExpiry
-			stat.Mu.Unlock()
+			stat.RecordSuccessWithDetails(
+				float32(rttMs),
+				now,
+				res.LocalAddr,
+				res.Diagnostics,
+				res.DNSTime,
+				res.TCPTime,
+				res.TLSTime,
+				res.TTFB,
+				res.HTTPStatus,
+				res.CertExpiry,
+			)
 		}
 
 		snap := stat.Snapshot()

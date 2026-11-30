@@ -27,6 +27,8 @@ type HTTPOptions struct {
 	Method     string
 	UserAgent  string
 	WAFMode    bool
+	SkipVerify bool
+	TLSConfig  *tls.Config
 }
 
 // HTTPing implements Pinger for HTTP and HTTPS protocols with full timing breakdown.
@@ -66,12 +68,8 @@ func NewHTTPing(opts HTTPOptions) *HTTPing {
 		target = opts.IP.String()
 	}
 
-	var url string
-	if (scheme == "https" && port == 443) || (scheme == "http" && port == 80) {
-		url = fmt.Sprintf("%s://%s/", scheme, target)
-	} else {
-		url = fmt.Sprintf("%s://%s:%d/", scheme, target, port)
-	}
+	includePort := !((scheme == "https" && port == 443) || (scheme == "http" && port == 80))
+	targetURL := buildHTTPTargetURL(scheme, target, port, includePort, "/")
 
 	dialer := opts.Dialer
 	if dialer == nil {
@@ -88,12 +86,8 @@ func NewHTTPing(opts HTTPOptions) *HTTPing {
 	tr := &http.Transport{
 		DisableKeepAlives: true,
 		ForceAttemptHTTP2: true,
-		TLSClientConfig: &tls.Config{
-			InsecureSkipVerify: false,
-			ServerName:         opts.Hostname,
-			MinVersion:         tls.VersionTLS12,
-		},
-		DialContext: dialContext,
+		TLSClientConfig:   buildProberTLSConfig(opts.Hostname, opts.SkipVerify, opts.TLSConfig),
+		DialContext:       dialContext,
 	}
 
 	client := &http.Client{
@@ -126,7 +120,7 @@ func NewHTTPing(opts HTTPOptions) *HTTPing {
 
 	return &HTTPing{
 		client:     client,
-		url:        url,
+		url:        targetURL,
 		hostname:   opts.Hostname,
 		ip:         opts.IP,
 		port:       port,
@@ -170,78 +164,27 @@ func (h *HTTPing) Ping(ctx context.Context) ProbeResult {
 		req.Header.Set("Content-Type", "application/octet-stream")
 	}
 
-	var (
-		start          = time.Now()
-		dnsStart       time.Time
-		dnsDone        time.Time
-		connStart      time.Time
-		connDone       time.Time
-		tlsStart       time.Time
-		tlsDone        time.Time
-		firstByte      time.Time
-		localAddr      net.Addr
-		certExpiry     time.Time
-		certSubject    string
-		certIssuer     string
-		tlsVersion     uint16
-		tlsCipherSuite uint16
-		alpnProto      string
-	)
+	start := time.Now()
+	tc := NewHTTPTraceCollector(start)
 
-	trace := &httptrace.ClientTrace{
-		DNSStart: func(_ httptrace.DNSStartInfo) {
-			dnsStart = time.Now()
-		},
-		DNSDone: func(_ httptrace.DNSDoneInfo) {
-			dnsDone = time.Now()
-		},
-		ConnectStart: func(_, _ string) {
-			connStart = time.Now()
-		},
-		ConnectDone: func(_, _ string, _ error) {
-			connDone = time.Now()
-		},
-		TLSHandshakeStart: func() {
-			tlsStart = time.Now()
-		},
-		TLSHandshakeDone: func(state tls.ConnectionState, _ error) {
-			tlsDone = time.Now()
-			tlsVersion = state.Version
-			tlsCipherSuite = state.CipherSuite
-			alpnProto = state.NegotiatedProtocol
-			if len(state.PeerCertificates) > 0 {
-				certExpiry = state.PeerCertificates[0].NotAfter
-				certSubject = state.PeerCertificates[0].Subject.CommonName
-				certIssuer = state.PeerCertificates[0].Issuer.CommonName
-			}
-		},
-		GotConn: func(info httptrace.GotConnInfo) {
-			if info.Conn != nil {
-				localAddr = info.Conn.LocalAddr()
-			}
-		},
-		GotFirstResponseByte: func() {
-			firstByte = time.Now()
-		},
-	}
-
-	req = req.WithContext(httptrace.WithClientTrace(req.Context(), trace))
+	req = req.WithContext(httptrace.WithClientTrace(req.Context(), tc.ClientTrace()))
 
 	resp, err := h.client.Do(req)
+	snap := tc.Snapshot()
 	totalRTT := time.Since(start)
-	if !firstByte.IsZero() {
-		if !dnsStart.IsZero() {
-			totalRTT = firstByte.Sub(dnsStart)
-		} else if !connStart.IsZero() {
-			totalRTT = firstByte.Sub(connStart)
+	if !snap.FirstByte.IsZero() {
+		if !snap.DNSStart.IsZero() {
+			totalRTT = snap.FirstByte.Sub(snap.DNSStart)
+		} else if !snap.ConnStart.IsZero() {
+			totalRTT = snap.FirstByte.Sub(snap.ConnStart)
 		}
-	} else if !connDone.IsZero() && !connStart.IsZero() {
-		totalRTT = connDone.Sub(connStart)
+	} else if !snap.ConnDone.IsZero() && !snap.ConnStart.IsZero() {
+		totalRTT = snap.ConnDone.Sub(snap.ConnStart)
 	}
 
 	if err != nil {
 		return ProbeResult{
-			LocalAddr: localAddr,
+			LocalAddr: snap.LocalAddr,
 			RTT:       totalRTT,
 			Err:       err,
 		}
@@ -250,6 +193,13 @@ func (h *HTTPing) Ping(ctx context.Context) ProbeResult {
 	bodyBytes, _ := io.ReadAll(io.LimitReader(resp.Body, 64*1024))
 	respBodyStr := string(bodyBytes)
 
+	localAddr := snap.LocalAddr
+	certExpiry := snap.CertExpiry
+	certSubject := snap.CertSubject
+	certIssuer := snap.CertIssuer
+	tlsVersion := snap.TLSVersion
+	tlsCipherSuite := snap.TLSCipherSuite
+	alpnProto := snap.ALPNProto
 	if resp.TLS != nil {
 		if tlsVersion == 0 {
 			tlsVersion = resp.TLS.Version
@@ -262,19 +212,10 @@ func (h *HTTPing) Ping(ctx context.Context) ProbeResult {
 		}
 	}
 
-	var dnsTime, tcpTime, tlsTime, ttfb time.Duration
-	if !dnsStart.IsZero() && !dnsDone.IsZero() {
-		dnsTime = dnsDone.Sub(dnsStart)
-	}
-	if !connStart.IsZero() && !connDone.IsZero() {
-		tcpTime = connDone.Sub(connStart)
-	}
-	if !tlsStart.IsZero() && !tlsDone.IsZero() {
-		tlsTime = tlsDone.Sub(tlsStart)
-	}
-	if !firstByte.IsZero() {
-		ttfb = firstByte.Sub(start)
-	}
+	dnsTime := snap.DNSTime
+	tcpTime := snap.TCPTime
+	tlsTime := snap.TLSTime
+	ttfb := snap.TTFB
 
 	if h.expectData != "" && !strings.Contains(respBodyStr, h.expectData) {
 		snippet := strings.TrimSpace(respBodyStr)

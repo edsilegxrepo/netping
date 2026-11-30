@@ -23,7 +23,6 @@ import (
 	"errors"
 	"fmt"
 	"net"
-	"runtime"
 	"time"
 
 	"github.com/edsilegx/netping/pkg/stats"
@@ -122,9 +121,6 @@ func NewProber(pinger Pinger, printer Printer, stat *stats.Statistics, opts Opti
 
 // Probe runs the continuous or count-limited probing loop.
 func (p *Prober) Probe(ctx context.Context) (*stats.Statistics, error) {
-	runtime.LockOSThread()
-	defer runtime.UnlockOSThread()
-
 	var probeCount uint
 
 	defer p.Ticker.Stop()
@@ -138,7 +134,7 @@ func (p *Prober) Probe(ctx context.Context) (*stats.Statistics, error) {
 		case <-p.Ticker.C:
 			pingTime := time.Now()
 
-			if p.opts.ResolveEveryProbe && !p.Statistics.DestIsIP && p.opts.Resolver != nil {
+			if p.opts.ResolveEveryProbe && !p.Statistics.IsDestIP() && p.opts.Resolver != nil {
 				_ = p.opts.Resolver.RetryResolveHostname(p.Statistics)
 			}
 
@@ -190,28 +186,16 @@ func (p *Prober) Probe(ctx context.Context) (*stats.Statistics, error) {
 			}
 
 			if isFailure {
-				p.Statistics.Mu.Lock()
-				p.Statistics.OngoingSuccessfulProbes = 0
-				p.Statistics.OngoingUnsuccessfulProbes++
-				p.Statistics.Failed++
-				p.Statistics.TotalUnsuccessfulProbes++
-				p.Statistics.LastUnsuccessfulProbe = pingTime
-				p.Statistics.LastFailureReason = utils.ClassifyError(res.Err)
-
-				if !p.Statistics.DestWasDown {
-					p.Statistics.DestWasDown = true
-					p.Statistics.StartOfDowntime = pingTime
-				}
-				p.Statistics.Mu.Unlock()
+				ongoingFail := p.Statistics.RecordFailureWithDowntime(utils.ClassifyError(res.Err), pingTime)
 
 				if p.printer != nil && !p.opts.QuietMode {
 					p.printer.PrintProbeFailure(p.Statistics)
 				}
 
-				if p.opts.ShouldRetryResolve && p.Statistics.OngoingUnsuccessfulProbes >= p.opts.RetryResolveAfterNFailures && p.opts.Resolver != nil {
-					p.Statistics.RetriedHostnameLookups++
+				if p.opts.ShouldRetryResolve && ongoingFail >= p.opts.RetryResolveAfterNFailures && p.opts.Resolver != nil {
+					p.Statistics.IncrementRetriedHostnameLookups()
 					if p.printer != nil && !p.opts.QuietMode {
-						p.printer.PrintRetryingToResolve(p.Statistics.Hostname)
+						p.printer.PrintRetryingToResolve(p.Statistics.HostnameCopy())
 					}
 					if err := p.opts.Resolver.RetryResolveHostname(p.Statistics); err != nil {
 						if p.printer != nil {
@@ -220,40 +204,26 @@ func (p *Prober) Probe(ctx context.Context) (*stats.Statistics, error) {
 					}
 				}
 
-				if p.opts.MaxConsecutiveFails > 0 && p.Statistics.OngoingUnsuccessfulProbes >= p.opts.MaxConsecutiveFails {
+				if p.opts.MaxConsecutiveFails > 0 && ongoingFail >= p.opts.MaxConsecutiveFails {
 					p.finalizeStatistics()
 					return p.Statistics, nil
 				}
 			} else {
-				p.Statistics.RecordSuccess(rttMs, pingTime)
-				p.Statistics.Mu.Lock()
-				if res.LocalAddr != nil {
-					p.Statistics.LocalAddr = res.LocalAddr
+				wasDown, _ := p.Statistics.RecordSuccessWithDetails(
+					rttMs,
+					pingTime,
+					res.LocalAddr,
+					res.Diagnostics,
+					res.DNSTime,
+					res.TCPTime,
+					res.TLSTime,
+					res.TTFB,
+					res.HTTPStatus,
+					res.CertExpiry,
+				)
+				if wasDown && p.printer != nil && !p.opts.QuietMode {
+					p.printer.PrintTotalDownTime(p.Statistics)
 				}
-				p.Statistics.LatestDiagnostics = res.Diagnostics
-				p.Statistics.LatestDNSTime = res.DNSTime
-				p.Statistics.LatestTCPTime = res.TCPTime
-				p.Statistics.LatestTLSTime = res.TLSTime
-				p.Statistics.LatestTTFB = res.TTFB
-				p.Statistics.LatestHTTPStatus = res.HTTPStatus
-				p.Statistics.LatestCertExpiry = res.CertExpiry
-
-				if p.Statistics.DestWasDown {
-					p.Statistics.DestWasDown = false
-					downDuration := pingTime.Sub(p.Statistics.StartOfDowntime)
-					p.Statistics.TotalDowntime += downDuration
-					p.Statistics.DownTime = downDuration
-					utils.SetLongestDuration(p.Statistics.StartOfDowntime, downDuration, &p.Statistics.LongestDown)
-					p.Statistics.StartOfUptime = pingTime
-					if p.printer != nil && !p.opts.QuietMode {
-						p.printer.PrintTotalDownTime(p.Statistics)
-					}
-				}
-
-				if p.Statistics.StartOfUptime.IsZero() {
-					p.Statistics.StartOfUptime = pingTime
-				}
-				p.Statistics.Mu.Unlock()
 
 				if p.printer != nil && !p.opts.QuietMode {
 					p.printer.PrintProbeSuccess(p.Statistics)
@@ -276,22 +246,7 @@ func (p *Prober) Probe(ctx context.Context) (*stats.Statistics, error) {
 }
 
 func (p *Prober) finalizeStatistics() {
-	p.Statistics.Mu.Lock()
-	defer p.Statistics.Mu.Unlock()
-
-	p.Statistics.EndTime = time.Now()
-	p.Statistics.UpTime = p.Statistics.EndTime.Sub(p.Statistics.StartTime)
-
-	if p.Statistics.DestWasDown {
-		downDuration := p.Statistics.EndTime.Sub(p.Statistics.StartOfDowntime)
-		p.Statistics.TotalDowntime += downDuration
-		p.Statistics.DownTime = downDuration
-		utils.SetLongestDuration(p.Statistics.StartOfDowntime, downDuration, &p.Statistics.LongestDown)
-	} else {
-		upDuration := p.Statistics.EndTime.Sub(p.Statistics.StartOfUptime)
-		p.Statistics.TotalUptime += upDuration
-		utils.SetLongestDuration(p.Statistics.StartOfUptime, upDuration, &p.Statistics.LongestUp)
-	}
+	p.Statistics.Finalize(time.Now())
 }
 
 // tlsVersionToString maps standard TLS uint16 versions to readable strings.

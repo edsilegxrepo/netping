@@ -2,10 +2,13 @@ package probers
 
 import (
 	"context"
+	"encoding/binary"
+	"errors"
 	"net"
 	"net/netip"
 	"os"
 	"strconv"
+	"strings"
 	"syscall"
 	"time"
 
@@ -50,11 +53,13 @@ func RunTraceroute(ctx context.Context, opts TracerouteOptions, onHop func(hop T
 	if targetHost == "" {
 		targetHost = opts.IP.String()
 	}
-	portStr := strconv.Itoa(int(opts.Port))
-	if opts.Port == 0 {
-		portStr = "80"
+	portNum := opts.Port
+	if portNum == 0 {
+		portNum = 80
 	}
+	portStr := strconv.Itoa(int(portNum))
 	destAddr := net.JoinHostPort(targetHost, portStr)
+	isIPv6 := opts.IP.Is6() || (opts.IP == netip.Addr{} && strings.Contains(targetHost, ":"))
 
 	hops := make([]TraceHop, 0, maxHops)
 
@@ -71,8 +76,8 @@ func RunTraceroute(ctx context.Context, opts TracerouteOptions, onHop func(hop T
 		}
 
 		for p := 0; p < numProbes; p++ {
-			rtt, responderAddr, reached, err := probeTTL(ctx, destAddr, ttl, timeout)
-			if err != nil || rtt == 0 {
+			rtt, responderAddr, reached, timedOut := probeTTL(ctx, destAddr, portNum, isIPv6, ttl, timeout)
+			if timedOut || rtt == 0 {
 				hop.Timeout = true
 			} else {
 				hop.RTTs = append(hop.RTTs, rtt)
@@ -86,10 +91,7 @@ func RunTraceroute(ctx context.Context, opts TracerouteOptions, onHop func(hop T
 		}
 
 		if hop.Addr != nil {
-			names, _ := net.LookupAddr(hop.Addr.String())
-			if len(names) > 0 {
-				hop.Hostname = names[0]
-			}
+			hop.Hostname = lookupAddrBounded(ctx, hop.Addr.String(), 250*time.Millisecond)
 		}
 
 		hops = append(hops, hop)
@@ -105,16 +107,129 @@ func RunTraceroute(ctx context.Context, opts TracerouteOptions, onHop func(hop T
 	return hops, nil
 }
 
-// probeTTL sends a TCP connect probe with a specific IP TTL set on the socket.
-func probeTTL(ctx context.Context, targetAddr string, ttl int, timeout time.Duration) (time.Duration, net.Addr, bool, error) {
-	start := time.Now()
+func lookupAddrBounded(ctx context.Context, rawAddr string, maxWait time.Duration) string {
+	ipStr := rawAddr
+	if host, _, err := net.SplitHostPort(rawAddr); err == nil {
+		ipStr = host
+	}
+	lCtx, cancel := context.WithTimeout(ctx, maxWait)
+	defer cancel()
+	names, err := net.DefaultResolver.LookupAddr(lCtx, ipStr)
+	if err != nil || len(names) == 0 {
+		return ""
+	}
+	return names[0]
+}
 
+func classifyTracerouteDialError(err error) (reached bool, timedOut bool) {
+	if err == nil {
+		return true, false
+	}
+	if os.IsTimeout(err) || errors.Is(err, context.DeadlineExceeded) {
+		return false, true
+	}
+	var sysErr *os.SyscallError
+	if errors.As(err, &sysErr) {
+		var errno syscall.Errno
+		if errors.As(sysErr.Err, &errno) {
+			if errno == 111 || errno == 10061 { // ECONNREFUSED / WSAECONNREFUSED
+				return true, false
+			}
+			return false, false
+		}
+	}
+	lower := strings.ToLower(err.Error())
+	if strings.Contains(lower, "refused") {
+		return true, false
+	}
+	return false, false
+}
+
+func parseTracerouteICMPReply(buf []byte, isIPv6 bool, dstPort uint16) bool {
+	icmpMsg := buf
+	if !isIPv6 && len(buf) >= 20 && (buf[0]>>4) == 4 {
+		ihl := int(buf[0]&0x0f) * 4
+		if ihl < 20 || len(buf) < ihl+8 {
+			return false
+		}
+		icmpMsg = buf[ihl:]
+	}
+	if len(icmpMsg) < 8 {
+		return false
+	}
+
+	if !isIPv6 {
+		// IPv4: TimeExceeded (11) or DestinationUnreachable (3)
+		if icmpMsg[0] != 11 && icmpMsg[0] != 3 {
+			return false
+		}
+		// Embedded IPv4 + 8 bytes of TCP header starts at icmpMsg[8:]
+		emb := icmpMsg[8:]
+		if len(emb) < 24 || (emb[0]>>4) != 4 {
+			return false
+		}
+		embIHL := int(emb[0]&0x0f) * 4
+		if embIHL < 20 || len(emb) < embIHL+4 {
+			return false
+		}
+		embDstPort := binary.BigEndian.Uint16(emb[embIHL+2 : embIHL+4])
+		return embDstPort == dstPort
+	}
+
+	// IPv6: TimeExceeded (3) or DestinationUnreachable (1)
+	if icmpMsg[0] != 3 && icmpMsg[0] != 1 {
+		return false
+	}
+	emb := icmpMsg[8:]
+	if len(emb) < 44 || (emb[0]>>4) != 6 {
+		return false
+	}
+	embDstPort := binary.BigEndian.Uint16(emb[42:44])
+	return embDstPort == dstPort
+}
+
+// probeTTL sends a TCP connect probe with a specific IP TTL/hop-limit set on the socket
+// and listens best-effort for ICMP TimeExceeded/DestUnreachable from intermediate hops.
+func probeTTL(ctx context.Context, targetAddr string, dstPort uint16, isIPv6 bool, ttl int, timeout time.Duration) (time.Duration, net.Addr, bool, bool) {
+	network := "ip4:icmp"
+	bindAddr := "0.0.0.0"
+	tcpNet := "tcp4"
+	if isIPv6 {
+		network = "ip6:ipv6-icmp"
+		bindAddr = "::"
+		tcpNet = "tcp6"
+	}
+
+	icmpCh := make(chan net.Addr, 1)
+	pc, pcErr := net.ListenPacket(network, bindAddr)
+	if pcErr == nil {
+		_ = pc.SetReadDeadline(time.Now().Add(timeout))
+		go func() {
+			buf := make([]byte, 1500)
+			for {
+				n, peer, err := pc.ReadFrom(buf)
+				if err != nil {
+					return
+				}
+				if parseTracerouteICMPReply(buf[:n], isIPv6, dstPort) {
+					select {
+					case icmpCh <- peer:
+					default:
+					}
+					return
+				}
+			}
+		}()
+		defer func() { _ = pc.Close() }()
+	}
+
+	start := time.Now()
 	dialer := &net.Dialer{
 		Timeout: timeout,
 		Control: func(network, address string, c syscall.RawConn) error {
 			var controlErr error
 			err := c.Control(func(fd uintptr) {
-				controlErr = setSocketTTL(fd, ttl)
+				controlErr = setSocketTTL(fd, isIPv6, ttl)
 			})
 			if err != nil {
 				return err
@@ -123,20 +238,26 @@ func probeTTL(ctx context.Context, targetAddr string, ttl int, timeout time.Dura
 		},
 	}
 
-	conn, err := dialer.DialContext(ctx, "tcp", targetAddr)
+	conn, err := dialer.DialContext(ctx, tcpNet, targetAddr)
 	rtt := time.Since(start)
 
 	if err == nil {
 		remoteAddr := conn.RemoteAddr()
 		_ = conn.Close()
-		return rtt, remoteAddr, true, nil
+		return rtt, remoteAddr, true, false
 	}
 
-	// If timeout occurred, return empty
-	if os.IsTimeout(err) {
-		return 0, nil, false, err
+	reached, timedOut := classifyTracerouteDialError(err)
+	if timedOut {
+		return 0, nil, false, true
 	}
 
-	// On TCP RST / Connection Refused from destination, destination host is reached
-	return rtt, nil, true, nil
+	var responderAddr net.Addr
+	if pcErr == nil {
+		select {
+		case responderAddr = <-icmpCh:
+		case <-time.After(15 * time.Millisecond):
+		}
+	}
+	return rtt, responderAddr, reached, false
 }

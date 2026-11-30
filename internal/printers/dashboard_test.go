@@ -274,3 +274,31 @@ func TestDashboard_FailureMessagesNeverCauseScroll(t *testing.T) {
 		assert.LessOrEqual(t, len(modalLinesMulti), size.H-1, "Multi modal at size %dx%d exceeded height limit", size.W, size.H)
 	}
 }
+
+func TestDashboard_ProbeHistoryBoundedAndCloneStatsComplete(t *testing.T) {
+	var hist []SingleProbeExportRecord
+	for i := 0; i < maxTUIProbeHistory+250; i++ {
+		hist = appendProbeHistory(hist, SingleProbeExportRecord{Seq: uint(i + 1), Target: "t1", IsSuccess: true})
+	}
+	assert.Len(t, hist, maxTUIProbeHistory)
+	assert.Equal(t, uint(251), hist[0].Seq)
+	assert.Equal(t, uint(maxTUIProbeHistory+250), hist[len(hist)-1].Seq)
+
+	src := stats.NewStatistics(stats.Options{
+		Hostname: "clone.local",
+		IP:       netip.MustParseAddr("127.0.0.1"),
+		Port:     443,
+		Protocol: "HTTPS",
+	})
+	src.RecordSuccessWithDetails(12.5, time.Now(), nil, "HTTP/2 200", time.Millisecond, 2*time.Millisecond, 3*time.Millisecond, 4*time.Millisecond, 200, time.Now().Add(24*time.Hour))
+	src.RecordFailureWithDowntime("reset", time.Now())
+	src.UpdateResolvedIP(netip.MustParseAddr("127.0.0.2"), time.Now())
+
+	cloned := cloneStats(src)
+	assert.NotSame(t, src, cloned)
+	assert.Equal(t, src.IPStr(), cloned.IPStr())
+	assert.Equal(t, src.LatestDiagnostics, cloned.LatestDiagnostics)
+	assert.Equal(t, src.LatestHTTPStatus, cloned.LatestHTTPStatus)
+	assert.Equal(t, src.LastFailureReason, cloned.LastFailureReason)
+	assert.Equal(t, len(src.HostnameChanges), len(cloned.HostnameChanges))
+}

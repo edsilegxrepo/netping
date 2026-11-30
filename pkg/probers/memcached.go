@@ -13,22 +13,26 @@ import (
 )
 
 type MemcachedOptions struct {
-	Hostname string
-	IP       netip.Addr
-	Port     uint16
-	UseTLS   bool
-	Timeout  time.Duration
-	Dialer   *net.Dialer
+	Hostname   string
+	IP         netip.Addr
+	Port       uint16
+	UseTLS     bool
+	SkipVerify bool
+	TLSConfig  *tls.Config
+	Timeout    time.Duration
+	Dialer     *net.Dialer
 }
 
 // Memcacheding implements Pinger for Memcached protocol health checks with version & STATS harvesting.
 type Memcacheding struct {
-	hostname string
-	ip       netip.Addr
-	port     uint16
-	useTLS   bool
-	timeout  time.Duration
-	dialer   *net.Dialer
+	hostname   string
+	ip         netip.Addr
+	port       uint16
+	useTLS     bool
+	skipVerify bool
+	tlsConfig  *tls.Config
+	timeout    time.Duration
+	dialer     *net.Dialer
 }
 
 // NewMemcacheding constructs a new Memcached prober.
@@ -44,12 +48,14 @@ func NewMemcacheding(opts MemcachedOptions) *Memcacheding {
 	}
 
 	return &Memcacheding{
-		hostname: opts.Hostname,
-		ip:       opts.IP,
-		port:     port,
-		useTLS:   opts.UseTLS,
-		timeout:  opts.Timeout,
-		dialer:   d,
+		hostname:   opts.Hostname,
+		ip:         opts.IP,
+		port:       port,
+		useTLS:     opts.UseTLS,
+		skipVerify: opts.SkipVerify,
+		tlsConfig:  opts.TLSConfig,
+		timeout:    opts.Timeout,
+		dialer:     d,
 	}
 }
 
@@ -82,13 +88,7 @@ func (m *Memcacheding) Ping(ctx context.Context) ProbeResult {
 
 	var tlsDetails string
 	if m.useTLS {
-		// #nosec G402 -- diagnostic Memcached TLS prober measuring latency
-		// nosemgrep: problem-based-packs.insecure-transport.go-stdlib.bypass-tls-verification.bypass-tls-verification -- diagnostic prober measuring latency
-		tlsConfig := &tls.Config{
-			ServerName:         targetHost,
-			InsecureSkipVerify: true,
-			MinVersion:         tls.VersionTLS12,
-		}
+		tlsConfig := buildProberTLSConfig(targetHost, m.skipVerify, m.tlsConfig)
 		tlsDialer := &tls.Dialer{NetDialer: m.dialer, Config: tlsConfig}
 		conn, err = tlsDialer.DialContext(ctx, "tcp", addr)
 		if err == nil {

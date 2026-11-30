@@ -170,6 +170,19 @@ type singleDashboardModel struct {
 	flashTime      time.Time
 }
 
+const maxTUIProbeHistory = 2000
+
+func appendProbeHistory(hist []SingleProbeExportRecord, rec SingleProbeExportRecord) []SingleProbeExportRecord {
+	hist = append(hist, rec)
+	if len(hist) <= maxTUIProbeHistory {
+		return hist
+	}
+	trimmed := make([]SingleProbeExportRecord, maxTUIProbeHistory)
+	copy(trimmed, hist[len(hist)-maxTUIProbeHistory:])
+	clear(hist)
+	return trimmed
+}
+
 // cloneStats creates a safe deep copy of stats.Statistics without copying the internal mutex.
 func cloneStats(s *stats.Statistics) *stats.Statistics {
 	if s == nil {
@@ -182,6 +195,12 @@ func cloneStats(s *stats.Statistics) *stats.Statistics {
 		Port:                      s.Port,
 		IP:                        s.IP,
 		Protocol:                  s.Protocol,
+		DestIsIP:                  s.DestIsIP,
+		DestWasDown:               s.DestWasDown,
+		LocalAddr:                 s.LocalAddr,
+		WithTimestamp:             s.WithTimestamp,
+		WithSourceAddress:         s.WithSourceAddress,
+		WithDiags:                 s.WithDiags,
 		TotalSuccessfulProbes:     s.TotalSuccessfulProbes,
 		TotalUnsuccessfulProbes:   s.TotalUnsuccessfulProbes,
 		OngoingSuccessfulProbes:   s.OngoingSuccessfulProbes,
@@ -190,6 +209,18 @@ func cloneStats(s *stats.Statistics) *stats.Statistics {
 		LastUnsuccessfulProbe:     s.LastUnsuccessfulProbe,
 		StartTime:                 s.StartTime,
 		EndTime:                   s.EndTime,
+		UpTime:                    s.UpTime,
+		DownTime:                  s.DownTime,
+		TotalUptime:               s.TotalUptime,
+		TotalDowntime:             s.TotalDowntime,
+		StartOfUptime:             s.StartOfUptime,
+		StartOfDowntime:           s.StartOfDowntime,
+		LongestUptime:             s.LongestUptime,
+		LongestDowntime:           s.LongestDowntime,
+		LongestUp:                 s.LongestUp,
+		LongestDown:               s.LongestDown,
+		HostnameChanges:           slices.Clone(s.HostnameChanges),
+		RetriedHostnameLookups:    s.RetriedHostnameLookups,
 		RTT:                       slices.Clone(s.RTT),
 		LatestRTT:                 s.LatestRTT,
 		MinRTT:                    s.MinRTT,
@@ -198,8 +229,13 @@ func cloneStats(s *stats.Statistics) *stats.Statistics {
 		CountRTT:                  s.CountRTT,
 		Jitter:                    s.Jitter,
 		LatestDiagnostics:         s.LatestDiagnostics,
+		LatestDNSTime:             s.LatestDNSTime,
+		LatestTCPTime:             s.LatestTCPTime,
+		LatestTLSTime:             s.LatestTLSTime,
+		LatestTTFB:                s.LatestTTFB,
+		LatestHTTPStatus:          s.LatestHTTPStatus,
+		LatestCertExpiry:          s.LatestCertExpiry,
 		LastFailureReason:         s.LastFailureReason,
-		WithDiags:                 s.WithDiags,
 		RTTResults:                s.RTTResults,
 		HasResults:                s.HasResults,
 	}
@@ -362,7 +398,7 @@ func (m *singleDashboardModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			httpStatus = msg.stat.LatestHTTPStatus
 		}
 
-		m.probeHistory = append(m.probeHistory, SingleProbeExportRecord{
+		m.probeHistory = appendProbeHistory(m.probeHistory, SingleProbeExportRecord{
 			Timestamp:   msg.timestamp,
 			Seq:         msg.seq,
 			Target:      m.target,
@@ -877,7 +913,7 @@ func (m *multiDashboardModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 
 		// Record structured probe object for clean export
-		m.probeHistory = append(m.probeHistory, SingleProbeExportRecord{
+		m.probeHistory = appendProbeHistory(m.probeHistory, SingleProbeExportRecord{
 			Timestamp:   msg.timestamp,
 			Seq:         msg.seq,
 			Target:      msg.target,
@@ -1144,6 +1180,7 @@ type DashboardPrinter struct {
 	underlying Printer
 	prog       *tea.Program
 	cancel     context.CancelFunc
+	doneCh     chan struct{}
 	closed     bool
 }
 
@@ -1171,9 +1208,11 @@ func NewDashboardPrinter(target string, port uint16, protocol string, stat *stat
 		stats:      stat,
 		underlying: und,
 		prog:       p,
+		doneCh:     make(chan struct{}),
 	}
 
 	go func() {
+		defer close(dp.doneCh)
 		if _, err := p.Run(); err != nil {
 			fmt.Fprintf(os.Stderr, "Dashboard error: %v\n", err)
 		}
@@ -1188,14 +1227,31 @@ func NewDashboardPrinter(target string, port uint16, protocol string, stat *stat
 	return dp
 }
 
-// Close restores the normal terminal screen buffer.
+// Close restores the normal terminal screen buffer and waits for the TUI program to flush exit.
 func (d *DashboardPrinter) Close() {
 	d.mu.Lock()
-	defer d.mu.Unlock()
-	if !d.closed {
-		d.closed = true
-		if d.prog != nil {
-			d.prog.Quit()
+	if d.closed {
+		done := d.doneCh
+		d.mu.Unlock()
+		if done != nil {
+			select {
+			case <-done:
+			case <-time.After(time.Second):
+			}
+		}
+		return
+	}
+	d.closed = true
+	prog := d.prog
+	done := d.doneCh
+	d.mu.Unlock()
+	if prog != nil {
+		prog.Quit()
+	}
+	if done != nil {
+		select {
+		case <-done:
+		case <-time.After(time.Second):
 		}
 	}
 }
@@ -1271,9 +1327,11 @@ func (d *DashboardPrinter) PrintError(format string, args ...any) {}
 // Shutdown gracefully ends the TUI dashboard session and prints final statistics.
 func (d *DashboardPrinter) Shutdown(s *stats.Statistics) {
 	d.Close()
-	time.Sleep(50 * time.Millisecond) // Ensure alt screen buffer is restored
-	p := NewColorPrinter()
-	PrintStats(p, s)
+	if s != nil {
+		s.SetEndTime(time.Now())
+		p := NewColorPrinter()
+		PrintStats(p, s)
+	}
 }
 
 // FleetTarget represents an individual target endpoint monitored in a multi-target fleet session.
@@ -1293,6 +1351,7 @@ type MultiDashboardPrinter struct {
 	underlying Printer
 	prog       *tea.Program
 	cancel     context.CancelFunc
+	doneCh     chan struct{}
 	closed     bool
 }
 
@@ -1317,9 +1376,11 @@ func NewMultiDashboardPrinter(targets []FleetTarget, underlying ...Printer) *Mul
 		targets:    targets,
 		underlying: und,
 		prog:       p,
+		doneCh:     make(chan struct{}),
 	}
 
 	go func() {
+		defer close(mdp.doneCh)
 		if _, err := p.Run(); err != nil {
 			fmt.Fprintf(os.Stderr, "Multi-Dashboard error: %v\n", err)
 		}
@@ -1334,14 +1395,31 @@ func NewMultiDashboardPrinter(targets []FleetTarget, underlying ...Printer) *Mul
 	return mdp
 }
 
-// Close restores the normal terminal screen buffer.
+// Close restores the normal terminal screen buffer and waits for TUI teardown.
 func (d *MultiDashboardPrinter) Close() {
 	d.mu.Lock()
-	defer d.mu.Unlock()
-	if !d.closed {
-		d.closed = true
-		if d.prog != nil {
-			d.prog.Quit()
+	if d.closed {
+		done := d.doneCh
+		d.mu.Unlock()
+		if done != nil {
+			select {
+			case <-done:
+			case <-time.After(time.Second):
+			}
+		}
+		return
+	}
+	d.closed = true
+	prog := d.prog
+	done := d.doneCh
+	d.mu.Unlock()
+	if prog != nil {
+		prog.Quit()
+	}
+	if done != nil {
+		select {
+		case <-done:
+		case <-time.After(time.Second):
 		}
 	}
 }
@@ -1359,9 +1437,12 @@ func (d *MultiDashboardPrinter) OnProbe(target, proto string, rtt time.Duration,
 		ipStr = ip[0]
 	} else {
 		for _, t := range d.targets {
-			if t.Target == target && t.Stats != nil && t.Stats.IP.IsValid() {
-				ipStr = t.Stats.IP.String()
-				break
+			if t.Target == target && t.Stats != nil {
+				resolved := t.Stats.IPStr()
+				if resolved != "" && resolved != "invalid IP" {
+					ipStr = resolved
+					break
+				}
 			}
 		}
 	}

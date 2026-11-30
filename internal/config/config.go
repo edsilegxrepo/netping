@@ -17,6 +17,8 @@
 package config
 
 import (
+	"crypto/tls"
+	"crypto/x509"
 	"flag"
 	"fmt"
 	"net/netip"
@@ -207,6 +209,9 @@ type Config struct {
 	WebAuthTokenFile           string
 	WebTLSCert                 string
 	WebTLSKey                  string
+	TLSSkipVerify              bool
+	TLSCAFile                  string
+	TLSConfig                  *tls.Config
 	SessionTimeout             int
 	WebExportDir               string
 	WebCORSOrigin              string
@@ -338,6 +343,8 @@ type flagOptions struct {
 	tokenFile                          *string
 	webTLSCert                         *string
 	webTLSKey                          *string
+	tlsSkipVerify                      *bool
+	tlsCAFile                          *string
 	sessionTimeout                     *int
 	webExportDir                       *string
 	webCORSOrigin                      *string
@@ -456,6 +463,8 @@ func registerFlags(fs *flag.FlagSet) flagOptions {
 		tokenFile:            fs.String("token-file", "", "Custom file path for the web authentication bearer token (requires --web-auth-token)."),
 		webTLSCert:           fs.String("web-tls-cert", "", "Path to server TLS certificate PEM file for web HTTPS (and optional metrics TLS)."),
 		webTLSKey:            fs.String("web-tls-key", "", "Path to server TLS private key PEM file for web HTTPS (and optional metrics TLS)."),
+		tlsSkipVerify:        fs.Bool("tls-skip-verify", false, "Skip TLS certificate verification for outbound protocol probes."),
+		tlsCAFile:            fs.String("tls-ca", "", "Path to custom PEM CA bundle for outbound protocol probe TLS verification."),
 		sessionTimeout:       fs.Int("session-timeout", 1800, "Web session idle timeout in seconds (default: 1800 [30m], 0 to disable)."),
 		webExportDir:         fs.String("web-export-dir", "", "Directory allowlist for host-side POST /api/v1/export writes (disabled if empty)."),
 		webCORSOrigin:        fs.String("web-cors-origin", "", "Comma-separated allowed CORS origin(s) for web responses (empty = same-origin only)."),
@@ -528,6 +537,26 @@ func parseConfigFromParsed(fs *flag.FlagSet, opts flagOptions) (*Config, error) 
 	}
 	if (*opts.webTLSCert != "" && *opts.webTLSKey == "") || (*opts.webTLSCert == "" && *opts.webTLSKey != "") {
 		return nil, fmt.Errorf("--web-tls-cert and --web-tls-key must both be specified")
+	}
+
+	var probeTLSConfig *tls.Config
+	tlsCAFile := strings.TrimSpace(*opts.tlsCAFile)
+	if tlsCAFile != "" {
+		caPEM, err := os.ReadFile(tlsCAFile)
+		if err != nil {
+			return nil, fmt.Errorf("failed to read --tls-ca file %q: %w", tlsCAFile, err)
+		}
+		pool, err := x509.SystemCertPool()
+		if err != nil || pool == nil {
+			pool = x509.NewCertPool()
+		}
+		if !pool.AppendCertsFromPEM(caPEM) {
+			return nil, fmt.Errorf("failed to parse any PEM certificates from --tls-ca file %q", tlsCAFile)
+		}
+		probeTLSConfig = &tls.Config{
+			RootCAs:    pool,
+			MinVersion: tls.VersionTLS12,
+		}
 	}
 	if *opts.sessionTimeout < 0 {
 		return nil, fmt.Errorf("--session-timeout must be >= 0")
@@ -782,6 +811,9 @@ func parseConfigFromParsed(fs *flag.FlagSet, opts flagOptions) (*Config, error) 
 		WebAuthTokenFile:           strings.TrimSpace(*opts.tokenFile),
 		WebTLSCert:                 strings.TrimSpace(*opts.webTLSCert),
 		WebTLSKey:                  strings.TrimSpace(*opts.webTLSKey),
+		TLSSkipVerify:              *opts.tlsSkipVerify,
+		TLSCAFile:                  tlsCAFile,
+		TLSConfig:                  probeTLSConfig,
 		SessionTimeout:             *opts.sessionTimeout,
 		WebExportDir:               strings.TrimSpace(*opts.webExportDir),
 		WebCORSOrigin:              strings.TrimSpace(*opts.webCORSOrigin),

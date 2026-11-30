@@ -24,7 +24,6 @@ import (
 	"fmt"
 	"slices"
 	"strconv"
-	"time"
 
 	"github.com/edsilegx/netping/pkg/stats"
 	"github.com/edsilegx/netping/pkg/utils"
@@ -136,14 +135,7 @@ func NewPrinter(cfg PrinterConfig) (Printer, error) {
 // This should be used instead of directly calling the PrintStatistics
 // as it makes the common calculations beforehand.
 func PrintStats(p Printer, s *stats.Statistics) {
-	if s.DestWasDown {
-		utils.SetLongestDuration(s.StartOfDowntime, time.Since(s.StartOfDowntime), &s.LongestDowntime)
-	} else {
-		utils.SetLongestDuration(s.StartOfUptime, time.Since(s.StartOfUptime), &s.LongestUptime)
-	}
-
-	s.RTTResults = CalcMinAvgMaxRttTime(s.RTT)
-
+	s.PrepareForPrintStats(CalcMinAvgMaxRttTime)
 	p.PrintStatistics(s)
 }
 

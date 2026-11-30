@@ -4,12 +4,12 @@ import (
 	"context"
 	"fmt"
 	"net/netip"
-	"runtime"
 	"slices"
 	"strings"
 	"sync"
 	"time"
 
+	"github.com/edsilegx/netping/internal/dns"
 	"github.com/edsilegx/netping/pkg/consts"
 	"github.com/edsilegx/netping/pkg/stats"
 	"github.com/edsilegx/netping/pkg/utils"
@@ -45,6 +45,8 @@ type MultiProberOptions struct {
 	InitialRetryBackoff time.Duration
 	MaxRetryBackoff     time.Duration
 	RetryJitter         bool
+	ResolveEveryProbe   bool
+	Resolver            *dns.Resolver
 	HideLiveLogs        bool
 	OnProbeEvent        func(res ProbeResult, w TargetWorker, seq uint)
 }
@@ -160,12 +162,20 @@ func (m *MultiProber) Run(ctx context.Context) {
 		sem = make(chan struct{}, m.opts.Concurrency)
 	}
 
+	probeTimeout := m.opts.Timeout
+	if probeTimeout <= 0 {
+		probeTimeout = 2 * time.Second
+	}
+
 	for _, w := range m.workers {
 		wg.Add(1)
 		go func(worker TargetWorker) {
-			runtime.LockOSThread()
-			defer runtime.UnlockOSThread()
 			defer wg.Done()
+			defer func() {
+				if worker.Stats != nil {
+					worker.Stats.Finalize(time.Now())
+				}
+			}()
 			var seq uint
 
 			for {
@@ -178,11 +188,23 @@ func (m *MultiProber) Run(ctx context.Context) {
 				}
 
 				if sem != nil {
-					sem <- struct{}{}
+					select {
+					case sem <- struct{}{}:
+					case <-ctx.Done():
+						return
+					case <-m.stopSignal:
+						return
+					}
+				}
+
+				if m.opts.ResolveEveryProbe && worker.Stats != nil && !worker.Stats.IsDestIP() && m.opts.Resolver != nil {
+					_ = m.opts.Resolver.RetryResolveHostname(worker.Stats)
 				}
 
 				seq++
-				res := worker.Pinger.Ping(ctx)
+				probeCtx, probeCancel := context.WithTimeout(ctx, probeTimeout)
+				res := worker.Pinger.Ping(probeCtx)
+				probeCancel()
 
 				rttMs := utils.NanoToMillisecond(res.RTT.Nanoseconds())
 				isFailure := res.Err != nil
@@ -202,7 +224,9 @@ func (m *MultiProber) Run(ctx context.Context) {
 						if err := utils.SleepWithContext(ctx, delay); err != nil {
 							break
 						}
-						retryRes := worker.Pinger.Ping(ctx)
+						retryCtx, retryCancel := context.WithTimeout(ctx, probeTimeout)
+						retryRes := worker.Pinger.Ping(retryCtx)
+						retryCancel()
 						retryRttMs := utils.NanoToMillisecond(retryRes.RTT.Nanoseconds())
 						retryFailure := retryRes.Err != nil
 						if !retryFailure && m.opts.MaxLatency > 0 && float64(retryRttMs) > m.opts.MaxLatency {
@@ -225,14 +249,22 @@ func (m *MultiProber) Run(ctx context.Context) {
 				}
 
 				now := time.Now()
+				var ongoingFail uint
 				if !isFailure {
-					worker.Stats.RecordSuccess(rttMs, now)
+					worker.Stats.RecordSuccessWithDetails(
+						rttMs,
+						now,
+						res.LocalAddr,
+						res.Diagnostics,
+						res.DNSTime,
+						res.TCPTime,
+						res.TLSTime,
+						res.TTFB,
+						res.HTTPStatus,
+						res.CertExpiry,
+					)
 				} else {
-					errMsg := ""
-					if res.Err != nil {
-						errMsg = res.Err.Error()
-					}
-					worker.Stats.RecordFailure(errMsg, now)
+					ongoingFail = worker.Stats.RecordFailureWithDowntime(utils.ClassifyError(res.Err), now)
 				}
 
 				plainBadge := formatTargetBadge(worker)
@@ -286,7 +318,7 @@ func (m *MultiProber) Run(ctx context.Context) {
 					m.printerMutex.Unlock()
 				}
 
-				if m.opts.MaxConsecutiveFails > 0 && worker.Stats.OngoingUnsuccessfulProbes >= m.opts.MaxConsecutiveFails {
+				if m.opts.MaxConsecutiveFails > 0 && ongoingFail >= m.opts.MaxConsecutiveFails {
 					return
 				}
 
@@ -351,27 +383,27 @@ func (m *MultiProber) PrintSummaryTable() {
 	var longestDown stats.LongestTime
 
 	for _, w := range m.workers {
-		w.Stats.Mu.RLock()
-		total := w.Stats.TotalSuccessfulProbes + w.Stats.TotalUnsuccessfulProbes
-		succ := w.Stats.TotalSuccessfulProbes
-		unsucc := w.Stats.TotalUnsuccessfulProbes
+		v := w.Stats.View()
+		total := v.TotalSuccessfulProbes + v.TotalUnsuccessfulProbes
+		succ := v.TotalSuccessfulProbes
+		unsucc := v.TotalUnsuccessfulProbes
 		totalSuccess += succ
 		totalUnsuccess += unsucc
-		if w.Stats.LastSuccessfulProbe.After(lastSuccess) {
-			lastSuccess = w.Stats.LastSuccessfulProbe
+		if v.LastSuccessfulProbe.After(lastSuccess) {
+			lastSuccess = v.LastSuccessfulProbe
 		}
-		if w.Stats.LastUnsuccessfulProbe.After(lastUnsuccess) {
-			lastUnsuccess = w.Stats.LastUnsuccessfulProbe
+		if v.LastUnsuccessfulProbe.After(lastUnsuccess) {
+			lastUnsuccess = v.LastUnsuccessfulProbe
 		}
-		totalUptime += w.Stats.TotalUptime
-		totalDowntime += w.Stats.TotalDowntime
-		totalRetriedResolve += w.Stats.RetriedHostnameLookups
-		allRTTs = append(allRTTs, w.Stats.RTT...)
-		if w.Stats.LongestUp.Duration > longestUp.Duration {
-			longestUp = w.Stats.LongestUp
+		totalUptime += v.TotalUptime
+		totalDowntime += v.TotalDowntime
+		totalRetriedResolve += v.RetriedHostnameLookups
+		allRTTs = append(allRTTs, v.RTT...)
+		if v.LongestUp.Duration > longestUp.Duration {
+			longestUp = v.LongestUp
 		}
-		if w.Stats.LongestDown.Duration > longestDown.Duration {
-			longestDown = w.Stats.LongestDown
+		if v.LongestDown.Duration > longestDown.Duration {
+			longestDown = v.LongestDown
 		}
 
 		loss := float64(0)
@@ -380,16 +412,15 @@ func (m *MultiProber) PrintSummaryTable() {
 		}
 
 		min, avg, max := float32(0), float32(0), float32(0)
-		if len(w.Stats.RTT) > 0 {
+		if len(v.RTT) > 0 {
 			var sum float32
-			min = slices.Min(w.Stats.RTT)
-			max = slices.Max(w.Stats.RTT)
-			for _, r := range w.Stats.RTT {
+			min = slices.Min(v.RTT)
+			max = slices.Max(v.RTT)
+			for _, r := range v.RTT {
 				sum += r
 			}
-			avg = sum / float32(len(w.Stats.RTT))
+			avg = sum / float32(len(v.RTT))
 		}
-		w.Stats.Mu.RUnlock()
 
 		protoDisplay := strings.ToUpper(string(w.Protocol))
 		if protoDisplay == "" {

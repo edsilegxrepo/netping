@@ -379,6 +379,8 @@ PROTOCOL & PAYLOAD OPTIONS:
   --ua <string>              Alias for --user-agent.
   --waf                      WAF-resilient mode: browser headers, GET method, 5s timeout, WAF detection.
   --starttls                 Upgrade connection via STARTTLS (SMTP, IMAP, POP3).
+  --tls-skip-verify          Skip TLS certificate verification for outbound protocol probes.
+  --tls-ca <path>            Path to custom PEM CA bundle for outbound probe TLS verification.
   --fast-close               Use SO_LINGER=0 to avoid TIME_WAIT socket accumulation.
   --traceroute               Perform hop-by-hop Layer-4 route discovery.
 

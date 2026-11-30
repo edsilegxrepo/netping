@@ -91,125 +91,128 @@ func NewJSONWriterPrinter(w io.Writer, pretty bool) *JSONPrinter {
 
 // Shutdown sets the end time and prints statistics.
 func (p *JSONPrinter) Shutdown(s *stats.Statistics) {
-	s.EndTime = time.Now()
+	s.SetEndTime(time.Now())
 	PrintStats(p, s)
 }
 
 // PrintStart prints the initial message before doing probes.
 func (p *JSONPrinter) PrintStart(s *stats.Statistics) {
+	v := s.View()
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	_ = p.encoder.Encode(JSONData{
 		Type:     startEvent,
-		Message:  fmt.Sprintf("TCPinging %s on port %d", s.Hostname, s.Port),
-		Hostname: s.Hostname,
-		Port:     s.Port,
+		Message:  fmt.Sprintf("TCPinging %s on port %d", v.Hostname, v.Port),
+		Hostname: v.Hostname,
+		Port:     v.Port,
 	})
 }
 
 // PrintProbeSuccess prints successful TCP probe replies in JSON format.
 func (p *JSONPrinter) PrintProbeSuccess(s *stats.Statistics) {
+	v := s.View()
 	f := false
 	t := true
+	rttFormatted := fmt.Sprintf("%.3f", v.LatestRTT)
 
 	data := JSONData{
 		Type:                    probeEvent,
-		Hostname:                s.Hostname,
-		IPAddr:                  s.IPStr(),
-		Port:                    s.Port,
-		Time:                    s.RTTStr(),
+		Hostname:                v.Hostname,
+		IPAddr:                  v.IP,
+		Port:                    v.Port,
+		Time:                    rttFormatted,
 		DestIsIP:                &t,
 		Success:                 &t,
-		OngoingSuccessfulProbes: s.OngoingSuccessfulProbes,
+		OngoingSuccessfulProbes: v.OngoingSuccessfulProbes,
 	}
 
 	timestamp := ""
-	if s.WithTimestamp {
+	if v.WithTimestamp {
 		timestamp = time.Now().Format(time.DateTime)
 	}
 
-	if s.Hostname == s.IPStr() {
+	if v.Hostname == v.IP {
 		data.Hostname = ""
 
 		if timestamp == "" {
-			if s.WithSourceAddress {
+			if v.WithSourceAddress {
 				data.Message = fmt.Sprintf("Reply from %s on port %d using %s TCP_conn=%d time=%s ms",
-					s.IP.String(),
-					s.Port,
-					s.SourceAddr(),
-					s.OngoingSuccessfulProbes,
-					s.RTTStr())
+					v.IP,
+					v.Port,
+					v.SourceAddr,
+					v.OngoingSuccessfulProbes,
+					rttFormatted)
 			} else {
 				data.Message = fmt.Sprintf("Reply from %s on port %d TCP_conn=%d time=%s ms",
-					s.IP.String(),
-					s.Port,
-					s.OngoingSuccessfulProbes,
-					s.RTTStr())
+					v.IP,
+					v.Port,
+					v.OngoingSuccessfulProbes,
+					rttFormatted)
 			}
 		} else {
 			data.Timestamp = timestamp
-			if s.WithSourceAddress {
+			if v.WithSourceAddress {
 				data.Message = fmt.Sprintf("%s Reply from %s on port %d using %s TCP_conn=%d time=%s ms",
 					timestamp,
-					s.IP.String(),
-					s.Port,
-					s.SourceAddr(),
-					s.OngoingSuccessfulProbes,
-					s.RTTStr())
+					v.IP,
+					v.Port,
+					v.SourceAddr,
+					v.OngoingSuccessfulProbes,
+					rttFormatted)
 			} else {
 				data.Message = fmt.Sprintf("%s Reply from %s on port %d TCP_conn=%d time=%s ms",
 					timestamp,
-					s.IP.String(),
-					s.Port,
-					s.OngoingSuccessfulProbes,
-					s.RTTStr())
+					v.IP,
+					v.Port,
+					v.OngoingSuccessfulProbes,
+					rttFormatted)
 			}
 		}
 	} else {
 		data.DestIsIP = &f
 
 		if timestamp == "" {
-			if s.WithSourceAddress {
+			if v.WithSourceAddress {
 				data.Message = fmt.Sprintf("Reply from %s (%s) on port %d using %s TCP_conn=%d time=%s ms",
-					s.Hostname,
-					s.IP.String(),
-					s.Port,
-					s.SourceAddr(),
-					s.OngoingSuccessfulProbes,
-					s.RTTStr())
+					v.Hostname,
+					v.IP,
+					v.Port,
+					v.SourceAddr,
+					v.OngoingSuccessfulProbes,
+					rttFormatted)
 			} else {
 				data.Message = fmt.Sprintf("Reply from %s (%s) on port %d TCP_conn=%d time=%s ms",
-					s.Hostname,
-					s.IP.String(),
-					s.Port,
-					s.OngoingSuccessfulProbes,
-					s.RTTStr())
+					v.Hostname,
+					v.IP,
+					v.Port,
+					v.OngoingSuccessfulProbes,
+					rttFormatted)
 			}
 		} else {
 			data.Timestamp = timestamp
-			if s.WithSourceAddress {
+			if v.WithSourceAddress {
 				data.Message = fmt.Sprintf("%s Reply from %s (%s) on port %d using %s TCP_conn=%d time=%s ms",
 					timestamp,
-					s.Hostname,
-					s.IP.String(),
-					s.Port,
-					s.SourceAddr(),
-					s.OngoingSuccessfulProbes,
-					s.RTTStr())
+					v.Hostname,
+					v.IP,
+					v.Port,
+					v.SourceAddr,
+					v.OngoingSuccessfulProbes,
+					rttFormatted)
 			} else {
 				data.Message = fmt.Sprintf("%s Reply from %s (%s) on port %d TCP_conn=%d time=%s ms",
 					timestamp,
-					s.Hostname,
-					s.IP.String(),
-					s.Port,
-					s.OngoingSuccessfulProbes,
-					s.RTTStr())
+					v.Hostname,
+					v.IP,
+					v.Port,
+					v.OngoingSuccessfulProbes,
+					rttFormatted)
 			}
 		}
 	}
 
-	if s.WithSourceAddress {
-		data.SourceAddr = s.SourceAddr()
+	if v.WithSourceAddress {
+		data.SourceAddr = v.SourceAddr
 	}
 
 	p.mu.Lock()
@@ -219,57 +222,58 @@ func (p *JSONPrinter) PrintProbeSuccess(s *stats.Statistics) {
 
 // PrintProbeFailure prints failed probe attempts in JSON format.
 func (p *JSONPrinter) PrintProbeFailure(s *stats.Statistics) {
+	v := s.View()
 	f := false
 	t := true
 
 	data := JSONData{
 		Type:                      probeEvent,
-		Hostname:                  s.Hostname,
-		IPAddr:                    s.IPStr(),
-		Port:                      s.Port,
+		Hostname:                  v.Hostname,
+		IPAddr:                    v.IP,
+		Port:                      v.Port,
 		DestIsIP:                  &t,
 		Success:                   &f,
-		OngoingUnsuccessfulProbes: s.OngoingUnsuccessfulProbes,
+		OngoingUnsuccessfulProbes: v.OngoingUnsuccessfulProbes,
 	}
 
 	timestamp := ""
-	if s.WithTimestamp {
+	if v.WithTimestamp {
 		timestamp = time.Now().Format(time.DateTime)
 	}
 
-	if s.Hostname == s.IPStr() {
+	if v.Hostname == v.IP {
 		data.Hostname = ""
 
 		if timestamp == "" {
 			data.Message = fmt.Sprintf("No reply from %s on port %d TCP_conn=%d",
-				s.IP.String(),
-				s.Port,
-				s.OngoingUnsuccessfulProbes)
+				v.IP,
+				v.Port,
+				v.OngoingUnsuccessfulProbes)
 		} else {
 			data.Timestamp = timestamp
 			data.Message = fmt.Sprintf("%s No reply from %s on port %d TCP_conn=%d",
 				timestamp,
-				s.IP.String(),
-				s.Port,
-				s.OngoingUnsuccessfulProbes)
+				v.IP,
+				v.Port,
+				v.OngoingUnsuccessfulProbes)
 		}
 	} else {
 		data.DestIsIP = &f
 
 		if timestamp == "" {
 			data.Message = fmt.Sprintf("No reply from %s (%s) on port %d TCP_conn=%d",
-				s.Hostname,
-				s.IP.String(),
-				s.Port,
-				s.OngoingUnsuccessfulProbes)
+				v.Hostname,
+				v.IP,
+				v.Port,
+				v.OngoingUnsuccessfulProbes)
 		} else {
 			data.Timestamp = timestamp
 			data.Message = fmt.Sprintf("%s No reply from %s (%s) on port %d TCP_conn=%d",
 				timestamp,
-				s.Hostname,
-				s.IP.String(),
-				s.Port,
-				s.OngoingUnsuccessfulProbes)
+				v.Hostname,
+				v.IP,
+				v.Port,
+				v.OngoingUnsuccessfulProbes)
 		}
 	}
 
@@ -291,12 +295,13 @@ func (p *JSONPrinter) PrintRetryingToResolve(hostname string) {
 
 // PrintTotalDownTime prints the total duration of downtime when no response was received.
 func (p *JSONPrinter) PrintTotalDownTime(s *stats.Statistics) {
+	v := s.View()
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	_ = p.encoder.Encode(JSONData{
 		Type:          retrySuccessEvent,
-		Message:       fmt.Sprintf("No response received for %s", utils.DurationToString(s.DownTime)),
-		TotalDowntime: utils.DurationToString(s.DownTime),
+		Message:       fmt.Sprintf("No response received for %s", utils.DurationToString(v.DownTime)),
+		TotalDowntime: utils.DurationToString(v.DownTime),
 	})
 }
 
@@ -312,11 +317,12 @@ func (p *JSONPrinter) PrintError(format string, args ...any) {
 
 // PrintStatistics prints detailed statistics about the TCPing session.
 func (p *JSONPrinter) PrintStatistics(s *stats.Statistics) {
+	v := s.View()
 	f := false
 	t := true
 
-	totalPackets := s.TotalSuccessfulProbes + s.TotalUnsuccessfulProbes
-	packetLoss := (float32(s.TotalUnsuccessfulProbes) / float32(totalPackets)) * 100
+	totalPackets := v.TotalSuccessfulProbes + v.TotalUnsuccessfulProbes
+	packetLoss := (float32(v.TotalUnsuccessfulProbes) / float32(totalPackets)) * 100
 
 	if math.IsNaN(float64(packetLoss)) {
 		packetLoss = 0
@@ -324,60 +330,60 @@ func (p *JSONPrinter) PrintStatistics(s *stats.Statistics) {
 
 	data := JSONData{
 		Type:                     statisticsEvent,
-		Message:                  fmt.Sprintf("--- %s TCPing statistics ---", s.Hostname),
-		Hostname:                 s.Hostname,
-		IPAddr:                   s.IPStr(),
-		Port:                     s.Port,
+		Message:                  fmt.Sprintf("--- %s TCPing statistics ---", v.Hostname),
+		Hostname:                 v.Hostname,
+		IPAddr:                   v.IP,
+		Port:                     v.Port,
 		DestIsIP:                 &t,
-		TotalDuration:            time.Time{}.Add(s.TotalDowntime + s.TotalUptime).Format(time.TimeOnly),
-		TotalUptime:              utils.DurationToString(s.TotalUptime),
-		TotalDowntime:            utils.DurationToString(s.TotalDowntime),
+		TotalDuration:            time.Time{}.Add(v.TotalDowntime + v.TotalUptime).Format(time.TimeOnly),
+		TotalUptime:              utils.DurationToString(v.TotalUptime),
+		TotalDowntime:            utils.DurationToString(v.TotalDowntime),
 		TotalPackets:             totalPackets,
-		TotalSuccessfulPackets:   s.TotalSuccessfulProbes,
-		TotalUnsuccessfulPackets: s.TotalUnsuccessfulProbes,
+		TotalSuccessfulPackets:   v.TotalSuccessfulProbes,
+		TotalUnsuccessfulPackets: v.TotalUnsuccessfulProbes,
 		TotalPacketLossPercent:   fmt.Sprintf("%.2f%%", packetLoss),
-		StartTimestamp:           s.StartTimeFormatted(),
+		StartTimestamp:           v.StartTime.Format(time.DateTime),
 	}
 
-	if s.Hostname != s.IPStr() {
+	if v.Hostname != v.IP {
 		data.DestIsIP = &f
-		data.Message = fmt.Sprintf("--- %s (%s) TCPing statistics ---", s.Hostname, s.IPStr())
-		data.HostnameResolveRetries = s.RetriedHostnameLookups
-		data.HostnameChanges = s.HostnameChanges
+		data.Message = fmt.Sprintf("--- %s (%s) TCPing statistics ---", v.Hostname, v.IP)
+		data.HostnameResolveRetries = v.RetriedHostnameLookups
+		data.HostnameChanges = v.HostnameChanges
 	}
 
-	if !s.EndTime.IsZero() {
-		data.EndTimestamp = s.EndTimeFormatted()
+	if !v.EndTime.IsZero() {
+		data.EndTimestamp = v.EndTime.Format(time.DateTime)
 	}
 
-	if s.LastSuccessfulProbe.IsZero() {
+	if v.LastSuccessfulProbe.IsZero() {
 		data.LastSuccessfulProbe = "Never succeeded"
 	} else {
-		data.LastSuccessfulProbe = s.LastSuccessfulProbe.Format(time.DateTime)
+		data.LastSuccessfulProbe = v.LastSuccessfulProbe.Format(time.DateTime)
 	}
 
-	if s.LastUnsuccessfulProbe.IsZero() {
+	if v.LastUnsuccessfulProbe.IsZero() {
 		data.LastUnsuccessfulProbe = "Never failed"
 	} else {
-		data.LastUnsuccessfulProbe = s.LastUnsuccessfulProbe.Format(time.DateTime)
+		data.LastUnsuccessfulProbe = v.LastUnsuccessfulProbe.Format(time.DateTime)
 	}
 
-	if s.LongestUp.Duration != 0 {
-		data.LongestUp = utils.DurationToString(s.LongestUp.Duration)
-		data.LongestConsecutiveUptimeStart = s.LongestUp.Start.Format(time.DateTime)
-		data.LongestConsecutiveUptimeEnd = s.LongestUp.End.Format(time.DateTime)
+	if v.LongestUp.Duration != 0 {
+		data.LongestUp = utils.DurationToString(v.LongestUp.Duration)
+		data.LongestConsecutiveUptimeStart = v.LongestUp.Start.Format(time.DateTime)
+		data.LongestConsecutiveUptimeEnd = v.LongestUp.End.Format(time.DateTime)
 	}
 
-	if s.LongestDown.Duration != 0 {
-		data.LongestDown = utils.DurationToString(s.LongestDown.Duration)
-		data.LongestConsecutiveDowntimeStart = s.LongestDown.Start.Format(time.DateTime)
-		data.LongestConsecutiveDowntimeEnd = s.LongestDown.End.Format(time.DateTime)
+	if v.LongestDown.Duration != 0 {
+		data.LongestDown = utils.DurationToString(v.LongestDown.Duration)
+		data.LongestConsecutiveDowntimeStart = v.LongestDown.Start.Format(time.DateTime)
+		data.LongestConsecutiveDowntimeEnd = v.LongestDown.End.Format(time.DateTime)
 	}
 
-	if s.RTTResults.HasResults {
-		data.LatencyMin = fmt.Sprintf("%.3f", s.RTTResults.Min)
-		data.LatencyAvg = fmt.Sprintf("%.3f", s.RTTResults.Average)
-		data.LatencyMax = fmt.Sprintf("%.3f", s.RTTResults.Max)
+	if v.RTTResults.HasResults {
+		data.LatencyMin = fmt.Sprintf("%.3f", v.RTTResults.Min)
+		data.LatencyAvg = fmt.Sprintf("%.3f", v.RTTResults.Average)
+		data.LatencyMax = fmt.Sprintf("%.3f", v.RTTResults.Max)
 	}
 
 	p.mu.Lock()

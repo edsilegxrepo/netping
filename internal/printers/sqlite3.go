@@ -316,18 +316,20 @@ func (p *DatabasePrinter) Done() {
 
 // Shutdown sets the end time, prints statistics, and calls Done().
 func (p *DatabasePrinter) Shutdown(s *stats.Statistics) {
-	s.EndTime = time.Now()
+	s.SetEndTime(time.Now())
 	PrintStats(p, s)
 	p.Done()
 }
 
 // PrintStart prints a message indicating that TCPing has started for the given hostname and port.
 func (p *DatabasePrinter) PrintStart(s *stats.Statistics) {
-	fmt.Printf("TCPinging %s on port %d - saving the results to: %s\n", s.Hostname, s.Port, p.FilePath)
+	v := s.View()
+	fmt.Printf("TCPinging %s on port %d - saving the results to: %s\n", v.Hostname, v.Port, p.FilePath)
 }
 
 // PrintProbeSuccess logs a successful probe to the SQLite database.
 func (p *DatabasePrinter) PrintProbeSuccess(s *stats.Statistics) {
+	v := s.View()
 	p.mu.Lock()
 	defer p.mu.Unlock()
 
@@ -336,17 +338,17 @@ func (p *DatabasePrinter) PrintProbeSuccess(s *stats.Statistics) {
 	}
 
 	timestamp := ""
-	if s.WithTimestamp {
+	if v.WithTimestamp {
 		timestamp = time.Now().Format(time.DateTime)
 	}
 
 	sourceAddress := ""
-	if s.WithSourceAddress {
-		sourceAddress = s.SourceAddr()
+	if v.WithSourceAddress {
+		sourceAddress = v.SourceAddr
 	}
 
 	destIsIP := "true"
-	if !s.DestIsIP {
+	if !v.DestIsIP {
 		destIsIP = "false"
 	}
 
@@ -354,13 +356,13 @@ func (p *DatabasePrinter) PrintProbeSuccess(s *stats.Statistics) {
 		kind:                    ProbeEvent,
 		success:                 "true",
 		timestamp:               timestamp,
-		ip:                      s.IPStr(),
-		hostname:                s.Hostname,
-		port:                    s.Port,
+		ip:                      v.IP,
+		hostname:                v.Hostname,
+		port:                    v.Port,
 		sourceAddress:           sourceAddress,
 		destIsIP:                destIsIP,
-		time:                    s.RTTStr(),
-		ongoingSuccessfulProbes: s.OngoingSuccessfulProbes,
+		time:                    fmt.Sprintf("%.3f", v.LatestRTT),
+		ongoingSuccessfulProbes: v.OngoingSuccessfulProbes,
 	}
 
 	if err := sqlitex.Execute(
@@ -374,6 +376,7 @@ func (p *DatabasePrinter) PrintProbeSuccess(s *stats.Statistics) {
 
 // PrintProbeFailure logs a failed probe attempt to the SQLite database.
 func (p *DatabasePrinter) PrintProbeFailure(s *stats.Statistics) {
+	v := s.View()
 	p.mu.Lock()
 	defer p.mu.Unlock()
 
@@ -382,17 +385,17 @@ func (p *DatabasePrinter) PrintProbeFailure(s *stats.Statistics) {
 	}
 
 	timestamp := ""
-	if s.WithTimestamp {
+	if v.WithTimestamp {
 		timestamp = time.Now().Format(time.DateTime)
 	}
 
 	sourceAddress := ""
-	if s.WithSourceAddress {
-		sourceAddress = s.SourceAddr()
+	if v.WithSourceAddress {
+		sourceAddress = v.SourceAddr
 	}
 
 	destIsIP := "true"
-	if !s.DestIsIP {
+	if !v.DestIsIP {
 		destIsIP = "false"
 	}
 
@@ -400,13 +403,13 @@ func (p *DatabasePrinter) PrintProbeFailure(s *stats.Statistics) {
 		kind:                      ProbeEvent,
 		success:                   "false",
 		timestamp:                 timestamp,
-		ip:                        s.IPStr(),
-		hostname:                  s.Hostname,
-		port:                      s.Port,
+		ip:                        v.IP,
+		hostname:                  v.Hostname,
+		port:                      v.Port,
 		sourceAddress:             sourceAddress,
 		destIsIP:                  destIsIP,
 		time:                      "0",
-		ongoingUnsuccessfulProbes: s.OngoingUnsuccessfulProbes,
+		ongoingUnsuccessfulProbes: v.OngoingUnsuccessfulProbes,
 	}
 
 	if err := sqlitex.Execute(
@@ -430,6 +433,7 @@ func (p *DatabasePrinter) PrintRetryingToResolve(hostname string) {
 
 // PrintStatistics logs TCPing statistics to the SQLite database.
 func (p *DatabasePrinter) PrintStatistics(s *stats.Statistics) {
+	v := s.View()
 	p.mu.Lock()
 	defer p.mu.Unlock()
 
@@ -437,17 +441,17 @@ func (p *DatabasePrinter) PrintStatistics(s *stats.Statistics) {
 		return
 	}
 
-	totalPackets := s.TotalSuccessfulProbes + s.TotalUnsuccessfulProbes
+	totalPackets := v.TotalSuccessfulProbes + v.TotalUnsuccessfulProbes
 
 	data := statsData{
 		kind:                            StatisticsEvent,
 		timestamp:                       time.Now().Format(time.DateTime),
-		ip:                              s.IPStr(),
-		hostname:                        s.Hostname,
-		port:                            s.Port,
+		ip:                              v.IP,
+		hostname:                        v.Hostname,
+		port:                            v.Port,
 		totalPackets:                    totalPackets,
-		totalSuccessfulPackets:          s.TotalSuccessfulProbes,
-		totalUnsuccessfulPackets:        s.TotalUnsuccessfulProbes,
+		totalSuccessfulPackets:          v.TotalSuccessfulProbes,
+		totalUnsuccessfulPackets:        v.TotalUnsuccessfulProbes,
 		longestUptime:                   "Never",
 		longestDowntime:                 "Never",
 		longestConsecutiveUptimeStart:   "Never",
@@ -457,55 +461,55 @@ func (p *DatabasePrinter) PrintStatistics(s *stats.Statistics) {
 		latencyMin:                      "N/A",
 		latencyAvg:                      "N/A",
 		latencyMax:                      "N/A",
-		startTimestamp:                  s.StartTime.Format(time.DateTime),
+		startTimestamp:                  v.StartTime.Format(time.DateTime),
 		endTimestamp:                    "In progress",
 	}
 
-	packetLoss := (float32(s.TotalUnsuccessfulProbes) / float32(totalPackets)) * 100
+	packetLoss := (float32(v.TotalUnsuccessfulProbes) / float32(totalPackets)) * 100
 	if math.IsNaN(float64(packetLoss)) {
 		packetLoss = 0
 	}
 
 	data.totalPacketLossPercent = fmt.Sprintf("%.2f", packetLoss)
 
-	if !s.LastSuccessfulProbe.IsZero() {
-		data.lastSuccessfulProbe = s.LastSuccessfulProbe.Format(time.DateTime)
+	if !v.LastSuccessfulProbe.IsZero() {
+		data.lastSuccessfulProbe = v.LastSuccessfulProbe.Format(time.DateTime)
 	}
 
-	if !s.LastUnsuccessfulProbe.IsZero() {
-		data.lastUnsuccessfulProbe = s.LastUnsuccessfulProbe.Format(time.DateTime)
+	if !v.LastUnsuccessfulProbe.IsZero() {
+		data.lastUnsuccessfulProbe = v.LastUnsuccessfulProbe.Format(time.DateTime)
 	}
 
-	if s.LongestUp.Duration != 0 {
-		data.longestUptime = fmt.Sprintf("%.0f", s.LongestUp.Duration.Seconds())
-		data.longestConsecutiveUptimeStart = s.LongestUp.Start.Format(time.DateTime)
-		data.longestConsecutiveUptimeEnd = s.LongestUp.End.Format(time.DateTime)
+	if v.LongestUp.Duration != 0 {
+		data.longestUptime = fmt.Sprintf("%.0f", v.LongestUp.Duration.Seconds())
+		data.longestConsecutiveUptimeStart = v.LongestUp.Start.Format(time.DateTime)
+		data.longestConsecutiveUptimeEnd = v.LongestUp.End.Format(time.DateTime)
 	}
 
-	if s.LongestDown.Duration != 0 {
-		data.longestDowntime = fmt.Sprintf("%.0f", s.LongestDown.Duration.Seconds())
-		data.longestConsecutiveDowntimeStart = s.LongestDown.Start.Format(time.DateTime)
-		data.longestConsecutiveDowntimeEnd = s.LongestDown.End.Format(time.DateTime)
+	if v.LongestDown.Duration != 0 {
+		data.longestDowntime = fmt.Sprintf("%.0f", v.LongestDown.Duration.Seconds())
+		data.longestConsecutiveDowntimeStart = v.LongestDown.Start.Format(time.DateTime)
+		data.longestConsecutiveDowntimeEnd = v.LongestDown.End.Format(time.DateTime)
 	}
 
-	if !s.DestIsIP {
-		data.hostnameResolveRetries = s.RetriedHostnameLookups
+	if !v.DestIsIP {
+		data.hostnameResolveRetries = v.RetriedHostnameLookups
 	}
 
-	if s.RTTResults.HasResults {
-		data.latencyMin = fmt.Sprintf("%.3f", s.RTTResults.Min)
-		data.latencyAvg = fmt.Sprintf("%.3f", s.RTTResults.Average)
-		data.latencyMax = fmt.Sprintf("%.3f", s.RTTResults.Max)
+	if v.RTTResults.HasResults {
+		data.latencyMin = fmt.Sprintf("%.3f", v.RTTResults.Min)
+		data.latencyAvg = fmt.Sprintf("%.3f", v.RTTResults.Average)
+		data.latencyMax = fmt.Sprintf("%.3f", v.RTTResults.Max)
 	}
 
-	if !s.EndTime.IsZero() {
-		data.endTimestamp = s.EndTime.Format(time.DateTime)
+	if !v.EndTime.IsZero() {
+		data.endTimestamp = v.EndTime.Format(time.DateTime)
 	}
 
-	totalDuration := s.TotalDowntime + s.TotalUptime
+	totalDuration := v.TotalDowntime + v.TotalUptime
 	data.totalDuration = fmt.Sprintf("%.0f", totalDuration.Seconds())
-	data.totalUptime = utils.DurationToString(s.TotalUptime)
-	data.totalDowntime = utils.DurationToString(s.TotalDowntime)
+	data.totalUptime = utils.DurationToString(v.TotalUptime)
+	data.totalDowntime = utils.DurationToString(v.TotalDowntime)
 
 	if err := sqlitex.Execute(
 		p.Conn,
@@ -516,7 +520,7 @@ func (p *DatabasePrinter) PrintStatistics(s *stats.Statistics) {
 	}
 
 	fmt.Printf("\nProbe and statistics data for %q have been saved to the table %q and %q, respectively\n",
-		s.Hostname,
+		v.Hostname,
 		p.probeTableName,
 		p.statsTableName,
 	)

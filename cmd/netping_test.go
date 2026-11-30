@@ -134,7 +134,7 @@ func startTestTCPTarget(t *testing.T) (net.Listener, uint16) {
 	return ln, port
 }
 
-func setupTriggerEnvironment(t *testing.T) (*httptest.Server, *web.Server, string, *engine.DynamicTargetRegistry, *web.Broadcaster) {
+func setupTriggerEnvironment(t *testing.T) (*httptest.Server, string, *engine.DynamicTargetRegistry) {
 	tmpDir := t.TempDir()
 	tokenPath := filepath.Join(tmpDir, "keys", "web_auth_token")
 
@@ -157,7 +157,7 @@ func setupTriggerEnvironment(t *testing.T) (*httptest.Server, *web.Server, strin
 	server.SetDynamicFleetManager(registry)
 
 	ts := httptest.NewServer(server.Handler())
-	return ts, server, rawToken, registry, broadcaster
+	return ts, rawToken, registry
 }
 
 func TestEndToEnd_TokenFileLifecycleAndConstantTimeAuth(t *testing.T) {
@@ -184,7 +184,7 @@ func TestEndToEnd_TokenFileLifecycleAndConstantTimeAuth(t *testing.T) {
 }
 
 func TestEndToEnd_TriggerMode_CORS_And_Auth(t *testing.T) {
-	ts, _, rawKey, _, _ := setupTriggerEnvironment(t)
+	ts, rawKey, _ := setupTriggerEnvironment(t)
 	defer ts.Close()
 
 	// 1. CORS preflight OPTIONS request echoes allowlisted origin only (never wildcard '*')
@@ -241,7 +241,7 @@ func TestEndToEnd_TriggerMode_CORS_And_Auth(t *testing.T) {
 }
 
 func TestEndToEnd_TriggerMode_AllPayloadsAndFeatures(t *testing.T) {
-	ts, _, rawKey, registry, _ := setupTriggerEnvironment(t)
+	ts, rawKey, registry := setupTriggerEnvironment(t)
 	defer ts.Close()
 
 	targetLn, targetPort := startTestTCPTarget(t)
@@ -523,7 +523,7 @@ func TestEndToEnd_TriggerMode_AllPayloadsAndFeatures(t *testing.T) {
 }
 
 func TestEndToEnd_TriggerMode_StatusAndReset(t *testing.T) {
-	ts, _, rawKey, _, _ := setupTriggerEnvironment(t)
+	ts, rawKey, _ := setupTriggerEnvironment(t)
 	defer ts.Close()
 
 	// 1. GET /api/v1/trigger/status with API key
@@ -537,6 +537,7 @@ func TestEndToEnd_TriggerMode_StatusAndReset(t *testing.T) {
 
 	var statusData map[string]interface{}
 	_ = json.NewDecoder(statusResp.Body).Decode(&statusData)
+	_ = statusResp.Body.Close()
 	assert.Equal(t, "ready", statusData["status"])
 	assert.Equal(t, "trigger", statusData["mode"])
 	assert.Equal(t, true, statusData["auth_enabled"])
@@ -553,11 +554,12 @@ func TestEndToEnd_TriggerMode_StatusAndReset(t *testing.T) {
 
 	var resetData map[string]interface{}
 	_ = json.NewDecoder(resetResp.Body).Decode(&resetData)
+	_ = resetResp.Body.Close()
 	assert.Equal(t, "reset", resetData["status"])
 }
 
 func TestEndToEnd_TriggerMode_RealTime_SSE_Subscription(t *testing.T) {
-	ts, _, rawKey, _, _ := setupTriggerEnvironment(t)
+	ts, rawKey, _ := setupTriggerEnvironment(t)
 	defer ts.Close()
 
 	targetLn, targetPort := startTestTCPTarget(t)
@@ -607,6 +609,7 @@ func TestEndToEnd_TriggerMode_RealTime_SSE_Subscription(t *testing.T) {
 
 	postResp, err := http.DefaultClient.Do(postReq)
 	require.NoError(t, err)
+	_ = postResp.Body.Close()
 	assert.Equal(t, http.StatusOK, postResp.StatusCode)
 
 	// 3. Verify event is delivered in real time over SSE connection
@@ -802,7 +805,7 @@ func TestEndToEnd_CompleteTriggerLifecycle(t *testing.T) {
 }
 
 func TestEndToEnd_TriggerMode_EdgeCases_And_SecurityBoundaries(t *testing.T) {
-	ts, _, rawKey, _, _ := setupTriggerEnvironment(t)
+	ts, rawKey, _ := setupTriggerEnvironment(t)
 	defer ts.Close()
 
 	targetLn, targetPort := startTestTCPTarget(t)
@@ -814,6 +817,7 @@ func TestEndToEnd_TriggerMode_EdgeCases_And_SecurityBoundaries(t *testing.T) {
 	malformedReq.Header.Set("X-API-Key", rawKey)
 	resp, err := http.DefaultClient.Do(malformedReq)
 	require.NoError(t, err)
+	_ = resp.Body.Close()
 	assert.Equal(t, http.StatusBadRequest, resp.StatusCode)
 
 	// 2. Missing target/host/uri -> 400 Bad Request
@@ -822,6 +826,7 @@ func TestEndToEnd_TriggerMode_EdgeCases_And_SecurityBoundaries(t *testing.T) {
 	emptyTargetReq.Header.Set("X-API-Key", rawKey)
 	respEmpty, err := http.DefaultClient.Do(emptyTargetReq)
 	require.NoError(t, err)
+	_ = respEmpty.Body.Close()
 	assert.Equal(t, http.StatusBadRequest, respEmpty.StatusCode)
 
 	// 3. URI scheme parsing in payload (e.g. postgres://db.corp:5432)
@@ -834,6 +839,7 @@ func TestEndToEnd_TriggerMode_EdgeCases_And_SecurityBoundaries(t *testing.T) {
 	assert.Equal(t, http.StatusOK, respURI.StatusCode)
 	var uriResult web.TriggerResponse
 	_ = json.NewDecoder(respURI.Body).Decode(&uriResult)
+	_ = respURI.Body.Close()
 	assert.True(t, uriResult.Success)
 
 	// 4. Selective broadcasting (broadcast: false)
@@ -864,6 +870,7 @@ func TestEndToEnd_TriggerMode_EdgeCases_And_SecurityBoundaries(t *testing.T) {
 	noBcastReq.Header.Set("X-API-Key", rawKey)
 	respNoBcast, err := http.DefaultClient.Do(noBcastReq)
 	require.NoError(t, err)
+	_ = respNoBcast.Body.Close()
 	assert.Equal(t, http.StatusOK, respNoBcast.StatusCode)
 
 	select {
@@ -878,12 +885,14 @@ func TestEndToEnd_TriggerMode_EdgeCases_And_SecurityBoundaries(t *testing.T) {
 	caseReq.Header.Set("x-api-key", rawKey)
 	respCase, err := http.DefaultClient.Do(caseReq)
 	require.NoError(t, err)
+	_ = respCase.Body.Close()
 	assert.Equal(t, http.StatusOK, respCase.StatusCode)
 
 	apikeyPrefixReq, _ := http.NewRequest(http.MethodPost, ts.URL+"/api/v1/trigger", strings.NewReader(fmt.Sprintf(`{"target":"127.0.0.1:%d"}`, targetPort)))
 	apikeyPrefixReq.Header.Set("Authorization", "apikey "+rawKey)
 	respApikey, err := http.DefaultClient.Do(apikeyPrefixReq)
 	require.NoError(t, err)
+	_ = respApikey.Body.Close()
 	assert.Equal(t, http.StatusOK, respApikey.StatusCode)
 
 	// 6. Constant-time Token Validation & Export Path Traversal Rejection
@@ -902,7 +911,7 @@ func TestEndToEnd_TriggerMode_EdgeCases_And_SecurityBoundaries(t *testing.T) {
 	concurrencyCount := 10
 	errChan := make(chan error, concurrencyCount)
 	for i := 0; i < concurrencyCount; i++ {
-		go func(seq int) {
+		go func() {
 			p := fmt.Sprintf(`{"target":"127.0.0.1:%d","protocol":"tcp","timeout":"1s"}`, targetPort)
 			cReq, err := http.NewRequest(http.MethodPost, ts.URL+"/api/v1/trigger", strings.NewReader(p))
 			if err != nil {
@@ -921,7 +930,7 @@ func TestEndToEnd_TriggerMode_EdgeCases_And_SecurityBoundaries(t *testing.T) {
 				return
 			}
 			errChan <- nil
-		}(i)
+		}()
 	}
 
 	for i := 0; i < concurrencyCount; i++ {

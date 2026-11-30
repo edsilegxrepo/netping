@@ -549,16 +549,27 @@ func (s *Server) handleTargetDetail(w http.ResponseWriter, r *http.Request) {
 
 	if s.targetsSupplier != nil {
 		for _, t := range s.targetsSupplier() {
-			if t.Target == targetID || t.Host == targetID || (t.Stats != nil && t.Stats.IP.String() == targetID) {
-				writeJSON(w, http.StatusOK, t.Stats.Snapshot())
+			if t.Target == targetID || t.Host == targetID {
+				if t.Stats != nil {
+					writeJSON(w, http.StatusOK, t.Stats.Snapshot())
+				} else {
+					writeJSON(w, http.StatusOK, t)
+				}
 				return
+			}
+			if t.Stats != nil {
+				snap := t.Stats.Snapshot()
+				if snap.IP == targetID {
+					writeJSON(w, http.StatusOK, snap)
+					return
+				}
 			}
 		}
 	}
 
 	if s.stats != nil {
 		snap := s.stats.Snapshot()
-		if s.stats.Hostname == targetID || s.stats.IP.String() == targetID || fmt.Sprintf("%s:%d", s.stats.Hostname, s.stats.Port) == targetID {
+		if snap.Hostname == targetID || snap.IP == targetID || fmt.Sprintf("%s:%d", snap.Hostname, snap.Port) == targetID {
 			writeJSON(w, http.StatusOK, snap)
 			return
 		}
@@ -595,9 +606,7 @@ func (s *Server) handleProbes(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleStats(w http.ResponseWriter, r *http.Request) {
 	if s.stats != nil {
-		s.stats.Mu.RLock()
-		defer s.stats.Mu.RUnlock()
-		writeJSON(w, http.StatusOK, s.stats)
+		writeJSON(w, http.StatusOK, s.stats.Snapshot())
 		return
 	}
 	s.handleMetrics(w, r)

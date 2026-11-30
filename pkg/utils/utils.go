@@ -34,7 +34,10 @@ func NanoToMillisecond(nano int64) float32 {
 
 // SecondsToDuration returns the corresponding duration from seconds expressed with a float.
 func SecondsToDuration(seconds float64) time.Duration {
-	return time.Duration(1000*seconds) * time.Millisecond
+	if seconds <= 0 || math.IsNaN(seconds) || math.IsInf(seconds, 0) {
+		return 0
+	}
+	return time.Duration(math.Round(seconds * float64(time.Second)))
 }
 
 // MaxDuration returns the longest duration of x or y.

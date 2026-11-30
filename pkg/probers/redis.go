@@ -14,24 +14,28 @@ import (
 )
 
 type RedisOptions struct {
-	Hostname string
-	IP       netip.Addr
-	Port     uint16
-	UseTLS   bool
-	Password string
-	Timeout  time.Duration
-	Dialer   *net.Dialer
+	Hostname   string
+	IP         netip.Addr
+	Port       uint16
+	UseTLS     bool
+	SkipVerify bool
+	TLSConfig  *tls.Config
+	Password   string
+	Timeout    time.Duration
+	Dialer     *net.Dialer
 }
 
 // Redising implements Pinger for Redis RESP protocol health checks with deep INFO metadata extraction.
 type Redising struct {
-	hostname string
-	ip       netip.Addr
-	port     uint16
-	useTLS   bool
-	password string
-	timeout  time.Duration
-	dialer   *net.Dialer
+	hostname   string
+	ip         netip.Addr
+	port       uint16
+	useTLS     bool
+	skipVerify bool
+	tlsConfig  *tls.Config
+	password   string
+	timeout    time.Duration
+	dialer     *net.Dialer
 }
 
 // NewRedising constructs a new Redis prober.
@@ -51,13 +55,15 @@ func NewRedising(opts RedisOptions) *Redising {
 	}
 
 	return &Redising{
-		hostname: opts.Hostname,
-		ip:       opts.IP,
-		port:     port,
-		useTLS:   opts.UseTLS,
-		password: opts.Password,
-		timeout:  opts.Timeout,
-		dialer:   d,
+		hostname:   opts.Hostname,
+		ip:         opts.IP,
+		port:       port,
+		useTLS:     opts.UseTLS,
+		skipVerify: opts.SkipVerify,
+		tlsConfig:  opts.TLSConfig,
+		password:   opts.Password,
+		timeout:    opts.Timeout,
+		dialer:     d,
 	}
 }
 
@@ -123,13 +129,7 @@ func (r *Redising) Ping(ctx context.Context) ProbeResult {
 
 	var tlsDetails string
 	if r.useTLS {
-		// #nosec G402 -- diagnostic Redis TLS prober measuring connection latency
-		// nosemgrep: problem-based-packs.insecure-transport.go-stdlib.bypass-tls-verification.bypass-tls-verification -- diagnostic prober measuring latency
-		tlsConfig := &tls.Config{
-			ServerName:         targetHost,
-			InsecureSkipVerify: true,
-			MinVersion:         tls.VersionTLS12,
-		}
+		tlsConfig := buildProberTLSConfig(targetHost, r.skipVerify, r.tlsConfig)
 		tlsDialer := &tls.Dialer{NetDialer: r.dialer, Config: tlsConfig}
 		conn, err = tlsDialer.DialContext(ctx, "tcp", addr)
 		if err == nil {

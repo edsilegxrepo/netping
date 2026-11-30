@@ -21,26 +21,30 @@ const (
 )
 
 type MailOptions struct {
-	Protocol MailProtocol
-	Hostname string
-	IP       netip.Addr
-	Port     uint16
-	UseTLS   bool
-	StartTLS bool
-	Timeout  time.Duration
-	Dialer   *net.Dialer
+	Protocol   MailProtocol
+	Hostname   string
+	IP         netip.Addr
+	Port       uint16
+	UseTLS     bool
+	StartTLS   bool
+	SkipVerify bool
+	TLSConfig  *tls.Config
+	Timeout    time.Duration
+	Dialer     *net.Dialer
 }
 
 // Mailing implements Pinger for SMTP, IMAP, and POP3 protocols with deep capability and banner harvesting.
 type Mailing struct {
-	protocol MailProtocol
-	hostname string
-	ip       netip.Addr
-	port     uint16
-	useTLS   bool
-	startTLS bool
-	timeout  time.Duration
-	dialer   *net.Dialer
+	protocol   MailProtocol
+	hostname   string
+	ip         netip.Addr
+	port       uint16
+	useTLS     bool
+	startTLS   bool
+	skipVerify bool
+	tlsConfig  *tls.Config
+	timeout    time.Duration
+	dialer     *net.Dialer
 }
 
 // NewMailing constructs a new Mail prober.
@@ -79,14 +83,16 @@ func NewMailing(opts MailOptions) *Mailing {
 	}
 
 	return &Mailing{
-		protocol: opts.Protocol,
-		hostname: opts.Hostname,
-		ip:       opts.IP,
-		port:     port,
-		useTLS:   opts.UseTLS,
-		startTLS: opts.StartTLS,
-		timeout:  opts.Timeout,
-		dialer:   d,
+		protocol:   opts.Protocol,
+		hostname:   opts.Hostname,
+		ip:         opts.IP,
+		port:       port,
+		useTLS:     opts.UseTLS,
+		startTLS:   opts.StartTLS,
+		skipVerify: opts.SkipVerify,
+		tlsConfig:  opts.TLSConfig,
+		timeout:    opts.Timeout,
+		dialer:     d,
 	}
 }
 
@@ -122,13 +128,7 @@ func (m *Mailing) Ping(ctx context.Context) ProbeResult {
 	var err error
 
 	if m.useTLS {
-		// #nosec G402 -- diagnostic mail TLS prober measuring latency
-		// nosemgrep: problem-based-packs.insecure-transport.go-stdlib.bypass-tls-verification.bypass-tls-verification -- diagnostic prober measuring latency
-		tlsConfig := &tls.Config{
-			ServerName:         targetHost,
-			InsecureSkipVerify: true,
-			MinVersion:         tls.VersionTLS12,
-		}
+		tlsConfig := buildProberTLSConfig(targetHost, m.skipVerify, m.tlsConfig)
 		tlsDialer := &tls.Dialer{
 			NetDialer: m.dialer,
 			Config:    tlsConfig,
@@ -246,13 +246,7 @@ func (m *Mailing) Ping(ctx context.Context) ProbeResult {
 				}
 			}
 
-			// #nosec G402 -- diagnostic STARTTLS prober measuring handshake latency
-			// nosemgrep: problem-based-packs.insecure-transport.go-stdlib.bypass-tls-verification.bypass-tls-verification -- diagnostic prober measuring latency
-			tlsConn := tls.Client(conn, &tls.Config{
-				ServerName:         targetHost,
-				InsecureSkipVerify: true,
-				MinVersion:         tls.VersionTLS12,
-			})
+			tlsConn := tls.Client(conn, buildProberTLSConfig(targetHost, m.skipVerify, m.tlsConfig))
 			if err := tlsConn.HandshakeContext(ctx); err != nil {
 				return ProbeResult{
 					LocalAddr: conn.LocalAddr(),

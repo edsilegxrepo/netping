@@ -89,5 +89,37 @@ func TestMultiPrometheusExporter(t *testing.T) {
 	assert.Contains(t, content, "target1.com")
 	assert.Contains(t, content, "target2.com")
 	assert.Contains(t, content, "netping_probe_duration_seconds")
+	assert.Contains(t, content, "netping_jitter_seconds")
 	assert.Contains(t, content, "netping_probes_total")
+	assert.Contains(t, content, "netping_uptime_seconds")
+	assert.Contains(t, content, "netping_downtime_seconds")
+}
+
+func TestMetrics_ConcurrentStatisticsRace(t *testing.T) {
+	s := stats.NewStatistics(stats.Options{
+		Hostname: "race.metrics.local",
+		IP:       netip.MustParseAddr("127.0.0.1"),
+		Port:     443,
+	})
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	srv := StartMultiMetricsServer(ctx, "127.0.0.1:0", []*stats.Statistics{s})
+	defer func() { _ = srv.Close() }()
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for i := 0; i < 100; i++ {
+			s.RecordSuccessWithDetails(float32(i%20)+1, time.Now(), nil, "ok", 0, 0, 0, 0, 200, time.Time{})
+			if i%5 == 0 {
+				s.UpdateResolvedIP(netip.MustParseAddr("127.0.0.2"), time.Now())
+			}
+			v := s.View()
+			_ = v.IP
+			_ = v.Jitter
+		}
+	}()
+	<-done
 }

@@ -1,23 +1,28 @@
 package probers
 
 import (
+	"bytes"
 	"context"
 	"crypto/tls"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"net/netip"
+	"strconv"
 	"strings"
 	"time"
 )
 
 type GRPCOptions struct {
-	Hostname string
-	IP       netip.Addr
-	Port     uint16
-	UseTLS   bool
-	Timeout  time.Duration
-	Dialer   *net.Dialer
+	Hostname   string
+	IP         netip.Addr
+	Port       uint16
+	UseTLS     bool
+	SkipVerify bool
+	TLSConfig  *tls.Config
+	Timeout    time.Duration
+	Dialer     *net.Dialer
 }
 
 // GRPCing implements Pinger for gRPC service health checks.
@@ -44,26 +49,46 @@ func NewGRPCing(opts GRPCOptions) *GRPCing {
 	}
 
 	scheme := "http"
-	if opts.UseTLS || opts.Port == 443 {
+	if opts.UseTLS {
 		scheme = "https"
 	}
 
-	url := fmt.Sprintf("%s://%s:%d/grpc.health.v1.Health/Check", scheme, target, port)
+	hostPort := net.JoinHostPort(target, strconv.Itoa(int(port)))
+	endpointURL := fmt.Sprintf("%s://%s/grpc.health.v1.Health/Check", scheme, hostPort)
 
-	dialContext := (&net.Dialer{Timeout: opts.Timeout}).DialContext
-	if opts.Dialer != nil {
-		dialContext = opts.Dialer.DialContext
+	baseDialer := opts.Dialer
+	if baseDialer == nil {
+		baseDialer = &net.Dialer{Timeout: opts.Timeout}
+	}
+	dialContext := func(ctx context.Context, network, addr string) (net.Conn, error) {
+		if opts.IP.IsValid() {
+			addr = net.JoinHostPort(opts.IP.String(), strconv.Itoa(int(port)))
+		}
+		return baseDialer.DialContext(ctx, network, addr)
+	}
+
+	tlsCfg := &tls.Config{
+		// #nosec G402 -- user-configurable TLS verification flag for gRPC probing
+		// nosemgrep: problem-based-packs.insecure-transport.go-stdlib.bypass-tls-verification.bypass-tls-verification -- user-configurable TLS verification flag
+		InsecureSkipVerify: opts.SkipVerify,
+		ServerName:         opts.Hostname,
+		MinVersion:         tls.VersionTLS12,
+	}
+	if opts.TLSConfig != nil {
+		tlsCfg = opts.TLSConfig.Clone()
+		if tlsCfg.ServerName == "" {
+			tlsCfg.ServerName = opts.Hostname
+		}
+		if opts.SkipVerify {
+			tlsCfg.InsecureSkipVerify = true
+		}
 	}
 
 	tr := &http.Transport{
-		ForceAttemptHTTP2: true,
+		ForceAttemptHTTP2: opts.UseTLS,
 		DisableKeepAlives: true,
-		TLSClientConfig: &tls.Config{
-			InsecureSkipVerify: false,
-			ServerName:         opts.Hostname,
-			MinVersion:         tls.VersionTLS12,
-		},
-		DialContext: dialContext,
+		TLSClientConfig:   tlsCfg,
+		DialContext:       dialContext,
 	}
 
 	client := &http.Client{
@@ -73,7 +98,7 @@ func NewGRPCing(opts GRPCOptions) *GRPCing {
 
 	return &GRPCing{
 		client:  client,
-		url:     url,
+		url:     endpointURL,
 		timeout: opts.Timeout,
 	}
 }
@@ -82,7 +107,9 @@ func NewGRPCing(opts GRPCOptions) *GRPCing {
 func (g *GRPCing) Ping(ctx context.Context) ProbeResult {
 	start := time.Now()
 
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, g.url, nil)
+	// Empty gRPC length-prefixed frame (5 bytes: 0 compression, 0 length).
+	frame := []byte{0, 0, 0, 0, 0}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, g.url, bytes.NewReader(frame))
 	if err != nil {
 		return ProbeResult{Err: err}
 	}
@@ -90,14 +117,17 @@ func (g *GRPCing) Ping(ctx context.Context) ProbeResult {
 	req.Header.Set("TE", "trailers")
 
 	resp, err := g.client.Do(req)
-	rtt := time.Since(start)
 	if err != nil {
 		return ProbeResult{
-			RTT: rtt,
+			RTT: time.Since(start),
 			Err: err,
 		}
 	}
 	defer func() { _ = resp.Body.Close() }()
+
+	// Drain response body to EOF so HTTP/2 trailers are populated by net/http.
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 64*1024))
+	rtt := time.Since(start)
 
 	grpcStatus := resp.Header.Get("grpc-status")
 	if grpcStatus == "" {
@@ -111,7 +141,11 @@ func (g *GRPCing) Ping(ctx context.Context) ProbeResult {
 		diags = append(diags, fmt.Sprintf("HTTP: %d %s", resp.StatusCode, resp.Proto))
 	}
 
-	if grpcMsg := resp.Header.Get("grpc-message"); grpcMsg != "" {
+	grpcMsg := resp.Header.Get("grpc-message")
+	if grpcMsg == "" {
+		grpcMsg = resp.Trailer.Get("grpc-message")
+	}
+	if grpcMsg != "" {
 		diags = append(diags, fmt.Sprintf("Msg: %q", grpcMsg))
 	}
 

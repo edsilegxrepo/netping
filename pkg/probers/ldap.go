@@ -13,22 +13,26 @@ import (
 )
 
 type LDAPOptions struct {
-	Hostname string
-	IP       netip.Addr
-	Port     uint16
-	UseTLS   bool
-	Timeout  time.Duration
-	Dialer   *net.Dialer
+	Hostname   string
+	IP         netip.Addr
+	Port       uint16
+	UseTLS     bool
+	SkipVerify bool
+	TLSConfig  *tls.Config
+	Timeout    time.Duration
+	Dialer     *net.Dialer
 }
 
 // LDAPing implements Pinger for LDAP (RFC 4511) and LDAPS directory services.
 type LDAPing struct {
-	hostname string
-	ip       netip.Addr
-	port     uint16
-	useTLS   bool
-	timeout  time.Duration
-	dialer   *net.Dialer
+	hostname   string
+	ip         netip.Addr
+	port       uint16
+	useTLS     bool
+	skipVerify bool
+	tlsConfig  *tls.Config
+	timeout    time.Duration
+	dialer     *net.Dialer
 }
 
 // NewLDAPing constructs a new LDAP / LDAPS prober.
@@ -48,12 +52,14 @@ func NewLDAPing(opts LDAPOptions) *LDAPing {
 	}
 
 	return &LDAPing{
-		hostname: opts.Hostname,
-		ip:       opts.IP,
-		port:     port,
-		useTLS:   opts.UseTLS,
-		timeout:  opts.Timeout,
-		dialer:   d,
+		hostname:   opts.Hostname,
+		ip:         opts.IP,
+		port:       port,
+		useTLS:     opts.UseTLS,
+		skipVerify: opts.SkipVerify,
+		tlsConfig:  opts.TLSConfig,
+		timeout:    opts.Timeout,
+		dialer:     d,
 	}
 }
 
@@ -71,10 +77,7 @@ func (l *LDAPing) Ping(ctx context.Context) ProbeResult {
 	var err error
 
 	if l.useTLS {
-		tlsConfig := &tls.Config{
-			ServerName: targetHost,
-			MinVersion: tls.VersionTLS12,
-		}
+		tlsConfig := buildProberTLSConfig(targetHost, l.skipVerify, l.tlsConfig)
 		tlsDialer := &tls.Dialer{
 			NetDialer: l.dialer,
 			Config:    tlsConfig,

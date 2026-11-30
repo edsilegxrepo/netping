@@ -513,3 +513,56 @@ func TestDynamicEngine_WinRM_Entra_KMS_Trigger(t *testing.T) {
 	assert.Contains(t, respKMS.Diagnostics, "Vault: HashiCorp Vault")
 	assert.Contains(t, respKMS.Diagnostics, "Version: v1.16.2")
 }
+
+func TestDynamicTargetRegistry_LRUEviction(t *testing.T) {
+	registry := NewDynamicTargetRegistry()
+	registry.SetStatsLimits(3, 1*time.Hour)
+
+	_ = registry.GetOrCreateStats("t1:80", "t1", netip.MustParseAddr("127.0.0.1"), 80, consts.TCP, "")
+	time.Sleep(15 * time.Millisecond)
+	_ = registry.GetOrCreateStats("t2:80", "t2", netip.MustParseAddr("127.0.0.2"), 80, consts.TCP, "")
+	time.Sleep(15 * time.Millisecond)
+	_ = registry.GetOrCreateStats("t3:80", "t3", netip.MustParseAddr("127.0.0.3"), 80, consts.TCP, "")
+	time.Sleep(15 * time.Millisecond)
+	_ = registry.GetOrCreateStats("t4:80", "t4", netip.MustParseAddr("127.0.0.4"), 80, consts.TCP, "")
+
+	registry.mu.RLock()
+	_, hasT1 := registry.stats["t1:80"]
+	_, hasT4 := registry.stats["t4:80"]
+	count := len(registry.stats)
+	registry.mu.RUnlock()
+
+	assert.Equal(t, 3, count)
+	assert.False(t, hasT1, "oldest ad-hoc stats entry should be LRU-evicted")
+	assert.True(t, hasT4, "newest stats entry should be retained")
+}
+
+func TestDynamicEngine_ContextCancelExitsPromptly(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	defer func() { _ = ln.Close() }()
+
+	addr := ln.Addr().(*net.TCPAddr)
+	broadcaster := web.NewBroadcaster()
+	registry := NewDynamicTargetRegistry()
+	eng := NewDynamicEngine(broadcaster, registry, 4)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	go func() {
+		time.Sleep(35 * time.Millisecond)
+		cancel()
+	}()
+
+	start := time.Now()
+	resp, err := eng.Execute(ctx, TriggerRequest{
+		Host:     "127.0.0.1",
+		Port:     uint16(addr.Port),
+		Protocol: "tcp",
+		Count:    1000,
+		Interval: "200ms",
+	})
+	elapsed := time.Since(start)
+	require.NoError(t, err)
+	assert.Less(t, elapsed, time.Second)
+	assert.Less(t, resp.TotalSent, uint(20))
+}

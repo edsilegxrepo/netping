@@ -23,6 +23,7 @@ import (
 	"math/big"
 	"net"
 	"net/netip"
+	"sync"
 	"time"
 
 	"github.com/edsilegx/netping/pkg/stats"
@@ -51,9 +52,12 @@ type Resolver struct {
 }
 
 func NewResolver(DNSServer string, timeout time.Duration, useIPv4, useIPv6 bool) *Resolver {
+	if timeout <= 0 {
+		timeout = DefaultTimeout
+	}
 	return &Resolver{
-		Resolver: createDNSResolver(DNSServer),
-		timeout:  DefaultTimeout,
+		Resolver: createDNSResolverWithTimeout(DNSServer, timeout),
+		timeout:  timeout,
 		useIPv4:  useIPv4,
 		useIPv6:  useIPv6,
 	}
@@ -83,6 +87,13 @@ func getDialAddress(DNSServer string) string {
 // It helps bypass incorrect OS DNS cache entries.
 // DNSServer can be in 1.2.3.4 or 1.2.3.4:53 format.
 func createDNSResolver(DNSServer string) *net.Resolver {
+	return createDNSResolverWithTimeout(DNSServer, DefaultTimeout)
+}
+
+func createDNSResolverWithTimeout(DNSServer string, timeout time.Duration) *net.Resolver {
+	if timeout <= 0 {
+		timeout = DefaultTimeout
+	}
 	dialAddress := getDialAddress(DNSServer)
 
 	return &net.Resolver{
@@ -91,7 +102,7 @@ func createDNSResolver(DNSServer string) *net.Resolver {
 			if dialAddress != "" {
 				address = dialAddress
 			}
-			d := net.Dialer{Timeout: DefaultTimeout}
+			d := net.Dialer{Timeout: timeout}
 			return d.DialContext(ctx, network, address)
 		},
 	}
@@ -99,20 +110,12 @@ func createDNSResolver(DNSServer string) *net.Resolver {
 
 // RetryResolveHostname retries resolving a hostname after a certain number of failures
 func (r *Resolver) RetryResolveHostname(s *stats.Statistics) error {
-	newIP, err := r.ResolveHostname(s.Hostname)
+	newIP, err := r.ResolveHostname(s.HostnameCopy())
 	if err != nil {
 		return err
 	}
 
-	s.IP = newIP
-
-	if len(s.HostnameChanges) == 0 || s.HostnameChanges[len(s.HostnameChanges)-1].Addr != newIP {
-		s.HostnameChanges = append(s.HostnameChanges, stats.HostnameChange{
-			Addr: newIP,
-			When: time.Now(),
-		})
-	}
-
+	s.UpdateResolvedIP(newIP, time.Now())
 	return nil
 }
 
@@ -124,7 +127,7 @@ func selectRandomIP(ipAddrs []netip.Addr) (netip.Addr, error) {
 	}
 	n, err := crand.Int(crand.Reader, big.NewInt(int64(len(ipAddrs))))
 	if err != nil {
-		return ipAddrs[0], nil
+		return netip.Addr{}, err
 	}
 	return ipAddrs[n.Int64()], nil
 }
@@ -161,8 +164,26 @@ func unmapAddresses(ipAddrs []netip.Addr) []netip.Addr {
 	return ipList
 }
 
-// HasGlobalIPv6 checks whether the local system has at least one configured global IPv6 address.
+var (
+	ipv6CacheMu   sync.Mutex
+	ipv6CachedAt  time.Time
+	ipv6CachedVal bool
+)
+
+// HasGlobalIPv6 checks whether the local system has at least one configured global IPv6 address (cached for 30s).
 func HasGlobalIPv6() bool {
+	ipv6CacheMu.Lock()
+	defer ipv6CacheMu.Unlock()
+	if !ipv6CachedAt.IsZero() && time.Since(ipv6CachedAt) < 30*time.Second {
+		return ipv6CachedVal
+	}
+	res := detectGlobalIPv6()
+	ipv6CachedVal = res
+	ipv6CachedAt = time.Now()
+	return res
+}
+
+func detectGlobalIPv6() bool {
 	addrs, err := net.InterfaceAddrs()
 	if err != nil {
 		return false
@@ -178,7 +199,7 @@ func HasGlobalIPv6() bool {
 	return false
 }
 
-// ResolveHostname handles hostname resolution with a timeout value of `DNSTimeout (2 seconds)`
+// ResolveHostname handles hostname resolution using the configured timeout.
 func (r *Resolver) ResolveHostname(hostname string) (netip.Addr, error) {
 	// Ensure the target isn't already an IP address
 	ip, err := netip.ParseAddr(hostname)
@@ -194,6 +215,10 @@ func (r *Resolver) ResolveHostname(hostname string) (netip.Addr, error) {
 		return ip, err
 	}
 
+	return r.selectAddress(hostname, ipAddrs)
+}
+
+func (r *Resolver) selectAddress(hostname string, ipAddrs []netip.Addr) (netip.Addr, error) {
 	var filteredIPs []netip.Addr
 
 	switch {
@@ -215,8 +240,7 @@ func (r *Resolver) ResolveHostname(hostname string) (netip.Addr, error) {
 			if !HasGlobalIPv6() {
 				filteredIPs = v4s
 			} else {
-				// Dual-stack: default to IPv4 unless -6 is requested
-				filteredIPs = v4s
+				filteredIPs = v6s
 			}
 		} else if len(v4s) > 0 {
 			filteredIPs = v4s

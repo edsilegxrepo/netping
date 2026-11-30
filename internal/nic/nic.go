@@ -20,7 +20,27 @@ import (
 type NetworkInterface struct {
 	RemoteAddr *net.TCPAddr // Remote address for the network interface.
 	Dialer     net.Dialer   // Dialer used to make network connections.
-	Use        bool         // Flag indicating whether to use this network interface.
+	SourceIP   net.IP       // Resolved local source IP bound to the chosen interface.
+	Timeout    time.Duration
+	Use        bool // Flag indicating whether to use this network interface.
+}
+
+// DialerForNetwork returns a net.Dialer configured with an address type matching network ("tcp", "udp", etc.).
+func (n NetworkInterface) DialerForNetwork(network string) *net.Dialer {
+	if !n.Use || n.SourceIP == nil {
+		return &net.Dialer{Timeout: n.Timeout}
+	}
+	var localAddr net.Addr
+	switch network {
+	case "udp", "udp4", "udp6":
+		localAddr = &net.UDPAddr{IP: n.SourceIP}
+	default:
+		localAddr = &net.TCPAddr{IP: n.SourceIP}
+	}
+	return &net.Dialer{
+		Timeout:   n.Timeout,
+		LocalAddr: localAddr,
+	}
 }
 
 // NewNetworkInterface uses the given source IP address or NIC name (to find its first IP address)
@@ -99,13 +119,21 @@ func NewNetworkInterface(
 		}
 	}
 
-	return NetworkInterface{
-		Use: true,
-		RemoteAddr: &net.TCPAddr{
+	var remoteAddr *net.TCPAddr
+	if target.IsValid() {
+		remoteAddr = &net.TCPAddr{
 			IP:   target.AsSlice(),
 			Port: int(port),
-		},
+		}
+	}
+
+	return NetworkInterface{
+		Use:        true,
+		SourceIP:   interfaceAddress,
+		Timeout:    timeout,
+		RemoteAddr: remoteAddr,
 		Dialer: net.Dialer{
+			Timeout: timeout,
 			LocalAddr: &net.TCPAddr{
 				IP: interfaceAddress,
 			},

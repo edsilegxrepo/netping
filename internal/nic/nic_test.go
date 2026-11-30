@@ -110,3 +110,22 @@ func TestNewNetworkInterface_ValidInterfaceName(t *testing.T) {
 		}
 	}
 }
+
+func TestNetworkInterface_DialerForNetworkAndInvalidTarget(t *testing.T) {
+	nicObj, err := NewNetworkInterface("127.0.0.1", netip.Addr{}, 0, false, false, 750*time.Millisecond)
+	assert.NoError(t, err)
+	assert.True(t, nicObj.Use)
+	assert.Nil(t, nicObj.RemoteAddr)
+	assert.Equal(t, 750*time.Millisecond, nicObj.Dialer.Timeout)
+
+	udpDialer := nicObj.DialerForNetwork("udp")
+	udpAddr, ok := udpDialer.LocalAddr.(*net.UDPAddr)
+	assert.True(t, ok, "expected *net.UDPAddr for udp network")
+	assert.Equal(t, "127.0.0.1", udpAddr.IP.String())
+	assert.Equal(t, 750*time.Millisecond, udpDialer.Timeout)
+
+	tcpDialer := nicObj.DialerForNetwork("tcp")
+	tcpAddr, ok := tcpDialer.LocalAddr.(*net.TCPAddr)
+	assert.True(t, ok, "expected *net.TCPAddr for tcp network")
+	assert.Equal(t, "127.0.0.1", tcpAddr.IP.String())
+}

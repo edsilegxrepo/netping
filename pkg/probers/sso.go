@@ -31,16 +31,17 @@ const (
 
 // SSOOptions defines configuration parameters for SSO probers.
 type SSOOptions struct {
-	Type      SSOType
-	Hostname  string
-	IP        netip.Addr
-	Port      uint16
-	URI       string
-	Timeout   time.Duration
-	TLSConfig *tls.Config
-	Dialer    *net.Dialer
-	UseIPv4   bool
-	UseIPv6   bool
+	Type       SSOType
+	Hostname   string
+	IP         netip.Addr
+	Port       uint16
+	URI        string
+	Timeout    time.Duration
+	SkipVerify bool
+	TLSConfig  *tls.Config
+	Dialer     *net.Dialer
+	UseIPv4    bool
+	UseIPv6    bool
 }
 
 // SSOing implements probers.Pinger for OpenID Connect, SAML 2.0, and OAuth 2.0 IdP endpoints.
@@ -65,16 +66,7 @@ func NewSSOing(opts SSOOptions) *SSOing {
 	if timeout <= 0 {
 		timeout = 5 * time.Second
 	}
-	tlsConfig := opts.TLSConfig
-	if tlsConfig == nil {
-		tlsConfig = &tls.Config{
-			InsecureSkipVerify: false,
-			MinVersion:         tls.VersionTLS12,
-		}
-	}
-	if tlsConfig.ServerName == "" && opts.Hostname != "" {
-		tlsConfig.ServerName = opts.Hostname
-	}
+	tlsConfig := buildProberTLSConfig(opts.Hostname, opts.SkipVerify, opts.TLSConfig)
 	dialer := opts.Dialer
 	if dialer == nil {
 		dialer = &net.Dialer{
@@ -108,49 +100,12 @@ func (s *SSOing) Ping(ctx context.Context) ProbeResult {
 		return ProbeResult{RTT: time.Since(start), Err: fmt.Errorf("invalid target url: %w", err)}
 	}
 
-	var dnsStart, dnsDone time.Time
-	var tcpStart, tcpDone time.Time
-	var tlsStart, tlsDone time.Time
-	var firstByte time.Time
-	var localAddr net.Addr
-	var certExpiry time.Time
-
-	trace := &httptrace.ClientTrace{
-		DNSStart: func(info httptrace.DNSStartInfo) {
-			dnsStart = time.Now()
-		},
-		DNSDone: func(info httptrace.DNSDoneInfo) {
-			dnsDone = time.Now()
-		},
-		ConnectStart: func(network, addr string) {
-			tcpStart = time.Now()
-		},
-		ConnectDone: func(network, addr string, err error) {
-			tcpDone = time.Now()
-		},
-		TLSHandshakeStart: func() {
-			tlsStart = time.Now()
-		},
-		TLSHandshakeDone: func(state tls.ConnectionState, err error) {
-			tlsDone = time.Now()
-			if len(state.PeerCertificates) > 0 {
-				certExpiry = state.PeerCertificates[0].NotAfter
-			}
-		},
-		GotConn: func(info httptrace.GotConnInfo) {
-			if info.Conn != nil {
-				localAddr = info.Conn.LocalAddr()
-			}
-		},
-		GotFirstResponseByte: func() {
-			firstByte = time.Now()
-		},
-	}
+	tc := NewHTTPTraceCollector(start)
 
 	reqCtx, cancel := context.WithTimeout(ctx, s.timeout)
 	defer cancel()
 
-	httpReq, err := http.NewRequestWithContext(httptrace.WithClientTrace(reqCtx, trace), http.MethodGet, reqURL.String(), nil)
+	httpReq, err := http.NewRequestWithContext(httptrace.WithClientTrace(reqCtx, tc.ClientTrace()), http.MethodGet, reqURL.String(), nil)
 	if err != nil {
 		return ProbeResult{RTT: time.Since(start), Err: fmt.Errorf("failed to create http request: %w", err)}
 	}
@@ -194,16 +149,17 @@ func (s *SSOing) Ping(ctx context.Context) ProbeResult {
 
 	resp, err := client.Do(httpReq)
 	rtt := time.Since(start)
+	snap := tc.Snapshot()
 
 	if err != nil {
 		return ProbeResult{
-			LocalAddr:  localAddr,
+			LocalAddr:  snap.LocalAddr,
 			RTT:        rtt,
-			DNSTime:    timeSubOrZero(dnsDone, dnsStart),
-			TCPTime:    timeSubOrZero(tcpDone, tcpStart),
-			TLSTime:    timeSubOrZero(tlsDone, tlsStart),
-			TTFB:       timeSubOrZero(firstByte, start),
-			CertExpiry: certExpiry,
+			DNSTime:    snap.DNSTime,
+			TCPTime:    snap.TCPTime,
+			TLSTime:    snap.TLSTime,
+			TTFB:       snap.TTFB,
+			CertExpiry: snap.CertExpiry,
 			Err:        err,
 		}
 	}
@@ -213,14 +169,14 @@ func (s *SSOing) Ping(ctx context.Context) ProbeResult {
 	bodyBytes, err := io.ReadAll(io.LimitReader(resp.Body, 512*1024))
 	if err != nil && err != io.EOF {
 		return ProbeResult{
-			LocalAddr:  localAddr,
+			LocalAddr:  snap.LocalAddr,
 			RTT:        rtt,
 			HTTPStatus: resp.StatusCode,
-			DNSTime:    timeSubOrZero(dnsDone, dnsStart),
-			TCPTime:    timeSubOrZero(tcpDone, tcpStart),
-			TLSTime:    timeSubOrZero(tlsDone, tlsStart),
-			TTFB:       timeSubOrZero(firstByte, start),
-			CertExpiry: certExpiry,
+			DNSTime:    snap.DNSTime,
+			TCPTime:    snap.TCPTime,
+			TLSTime:    snap.TLSTime,
+			TTFB:       snap.TTFB,
+			CertExpiry: snap.CertExpiry,
 			Err:        fmt.Errorf("failed to read response body: %w", err),
 		}
 	}
@@ -228,31 +184,31 @@ func (s *SSOing) Ping(ctx context.Context) ProbeResult {
 	// Validate status
 	if resp.StatusCode < 200 || resp.StatusCode >= 400 {
 		return ProbeResult{
-			LocalAddr:  localAddr,
+			LocalAddr:  snap.LocalAddr,
 			RTT:        rtt,
 			HTTPStatus: resp.StatusCode,
-			DNSTime:    timeSubOrZero(dnsDone, dnsStart),
-			TCPTime:    timeSubOrZero(tcpDone, tcpStart),
-			TLSTime:    timeSubOrZero(tlsDone, tlsStart),
-			TTFB:       timeSubOrZero(firstByte, start),
-			CertExpiry: certExpiry,
+			DNSTime:    snap.DNSTime,
+			TCPTime:    snap.TCPTime,
+			TLSTime:    snap.TLSTime,
+			TTFB:       snap.TTFB,
+			CertExpiry: snap.CertExpiry,
 			Err:        fmt.Errorf("received non-success HTTP status %d %s", resp.StatusCode, resp.Status),
 		}
 	}
 
 	// Parse deep diagnostics
-	diags := s.parseDiagnostics(resolvedType, bodyBytes, reqURL, client, ctx)
+	diags := s.parseDiagnostics(resolvedType, bodyBytes, client, ctx)
 
 	return ProbeResult{
-		LocalAddr:   localAddr,
+		LocalAddr:   snap.LocalAddr,
 		RTT:         rtt,
 		HTTPStatus:  resp.StatusCode,
 		Diagnostics: diags,
-		DNSTime:     timeSubOrZero(dnsDone, dnsStart),
-		TCPTime:     timeSubOrZero(tcpDone, tcpStart),
-		TLSTime:     timeSubOrZero(tlsDone, tlsStart),
-		TTFB:        timeSubOrZero(firstByte, start),
-		CertExpiry:  certExpiry,
+		DNSTime:     snap.DNSTime,
+		TCPTime:     snap.TCPTime,
+		TLSTime:     snap.TLSTime,
+		TTFB:        snap.TTFB,
+		CertExpiry:  snap.CertExpiry,
 		Err:         nil,
 	}
 }
@@ -266,40 +222,10 @@ func timeSubOrZero(t2, t1 time.Time) time.Duration {
 
 // buildTargetURL parses the target hostname, port, and URI into a canonical URL.
 func (s *SSOing) buildTargetURL() (*url.URL, SSOType, error) {
-	raw := s.uri
-	if raw == "" {
-		raw = s.hostname
-	}
-	if raw == "" && s.ip.IsValid() {
-		raw = s.ip.String()
-	}
-	if raw == "" {
-		return nil, s.ssoType, fmt.Errorf("no target host or uri specified")
-	}
-
 	resolvedType := s.ssoType
-
-	// Add default scheme if missing
-	if !strings.HasPrefix(raw, "http://") && !strings.HasPrefix(raw, "https://") {
-		if s.port == 80 {
-			raw = "http://" + raw
-		} else {
-			raw = "https://" + raw
-		}
-	}
-
-	parsed, err := url.Parse(raw)
+	parsed, err := parseOrBuildHTTPURL(s.uri, s.hostname, s.ip, s.port, s.port == 80, 80, 443)
 	if err != nil {
 		return nil, resolvedType, err
-	}
-
-	if parsed.Host == "" {
-		return nil, resolvedType, fmt.Errorf("invalid url host: %s", raw)
-	}
-
-	// Ensure port if non-standard
-	if s.port != 0 && s.port != 443 && s.port != 80 && !strings.Contains(parsed.Host, ":") {
-		parsed.Host = net.JoinHostPort(parsed.Host, fmt.Sprintf("%d", s.port))
 	}
 
 	// Deduce default path based on resolved type
@@ -334,7 +260,7 @@ func (s *SSOing) buildTargetURL() (*url.URL, SSOType, error) {
 }
 
 // parseDiagnostics orchestrates sub-protocol diagnostic dissection.
-func (s *SSOing) parseDiagnostics(sType SSOType, body []byte, reqURL *url.URL, client *http.Client, ctx context.Context) string {
+func (s *SSOing) parseDiagnostics(sType SSOType, body []byte, client *http.Client, ctx context.Context) string {
 	switch sType {
 	case SSOTypeOIDC:
 		return s.parseOIDCDiagnostics(body, client, ctx)

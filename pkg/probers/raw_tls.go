@@ -19,6 +19,7 @@ type TLSOptions struct {
 	Dialer     *net.Dialer
 	FastClose  bool
 	SkipVerify bool
+	TLSConfig  *tls.Config
 }
 
 // TLSing implements Pinger for raw TLS 1.2/1.3 handshakes on any port.
@@ -30,6 +31,7 @@ type TLSing struct {
 	dialer     *net.Dialer
 	fastClose  bool
 	skipVerify bool
+	tlsConfig  *tls.Config
 }
 
 // NewTLSing constructs a new TLS handshake prober.
@@ -52,6 +54,7 @@ func NewTLSing(opts TLSOptions) *TLSing {
 		dialer:     d,
 		fastClose:  opts.FastClose,
 		skipVerify: opts.SkipVerify,
+		tlsConfig:  opts.TLSConfig,
 	}
 }
 
@@ -82,13 +85,7 @@ func (t *TLSing) Ping(ctx context.Context) ProbeResult {
 
 	_ = tcpConn.SetDeadline(time.Now().Add(t.timeout))
 
-	tlsConfig := &tls.Config{
-		ServerName: targetHost,
-		// #nosec G402 -- user-configurable TLS certificate verification for latency probing
-		// nosemgrep: problem-based-packs.insecure-transport.go-stdlib.bypass-tls-verification.bypass-tls-verification -- user-configurable TLS verification flag
-		InsecureSkipVerify: t.skipVerify,
-		MinVersion:         tls.VersionTLS12,
-	}
+	tlsConfig := buildProberTLSConfig(targetHost, t.skipVerify, t.tlsConfig)
 
 	tlsConn := tls.Client(tcpConn, tlsConfig)
 	tlsStart := time.Now()

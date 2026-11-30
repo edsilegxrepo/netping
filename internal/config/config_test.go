@@ -6,8 +6,16 @@
 package config
 
 import (
+	"crypto/rand"
+	"crypto/rsa"
+	"crypto/x509"
+	"crypto/x509/pkix"
+	"encoding/pem"
 	"flag"
+	"math/big"
 	"net/netip"
+	"os"
+	"path/filepath"
 	"testing"
 	"time"
 
@@ -509,4 +517,42 @@ func TestParseConfig_TriggerModeFlags(t *testing.T) {
 	cfgDefault, err := ParseConfig(fsDefault, []string{"--trigger-mode"})
 	assert.NoError(t, err)
 	assert.Equal(t, "127.0.0.1:3000", cfgDefault.WebAddr)
+}
+
+func TestParseConfig_TLSSkipVerifyAndCA(t *testing.T) {
+	key, err := rsa.GenerateKey(rand.Reader, 2048)
+	assert.NoError(t, err)
+	tmpl := &x509.Certificate{
+		SerialNumber: big.NewInt(1),
+		Subject:      pkix.Name{CommonName: "netping-test-ca"},
+		NotBefore:    time.Now().Add(-time.Hour),
+		NotAfter:     time.Now().Add(time.Hour),
+		IsCA:         true,
+		KeyUsage:     x509.KeyUsageCertSign,
+	}
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &key.PublicKey, key)
+	assert.NoError(t, err)
+
+	caPath := filepath.Join(t.TempDir(), "ca.pem")
+	pemBytes := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der})
+	assert.NoError(t, os.WriteFile(caPath, pemBytes, 0o600))
+
+	fs := flag.NewFlagSet("tlsflags", flag.ContinueOnError)
+	cfg, err := ParseConfig(fs, []string{
+		"--host", "127.0.0.1",
+		"--port", "443",
+		"--protocol", "https",
+		"--tls-skip-verify",
+		"--tls-ca", caPath,
+	})
+	assert.NoError(t, err)
+	assert.True(t, cfg.TLSSkipVerify)
+	assert.Equal(t, caPath, cfg.TLSCAFile)
+	assert.NotNil(t, cfg.TLSConfig)
+	assert.NotNil(t, cfg.TLSConfig.RootCAs)
+
+	// Invalid CA path fails cleanly
+	fsBad := flag.NewFlagSet("badca", flag.ContinueOnError)
+	_, err = ParseConfig(fsBad, []string{"--host", "127.0.0.1", "--port", "443", "--tls-ca", filepath.Join(t.TempDir(), "missing.pem")})
+	assert.Error(t, err)
 }

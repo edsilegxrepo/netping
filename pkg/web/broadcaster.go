@@ -55,6 +55,16 @@ func NewBroadcaster() *Broadcaster {
 	}
 }
 
+func trimProbeHistory(h []ProbeEvent, limit int) []ProbeEvent {
+	if limit <= 0 || len(h) <= limit {
+		return h
+	}
+	trimmed := make([]ProbeEvent, limit)
+	copy(trimmed, h[len(h)-limit:])
+	clear(h)
+	return trimmed
+}
+
 // SetMaxHistory sets the maximum in-memory event retention limit (capped between 100 and 5,000,000).
 func (b *Broadcaster) SetMaxHistory(limit int) {
 	b.mu.Lock()
@@ -66,9 +76,7 @@ func (b *Broadcaster) SetMaxHistory(limit int) {
 		limit = 5000000
 	}
 	b.maxHistory = limit
-	if len(b.history) > b.maxHistory {
-		b.history = b.history[len(b.history)-b.maxHistory:]
-	}
+	b.history = trimProbeHistory(b.history, b.maxHistory)
 }
 
 // GetMaxHistory returns the configured maximum in-memory event retention limit.
@@ -174,9 +182,7 @@ func (b *Broadcaster) Broadcast(event ProbeEvent) {
 	if maxCap <= 0 {
 		maxCap = 1000000
 	}
-	if len(b.history) > maxCap {
-		b.history = b.history[len(b.history)-maxCap:]
-	}
+	b.history = trimProbeHistory(b.history, maxCap)
 
 	for ch := range b.subscribers {
 		select {
@@ -191,5 +197,6 @@ func (b *Broadcaster) Broadcast(event ProbeEvent) {
 func (b *Broadcaster) ClearHistory() {
 	b.mu.Lock()
 	defer b.mu.Unlock()
+	clear(b.history)
 	b.history = make([]ProbeEvent, 0, 500)
 }

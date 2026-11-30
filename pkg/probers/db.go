@@ -34,6 +34,8 @@ type DBOptions struct {
 	Port        uint16
 	ServiceName string
 	UseTLS      bool
+	SkipVerify  bool
+	TLSConfig   *tls.Config
 	Timeout     time.Duration
 	Dialer      *net.Dialer
 }
@@ -94,13 +96,7 @@ func (d *DBing) dial(ctx context.Context) (net.Conn, string, string, error) {
 	var tlsDetails string
 
 	if d.UseTLS && d.Type != PostgreSQL && d.Type != MySQL { // PostgreSQL & MySQL do in-band SSL negotiation
-		// #nosec G402 -- diagnostic database TLS prober measuring latency
-		// nosemgrep: problem-based-packs.insecure-transport.go-stdlib.bypass-tls-verification.bypass-tls-verification -- diagnostic prober measuring latency
-		tlsConfig := &tls.Config{
-			ServerName:         targetHost,
-			InsecureSkipVerify: true,
-			MinVersion:         tls.VersionTLS12,
-		}
+		tlsConfig := buildProberTLSConfig(targetHost, d.SkipVerify, d.TLSConfig)
 		tlsDialer := &tls.Dialer{NetDialer: d.Dialer, Config: tlsConfig}
 		conn, err = tlsDialer.DialContext(ctx, "tcp", addr)
 		if err == nil {
@@ -193,13 +189,7 @@ func (d *DBing) probePostgres(ctx context.Context, conn net.Conn, targetHost str
 	switch reply[0] {
 	case 'S':
 		// SSL Supported: perform TLS handshake to extract TLS version and cipher suite
-		// #nosec G402 -- diagnostic Postgres SSL prober measuring handshake latency
-		// nosemgrep: problem-based-packs.insecure-transport.go-stdlib.bypass-tls-verification.bypass-tls-verification -- diagnostic prober measuring latency
-		tlsConn := tls.Client(conn, &tls.Config{
-			ServerName:         targetHost,
-			InsecureSkipVerify: true,
-			MinVersion:         tls.VersionTLS12,
-		})
+		tlsConn := tls.Client(conn, buildProberTLSConfig(targetHost, d.SkipVerify, d.TLSConfig))
 		if err := tlsConn.HandshakeContext(ctx); err == nil {
 			state := tlsConn.ConnectionState()
 			diags = append(diags, fmt.Sprintf("SSL: Supported (%s / %s)", tls.VersionName(state.Version), tls.CipherSuiteName(state.CipherSuite)))

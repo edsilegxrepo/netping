@@ -62,22 +62,25 @@ func StartMetricsServerTLS(ctx context.Context, addr, certFile, keyFile string, 
 	mux := http.NewServeMux()
 
 	mux.HandleFunc("/metrics", func(w http.ResponseWriter, r *http.Request) {
-		s.Mu.RLock()
-		defer s.Mu.RUnlock()
-
-		target := s.Hostname
-		ip := s.IPStr()
-		port := s.Port
+		v := s.View()
+		target := v.Hostname
+		ip := v.IP
+		port := v.Port
 
 		up := 0
-		if !s.DestWasDown && s.TotalSuccessfulProbes > 0 {
+		if !s.IsDestDown() && v.TotalSuccessfulProbes > 0 {
 			up = 1
 		}
 
-		total := s.TotalSuccessfulProbes + s.TotalUnsuccessfulProbes
+		total := v.TotalSuccessfulProbes + v.TotalUnsuccessfulProbes
 		var lossRatio float32
 		if total > 0 {
-			lossRatio = float32(s.TotalUnsuccessfulProbes) / float32(total)
+			lossRatio = float32(v.TotalUnsuccessfulProbes) / float32(total)
+		}
+
+		jitterMs := v.Jitter
+		if v.RTTResults.HasResults && v.RTTResults.Jitter > 0 {
+			jitterMs = v.RTTResults.Jitter
 		}
 
 		var buf bytes.Buffer
@@ -87,11 +90,11 @@ func StartMetricsServerTLS(ctx context.Context, addr, certFile, keyFile string, 
 
 		fmt.Fprintf(&buf, "# HELP tcping_probe_duration_seconds Latest round-trip latency in seconds\n")
 		fmt.Fprintf(&buf, "# TYPE tcping_probe_duration_seconds gauge\n")
-		fmt.Fprintf(&buf, "tcping_probe_duration_seconds{target=%q,ip=%q,port=\"%d\"} %f\n\n", target, ip, port, float64(s.LatestRTT)/1000.0)
+		fmt.Fprintf(&buf, "tcping_probe_duration_seconds{target=%q,ip=%q,port=\"%d\"} %f\n\n", target, ip, port, float64(v.LatestRTT)/1000.0)
 
 		fmt.Fprintf(&buf, "# HELP tcping_jitter_seconds Packet jitter in seconds\n")
 		fmt.Fprintf(&buf, "# TYPE tcping_jitter_seconds gauge\n")
-		fmt.Fprintf(&buf, "tcping_jitter_seconds{target=%q,ip=%q,port=\"%d\"} %f\n\n", target, ip, port, float64(s.RTTResults.Jitter)/1000.0)
+		fmt.Fprintf(&buf, "tcping_jitter_seconds{target=%q,ip=%q,port=\"%d\"} %f\n\n", target, ip, port, float64(jitterMs)/1000.0)
 
 		fmt.Fprintf(&buf, "# HELP tcping_packet_loss_ratio Packet loss ratio between 0 and 1\n")
 		fmt.Fprintf(&buf, "# TYPE tcping_packet_loss_ratio gauge\n")
@@ -99,16 +102,16 @@ func StartMetricsServerTLS(ctx context.Context, addr, certFile, keyFile string, 
 
 		fmt.Fprintf(&buf, "# HELP tcping_probes_total Total number of probes sent\n")
 		fmt.Fprintf(&buf, "# TYPE tcping_probes_total counter\n")
-		fmt.Fprintf(&buf, "tcping_probes_total{target=%q,ip=%q,port=\"%d\",status=\"success\"} %d\n", target, ip, port, s.TotalSuccessfulProbes)
-		fmt.Fprintf(&buf, "tcping_probes_total{target=%q,ip=%q,port=\"%d\",status=\"failure\"} %d\n\n", target, ip, port, s.TotalUnsuccessfulProbes)
+		fmt.Fprintf(&buf, "tcping_probes_total{target=%q,ip=%q,port=\"%d\",status=\"success\"} %d\n", target, ip, port, v.TotalSuccessfulProbes)
+		fmt.Fprintf(&buf, "tcping_probes_total{target=%q,ip=%q,port=\"%d\",status=\"failure\"} %d\n\n", target, ip, port, v.TotalUnsuccessfulProbes)
 
 		fmt.Fprintf(&buf, "# HELP tcping_uptime_seconds Total accumulated uptime in seconds\n")
 		fmt.Fprintf(&buf, "# TYPE tcping_uptime_seconds counter\n")
-		fmt.Fprintf(&buf, "tcping_uptime_seconds{target=%q,ip=%q,port=\"%d\"} %f\n\n", target, ip, port, s.TotalUptime.Seconds())
+		fmt.Fprintf(&buf, "tcping_uptime_seconds{target=%q,ip=%q,port=\"%d\"} %f\n\n", target, ip, port, v.TotalUptime.Seconds())
 
 		fmt.Fprintf(&buf, "# HELP tcping_downtime_seconds Total accumulated downtime in seconds\n")
 		fmt.Fprintf(&buf, "# TYPE tcping_downtime_seconds counter\n")
-		fmt.Fprintf(&buf, "tcping_downtime_seconds{target=%q,ip=%q,port=\"%d\"} %f\n", target, ip, port, s.TotalDowntime.Seconds())
+		fmt.Fprintf(&buf, "tcping_downtime_seconds{target=%q,ip=%q,port=\"%d\"} %f\n", target, ip, port, v.TotalDowntime.Seconds())
 
 		w.Header().Set("Content-Type", "text/plain; version=0.0.4")
 		// nosemgrep: go.lang.security.audit.xss.no-direct-write-to-responsewriter.no-direct-write-to-responsewriter -- text/plain Prometheus metrics output
@@ -147,65 +150,82 @@ func StartMultiMetricsServerTLS(ctx context.Context, addr, certFile, keyFile str
 	mux := http.NewServeMux()
 
 	mux.HandleFunc("/metrics", func(w http.ResponseWriter, r *http.Request) {
+		type targetSnap struct {
+			view   stats.ViewSnapshot
+			isDown bool
+		}
+		snaps := make([]targetSnap, 0, len(statsList))
+		for _, s := range statsList {
+			if s == nil {
+				continue
+			}
+			snaps = append(snaps, targetSnap{
+				view:   s.View(),
+				isDown: s.IsDestDown(),
+			})
+		}
+
 		var buf bytes.Buffer
 		fmt.Fprintf(&buf, "# HELP netping_up Target reachability (1 = up, 0 = down)\n")
 		fmt.Fprintf(&buf, "# TYPE netping_up gauge\n")
-		for _, s := range statsList {
-			s.Mu.RLock()
-			target := s.Hostname
-			ip := s.IPStr()
-			port := s.Port
+		for _, ts := range snaps {
 			up := 0
-			if !s.DestWasDown && s.TotalSuccessfulProbes > 0 {
+			if !ts.isDown && ts.view.TotalSuccessfulProbes > 0 {
 				up = 1
 			}
-			s.Mu.RUnlock()
-			fmt.Fprintf(&buf, "netping_up{target=%q,ip=%q,port=\"%d\"} %d\n", target, ip, port, up)
+			fmt.Fprintf(&buf, "netping_up{target=%q,ip=%q,port=\"%d\"} %d\n", ts.view.Hostname, ts.view.IP, ts.view.Port, up)
 		}
 		fmt.Fprintln(&buf)
 
 		fmt.Fprintf(&buf, "# HELP netping_probe_duration_seconds Latest round-trip latency in seconds\n")
 		fmt.Fprintf(&buf, "# TYPE netping_probe_duration_seconds gauge\n")
-		for _, s := range statsList {
-			s.Mu.RLock()
-			target := s.Hostname
-			ip := s.IPStr()
-			port := s.Port
-			lat := float64(s.LatestRTT) / 1000.0
-			s.Mu.RUnlock()
-			fmt.Fprintf(&buf, "netping_probe_duration_seconds{target=%q,ip=%q,port=\"%d\"} %f\n", target, ip, port, lat)
+		for _, ts := range snaps {
+			fmt.Fprintf(&buf, "netping_probe_duration_seconds{target=%q,ip=%q,port=\"%d\"} %f\n", ts.view.Hostname, ts.view.IP, ts.view.Port, float64(ts.view.LatestRTT)/1000.0)
+		}
+		fmt.Fprintln(&buf)
+
+		fmt.Fprintf(&buf, "# HELP netping_jitter_seconds Packet jitter in seconds\n")
+		fmt.Fprintf(&buf, "# TYPE netping_jitter_seconds gauge\n")
+		for _, ts := range snaps {
+			jitterMs := ts.view.Jitter
+			if ts.view.RTTResults.HasResults && ts.view.RTTResults.Jitter > 0 {
+				jitterMs = ts.view.RTTResults.Jitter
+			}
+			fmt.Fprintf(&buf, "netping_jitter_seconds{target=%q,ip=%q,port=\"%d\"} %f\n", ts.view.Hostname, ts.view.IP, ts.view.Port, float64(jitterMs)/1000.0)
 		}
 		fmt.Fprintln(&buf)
 
 		fmt.Fprintf(&buf, "# HELP netping_packet_loss_ratio Packet loss ratio between 0 and 1\n")
 		fmt.Fprintf(&buf, "# TYPE netping_packet_loss_ratio gauge\n")
-		for _, s := range statsList {
-			s.Mu.RLock()
-			target := s.Hostname
-			ip := s.IPStr()
-			port := s.Port
-			total := s.TotalSuccessfulProbes + s.TotalUnsuccessfulProbes
+		for _, ts := range snaps {
+			total := ts.view.TotalSuccessfulProbes + ts.view.TotalUnsuccessfulProbes
 			var lossRatio float32
 			if total > 0 {
-				lossRatio = float32(s.TotalUnsuccessfulProbes) / float32(total)
+				lossRatio = float32(ts.view.TotalUnsuccessfulProbes) / float32(total)
 			}
-			s.Mu.RUnlock()
-			fmt.Fprintf(&buf, "netping_packet_loss_ratio{target=%q,ip=%q,port=\"%d\"} %f\n", target, ip, port, lossRatio)
+			fmt.Fprintf(&buf, "netping_packet_loss_ratio{target=%q,ip=%q,port=\"%d\"} %f\n", ts.view.Hostname, ts.view.IP, ts.view.Port, lossRatio)
 		}
 		fmt.Fprintln(&buf)
 
 		fmt.Fprintf(&buf, "# HELP netping_probes_total Total number of probes sent\n")
 		fmt.Fprintf(&buf, "# TYPE netping_probes_total counter\n")
-		for _, s := range statsList {
-			s.Mu.RLock()
-			target := s.Hostname
-			ip := s.IPStr()
-			port := s.Port
-			succ := s.TotalSuccessfulProbes
-			fail := s.TotalUnsuccessfulProbes
-			s.Mu.RUnlock()
-			fmt.Fprintf(&buf, "netping_probes_total{target=%q,ip=%q,port=\"%d\",status=\"success\"} %d\n", target, ip, port, succ)
-			fmt.Fprintf(&buf, "netping_probes_total{target=%q,ip=%q,port=\"%d\",status=\"failure\"} %d\n", target, ip, port, fail)
+		for _, ts := range snaps {
+			fmt.Fprintf(&buf, "netping_probes_total{target=%q,ip=%q,port=\"%d\",status=\"success\"} %d\n", ts.view.Hostname, ts.view.IP, ts.view.Port, ts.view.TotalSuccessfulProbes)
+			fmt.Fprintf(&buf, "netping_probes_total{target=%q,ip=%q,port=\"%d\",status=\"failure\"} %d\n", ts.view.Hostname, ts.view.IP, ts.view.Port, ts.view.TotalUnsuccessfulProbes)
+		}
+		fmt.Fprintln(&buf)
+
+		fmt.Fprintf(&buf, "# HELP netping_uptime_seconds Total accumulated uptime in seconds\n")
+		fmt.Fprintf(&buf, "# TYPE netping_uptime_seconds counter\n")
+		for _, ts := range snaps {
+			fmt.Fprintf(&buf, "netping_uptime_seconds{target=%q,ip=%q,port=\"%d\"} %f\n", ts.view.Hostname, ts.view.IP, ts.view.Port, ts.view.TotalUptime.Seconds())
+		}
+		fmt.Fprintln(&buf)
+
+		fmt.Fprintf(&buf, "# HELP netping_downtime_seconds Total accumulated downtime in seconds\n")
+		fmt.Fprintf(&buf, "# TYPE netping_downtime_seconds counter\n")
+		for _, ts := range snaps {
+			fmt.Fprintf(&buf, "netping_downtime_seconds{target=%q,ip=%q,port=\"%d\"} %f\n", ts.view.Hostname, ts.view.IP, ts.view.Port, ts.view.TotalDowntime.Seconds())
 		}
 
 		w.Header().Set("Content-Type", "text/plain; version=0.0.4")

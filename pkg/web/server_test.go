@@ -469,7 +469,7 @@ func TestWebServer_Concurrent_SSE_Clients(t *testing.T) {
 
 	for i := 0; i < clientCount; i++ {
 		wg.Add(1)
-		go func(clientId int) {
+		go func() {
 			defer wg.Done()
 			ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
 			defer cancel()
@@ -477,7 +477,7 @@ func TestWebServer_Concurrent_SSE_Clients(t *testing.T) {
 			req := httptest.NewRequest(http.MethodGet, "/api/v1/stream", nil).WithContext(ctx)
 			w := httptest.NewRecorder()
 			server.handleStream(w, req)
-		}(i)
+		}()
 	}
 
 	// Broadcast bursts of events during active connections
@@ -868,4 +868,66 @@ func TestWebServer_StartLoopbackAndTriggerGuardrails(t *testing.T) {
 	defer cancel()
 	require.NoError(t, srvAuth.Start(ctx))
 	assert.True(t, strings.HasPrefix(srvAuth.Addr(), "127.0.0.1:"), "expected loopback restriction, got %s", srvAuth.Addr())
+}
+
+func TestBroadcaster_BoundedHistoryAndEviction(t *testing.T) {
+	b := NewBroadcaster()
+	for i := 1; i <= 25; i++ {
+		b.Broadcast(ProbeEvent{Sequence: uint(i), Target: "bounded.local:443", Success: true})
+	}
+	assert.Equal(t, 25, b.GetHistoryCount())
+
+	b.SetMaxHistory(5)
+	assert.Equal(t, 5, b.GetHistoryCount())
+	hist := b.GetHistory()
+	require.Len(t, hist, 5)
+	assert.Equal(t, uint(21), hist[0].Sequence)
+	assert.Equal(t, uint(25), hist[4].Sequence)
+
+	b.Broadcast(ProbeEvent{Sequence: 26, Target: "bounded.local:443", Success: true})
+	hist = b.GetHistory()
+	require.Len(t, hist, 5)
+	assert.Equal(t, uint(22), hist[0].Sequence)
+	assert.Equal(t, uint(26), hist[4].Sequence)
+
+	b.ClearHistory()
+	assert.Equal(t, 0, b.GetHistoryCount())
+}
+
+func TestWebServer_ConcurrentStatsAndHandleStatsRace(t *testing.T) {
+	st := stats.NewStatistics(stats.Options{
+		Hostname: "concurrent.local",
+		IP:       netip.MustParseAddr("127.0.0.1"),
+		Port:     443,
+	})
+	broadcaster := NewBroadcaster()
+	server := NewServer("127.0.0.1:0", st, broadcaster)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+	defer cancel()
+
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		for i := 0; ctx.Err() == nil; i++ {
+			st.RecordSuccessWithDetails(float32(i%50)+1, time.Now(), nil, "ok", time.Millisecond, time.Millisecond, time.Millisecond, time.Millisecond, 200, time.Time{})
+			if i%3 == 0 {
+				st.RecordFailureWithDowntime("timeout", time.Now())
+			}
+			_ = st.IPStr()
+			_ = st.PortStr()
+			_ = st.ProtocolStr()
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		for ctx.Err() == nil {
+			req := httptest.NewRequest(http.MethodGet, "/api/v1/stats", nil)
+			w := httptest.NewRecorder()
+			server.handleStats(w, req)
+			assert.Equal(t, http.StatusOK, w.Code)
+		}
+	}()
+	wg.Wait()
 }

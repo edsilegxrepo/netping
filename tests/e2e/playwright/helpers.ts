@@ -1,8 +1,10 @@
-import { ChildProcess, spawn } from 'child_process';
+import { ChildProcess, spawn, spawnSync } from 'child_process';
 import * as fs from 'fs';
 import * as net from 'net';
 import * as os from 'os';
 import * as path from 'path';
+
+let autoBuiltBinary: string | null = null;
 
 export interface ManagedServer {
   baseURL: string;
@@ -61,7 +63,20 @@ function resolveBinaryPath(): string {
   if (fs.existsSync(candidate)) {
     return candidate;
   }
-  throw new Error(`netping binary not found (checked NETPING_BIN and ${candidate}). Build it first with go build.`);
+  if (autoBuiltBinary && fs.existsSync(autoBuiltBinary)) {
+    return autoBuiltBinary;
+  }
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'netping-pw-bin-'));
+  const built = path.join(tmpDir, `netping${ext}`);
+  const res = spawnSync('go', ['build', '-o', built, './cmd'], {
+    cwd: repoRoot,
+    encoding: 'utf8',
+  });
+  if (res.status !== 0) {
+    throw new Error(`failed to auto-build netping binary: ${res.stderr || res.stdout}`);
+  }
+  autoBuiltBinary = built;
+  return built;
 }
 
 async function waitForHealth(baseURL: string, child: ChildProcess, logs: () => string): Promise<void> {
@@ -86,6 +101,7 @@ async function waitForHealth(baseURL: string, child: ChildProcess, logs: () => s
 export async function startNetpingTriggerServer(options: {
   enableAuth?: boolean;
   sessionTimeoutSec?: number;
+  urlPrefix?: string;
   extraArgs?: string[];
 } = {}): Promise<ManagedServer> {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'netping-pw-'));
@@ -95,7 +111,9 @@ export async function startNetpingTriggerServer(options: {
 
   const port = await getFreePort();
   const echoTarget = await startEchoTCPTarget();
-  const baseURL = `http://127.0.0.1:${port}`;
+  const rawPrefix = (options.urlPrefix || '').trim();
+  const normalizedPrefix = rawPrefix ? '/' + rawPrefix.replace(/^\/+|\/+$/g, '') : '';
+  const baseURL = `http://127.0.0.1:${port}${normalizedPrefix}`;
   const binPath = resolveBinaryPath();
 
   const args: string[] = [
@@ -106,6 +124,9 @@ export async function startNetpingTriggerServer(options: {
     exportDir,
     '--no-color',
   ];
+  if (normalizedPrefix) {
+    args.push('--url-prefix', normalizedPrefix);
+  }
   if (options.enableAuth !== false) {
     args.push('--web-auth-token', '--token-file', tokenFile);
   }

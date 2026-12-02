@@ -593,7 +593,7 @@ func run() int {
 
 		if cfg.PrinterConfig.OutputCSVPath != "" || cfg.PrinterConfig.OutputTSVPath != "" || cfg.PrinterConfig.OutputDBPath != "" {
 			for _, w := range workers {
-				printer.PrintStatistics(w.Stats)
+				printers.PrintStats(printer, w.Stats)
 			}
 		}
 

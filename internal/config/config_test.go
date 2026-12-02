@@ -13,7 +13,6 @@ import (
 	"encoding/pem"
 	"flag"
 	"math/big"
-	"net/netip"
 	"os"
 	"path/filepath"
 	"testing"
@@ -38,47 +37,6 @@ func TestFlagsRequiringValue(t *testing.T) {
 	for _, name := range wantBool {
 		assert.False(t, fv[name], "expected %q to be a bool flag", name)
 	}
-}
-
-func TestConfig_Getters(t *testing.T) {
-	ip := netip.MustParseAddr("10.0.0.1")
-	cfg := Config{
-		Hostname:                 "example.com",
-		IP:                       ip,
-		Port:                     8080,
-		Protocol:                 consts.HTTP,
-		UseIPv4:                  true,
-		UseIPv6:                  false,
-		Timeout:                  2 * time.Second,
-		IntervalBetweenProbes:    500 * time.Millisecond,
-		ProbesBeforeQuit:         5,
-		TargetIsIP:               false,
-		ShowFailuresOnly:         true,
-		ShouldRetryResolve:       true,
-		RetryHostnameLookupAfter: 3,
-		PrinterConfig: printers.PrinterConfig{
-			WithTimestamp:     true,
-			WithSourceAddress: true,
-		},
-	}
-
-	assert.Equal(t, "example.com", cfg.GetHostname())
-	assert.Equal(t, ip, cfg.GetIP())
-	assert.Equal(t, uint16(8080), cfg.GetPort())
-	assert.Equal(t, consts.HTTP, cfg.GetProtocol())
-	assert.True(t, cfg.GetUseIPv4())
-	assert.False(t, cfg.GetUseIPv6())
-	assert.Equal(t, "2s", cfg.GetTimeout())
-	assert.Equal(t, "500ms", cfg.GetIntervalBetweenProbes())
-	assert.Equal(t, uint(5), cfg.GetProbesBeforeQuit())
-	assert.False(t, cfg.GetTargetIsIP())
-	assert.True(t, cfg.GetShowFailuresOnly())
-	assert.True(t, cfg.GetShouldRetryResolve())
-	assert.Equal(t, uint(3), cfg.GetRetryResolveAfterNFailures())
-	assert.True(t, cfg.GetWithTimestamp())
-	assert.True(t, cfg.GetWithSourceAddress())
-	assert.NotNil(t, cfg.GetPrinterConfig())
-	assert.NotNil(t, cfg.GetNetworkInterface())
 }
 
 func TestPermuteArgs(t *testing.T) {
@@ -188,29 +146,6 @@ func TestResolveProtocolAndPort_AllProtocols(t *testing.T) {
 	}
 }
 
-func TestParseHostPortAndArgs(t *testing.T) {
-	h, p := ParseHostPort("example.com:8443", 443)
-	assert.Equal(t, "example.com", h)
-	assert.Equal(t, uint16(8443), p)
-
-	h, p = ParseHostPort("example.com", 443)
-	assert.Equal(t, "example.com", h)
-	assert.Equal(t, uint16(443), p)
-
-	// ParseHostPortArgs
-	h, pStr := ParseHostPortArgs([]string{"example.com:9000"})
-	assert.Equal(t, "example.com", h)
-	assert.Equal(t, "9000", pStr)
-
-	h, pStr = ParseHostPortArgs([]string{"example.com", "9000"})
-	assert.Equal(t, "example.com", h)
-	assert.Equal(t, "9000", pStr)
-
-	h, pStr = ParseHostPortArgs([]string{})
-	assert.Empty(t, h)
-	assert.Empty(t, pStr)
-}
-
 func TestPortValidation(t *testing.T) {
 	p, err := convertAndValidatePort("80")
 	assert.NoError(t, err)
@@ -277,9 +212,9 @@ func TestConfig_AllGetters(t *testing.T) {
 	assert.True(t, cfg.PrinterConfig.PrettyJSON)
 	assert.Equal(t, "test.csv", cfg.PrinterConfig.OutputCSVPath)
 	assert.Equal(t, "test.tsv", cfg.PrinterConfig.OutputTSVPath)
-	assert.True(t, cfg.PrinterConfig.GetWithTimestamp())
-	assert.True(t, cfg.PrinterConfig.GetWithSourceAddress())
-	assert.True(t, cfg.PrinterConfig.GetWithDiags())
+	assert.True(t, cfg.PrinterConfig.WithTimestamp)
+	assert.True(t, cfg.PrinterConfig.WithSourceAddress)
+	assert.True(t, cfg.PrinterConfig.WithDiags)
 }
 
 func TestParseConfig_SuccessScenarios(t *testing.T) {
@@ -406,8 +341,8 @@ func TestParseConfig_FailureScenarios(t *testing.T) {
 	assert.Contains(t, err.Error(), "more than 2 ms")
 }
 
-func TestConfig_FullFieldGetters(t *testing.T) {
-	fs := flag.NewFlagSet("getters", flag.ContinueOnError)
+func TestConfig_FullFieldPopulation(t *testing.T) {
+	fs := flag.NewFlagSet("fields", flag.ContinueOnError)
 	cfg, err := ParseConfig(fs, []string{
 		"--host", "example.com",
 		"--port", "443",
@@ -423,21 +358,20 @@ func TestConfig_FullFieldGetters(t *testing.T) {
 	})
 	assert.NoError(t, err)
 
-	assert.Equal(t, "example.com", cfg.GetHostname())
-	assert.Equal(t, uint16(443), cfg.GetPort())
-	assert.Equal(t, consts.HTTPS, cfg.GetProtocol())
-	assert.True(t, cfg.GetUseIPv4())
-	assert.False(t, cfg.GetUseIPv6())
-	assert.Equal(t, "2s", cfg.GetTimeout())
-	assert.Equal(t, uint(10), cfg.GetProbesBeforeQuit())
-	assert.Equal(t, "500ms", cfg.GetIntervalBetweenProbes())
-	assert.True(t, cfg.GetShowFailuresOnly())
-	assert.True(t, cfg.GetShouldRetryResolve())
-	assert.Equal(t, uint(3), cfg.GetRetryResolveAfterNFailures())
-	assert.True(t, cfg.GetWithTimestamp())
-	assert.True(t, cfg.GetWithSourceAddress())
-	assert.NotNil(t, cfg.GetNetworkInterface())
-	assert.Equal(t, cfg.PrinterConfig, cfg.GetPrinterConfig())
+	assert.Equal(t, "example.com", cfg.Hostname)
+	assert.Equal(t, uint16(443), cfg.Port)
+	assert.Equal(t, consts.HTTPS, cfg.Protocol)
+	assert.True(t, cfg.UseIPv4)
+	assert.False(t, cfg.UseIPv6)
+	assert.Equal(t, "2s", cfg.Timeout.String())
+	assert.Equal(t, uint(10), cfg.ProbesBeforeQuit)
+	assert.Equal(t, "500ms", cfg.IntervalBetweenProbes.String())
+	assert.True(t, cfg.ShowFailuresOnly)
+	assert.True(t, cfg.ShouldRetryResolve)
+	assert.Equal(t, uint(3), cfg.RetryHostnameLookupAfter)
+	assert.True(t, cfg.PrinterConfig.WithTimestamp)
+	assert.True(t, cfg.PrinterConfig.WithSourceAddress)
+	assert.NotNil(t, cfg.NetworkInterface)
 }
 
 func TestParseConfig_MultiTarget_URIs(t *testing.T) {

@@ -49,7 +49,7 @@ flowchart TD
     end
 
     %% TIER 3: PROTOCOL CLUSTERS (2x2 Stacked Grid)
-    subgraph Tier3 ["Tier 3: Protocol Drivers & Deep Diagnostics (58 Protocols)"]
+    subgraph Tier3 ["Tier 3: Protocol Drivers & Deep Diagnostics (60 Protocol Identifiers)"]
         direction TB
         
         subgraph T3_Row1 ["Transport, Web & Management Protocols"]

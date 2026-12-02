@@ -65,7 +65,7 @@ netping/
 │   ├── consts/protocols_test.go # Protocol aliases, default IANA ports, and enums.
 │   ├── engine/engine_test.go    # Dynamic trigger execution, worker semaphores, and SLA alarms.
 │   ├── metrics/prometheus_test.go # OpenMetrics formatting, scrape endpoints, and histograms.
-│   ├── probers/factory_test.go  # Centralized prober builder pattern validation across 51 protocols.
+│   ├── probers/factory_test.go  # Centralized prober builder pattern validation across 60 protocol identifiers.
 │   ├── probers/kerberos_test.go # RFC 4120 Kerberos v5 mock TCP/UDP KDC server, clock skew, and ASN.1 dissection.
 │   ├── probers/probers_test.go  # Wire-level mock servers for databases, queues, mail, HTTP method dispatch, and web.
 │   ├── stats/stats_test.go      # RFC 3550 jitter calculation, streak tracking, and snapshots.
@@ -149,7 +149,7 @@ sequenceDiagram
 | **Network Interface** | `TestNewNetworkInterface_ValidLocalIP` | Tests outbound socket binding to host loopback / active NIC addresses. | PASS if dialer.LocalAddr binds cleanly to designated local IP. |
 | **Network Interface** | `TestNewNetworkInterface_AutoDetect` | Verifies auto-detection of default outbound network interface and gateway. | PASS if non-empty local IP is selected without errors. |
 | **Printers (TUI)** | `TestSparklineRenderingModes` | Tests `shouldUseCompatGlyphs()` across environment overrides and modern/fallback block glyph sets. | PASS if legacy 3-glyph and modern 8-glyph modes render accurately. |
-| **Probers (Factory)** | `TestBuildPinger_AllProtocols` | Instantiates prober instances across all 51 supported protocols. | PASS if BuildPinger produces non-nil Pinger for every protocol constant. |
+| **Probers (Factory)** | `TestBuildPinger_AllProtocols` | Instantiates prober instances across all 60 supported protocol identifiers. | PASS if BuildPinger produces non-nil Pinger for every protocol constant. |
 | **Probers (Kerberos)**| `TestBuildKerberosASREQ` | Validates RFC 4120 DER `AS-REQ` generation with nonce, timestamp, and cipher suites. | PASS if `[APPLICATION 10]` DER packet is generated with principal and realm. |
 | **Probers (Kerberos)**| `TestKerberos_ErrorCodeNames` | Validates mapping table for RFC 4120 symbolic error names (0 through 76+). | PASS if all standard error codes resolve to correct symbolic names. |
 | **Probers (Kerberos)**| `TestKerberos_ETypeNames` | Validates cipher suite name table (AES256, AES128, RC4, Camellia, DES). | PASS if all 11 cipher identifiers map to standard names. |

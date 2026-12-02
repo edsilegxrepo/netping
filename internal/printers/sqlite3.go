@@ -1,8 +1,8 @@
 package printers
 
 import (
+	"database/sql"
 	"fmt"
-	"math"
 	"os"
 	"strings"
 	"sync"
@@ -11,9 +11,7 @@ import (
 
 	"github.com/edsilegx/netping/pkg/consts"
 	"github.com/edsilegx/netping/pkg/stats"
-	"github.com/edsilegx/netping/pkg/utils"
-	"zombiezen.com/go/sqlite"
-	"zombiezen.com/go/sqlite/sqlitex"
+	_ "modernc.org/sqlite"
 )
 
 // EventType is a special type for each method
@@ -219,11 +217,11 @@ func (d *statsData) toArgs() []interface{} {
 	}
 }
 
-// DatabasePrinter represents a SQLite database connection for storing TCPing results.
+// DatabasePrinter represents a SQLite database connection for storing netping results.
 type DatabasePrinter struct {
 	mu             sync.Mutex
 	lastErr        error
-	Conn           *sqlite.Conn
+	Conn           *sql.DB
 	probeTableName string
 	statsTableName string
 	FilePath       string
@@ -249,21 +247,25 @@ func NewDatabasePrinter(target, port, filePath string) (*DatabasePrinter, error)
 
 	filePath = addDbExtension(filePath)
 
-	conn, err := sqlite.OpenConn(filePath, sqlite.OpenCreate, sqlite.OpenReadWrite)
+	conn, err := sql.Open("sqlite", filePath)
 	if err != nil {
 		return nil, fmt.Errorf("error creating the database %q: %w", filePath, err)
 	}
+	conn.SetMaxOpenConns(1)
 
 	tableSchema := fmt.Sprintf(dataTableSchema, probeTableName)
-	if err = sqlitex.Execute(conn, tableSchema, &sqlitex.ExecOptions{}); err != nil {
+	if _, err = conn.Exec(tableSchema); err != nil {
 		_ = conn.Close()
 		return nil, fmt.Errorf("error creating the data table: %w", err)
 	}
 
 	statsTableSchema := fmt.Sprintf(statsTableSchema, statsTableName)
-	if err = sqlitex.Execute(conn, statsTableSchema, &sqlitex.ExecOptions{}); err != nil {
+	if _, err = conn.Exec(statsTableSchema); err != nil {
 		_ = conn.Close()
 		return nil, fmt.Errorf("error creating the statistics table: %w", err)
+	}
+	if filePath != ":memory:" {
+		_ = os.Chmod(filePath, 0o600)
 	}
 
 	return &DatabasePrinter{
@@ -336,10 +338,10 @@ func (p *DatabasePrinter) Shutdown(s *stats.Statistics) {
 	p.Done()
 }
 
-// PrintStart prints a message indicating that TCPing has started for the given hostname and port.
+// PrintStart prints a message indicating that netping has started for the given hostname and port.
 func (p *DatabasePrinter) PrintStart(s *stats.Statistics) {
 	v := s.View()
-	fmt.Printf("TCPinging %s on port %d - saving the results to: %s\n", v.Hostname, v.Port, p.FilePath)
+	fmt.Printf("Probing %s on port %d - saving the results to: %s\n", v.Hostname, v.Port, p.FilePath)
 }
 
 // PrintProbeSuccess logs a successful probe to the SQLite database.
@@ -380,11 +382,11 @@ func (p *DatabasePrinter) PrintProbeSuccess(s *stats.Statistics) {
 		ongoingSuccessfulProbes: v.OngoingSuccessfulProbes,
 	}
 
-	if err := sqlitex.Execute(
-		p.Conn,
+	if _, err := p.Conn.Exec(
 		fmt.Sprintf(dataTableInsertSchema, p.probeTableName),
-		&sqlitex.ExecOptions{Args: data.toArgs()},
+		data.toArgs()...,
 	); err != nil {
+		p.recordErrLocked(err)
 		p.PrintError("Failed writing probe data to database: %s\n", err)
 	}
 }
@@ -427,11 +429,11 @@ func (p *DatabasePrinter) PrintProbeFailure(s *stats.Statistics) {
 		ongoingUnsuccessfulProbes: v.OngoingUnsuccessfulProbes,
 	}
 
-	if err := sqlitex.Execute(
-		p.Conn,
+	if _, err := p.Conn.Exec(
 		fmt.Sprintf(dataTableInsertSchema, p.probeTableName),
-		&sqlitex.ExecOptions{Args: data.toArgs()},
+		data.toArgs()...,
 	); err != nil {
+		p.recordErrLocked(err)
 		p.PrintError("Failed writing probe data to database: %s\n", err)
 	}
 }
@@ -446,7 +448,7 @@ func (p *DatabasePrinter) PrintRetryingToResolve(hostname string) {
 	fmt.Printf("Retrying to resolve %s\n", hostname)
 }
 
-// PrintStatistics logs TCPing statistics to the SQLite database.
+// PrintStatistics logs netping statistics to the SQLite database.
 func (p *DatabasePrinter) PrintStatistics(s *stats.Statistics) {
 	v := s.View()
 	p.mu.Lock()
@@ -456,84 +458,44 @@ func (p *DatabasePrinter) PrintStatistics(s *stats.Statistics) {
 		return
 	}
 
-	totalPackets := v.TotalSuccessfulProbes + v.TotalUnsuccessfulProbes
-
+	sf := buildSummaryFields(v)
 	data := statsData{
 		kind:                            StatisticsEvent,
 		timestamp:                       time.Now().Format(time.DateTime),
 		ip:                              v.IP,
 		hostname:                        v.Hostname,
 		port:                            v.Port,
-		totalPackets:                    totalPackets,
+		totalPackets:                    sf.totalPackets,
 		totalSuccessfulPackets:          v.TotalSuccessfulProbes,
 		totalUnsuccessfulPackets:        v.TotalUnsuccessfulProbes,
-		longestUptime:                   "Never",
-		longestDowntime:                 "Never",
-		longestConsecutiveUptimeStart:   "Never",
-		longestConsecutiveUptimeEnd:     "Never",
-		longestConsecutiveDowntimeStart: "Never",
-		longestConsecutiveDowntimeEnd:   "Never",
-		latencyMin:                      "N/A",
-		latencyAvg:                      "N/A",
-		latencyMax:                      "N/A",
-		startTimestamp:                  v.StartTime.Format(time.DateTime),
-		endTimestamp:                    "In progress",
-	}
-
-	packetLoss := (float32(v.TotalUnsuccessfulProbes) / float32(totalPackets)) * 100
-	if math.IsNaN(float64(packetLoss)) {
-		packetLoss = 0
-	}
-
-	data.totalPacketLossPercent = fmt.Sprintf("%.2f", packetLoss)
-
-	if !v.LastSuccessfulProbe.IsZero() {
-		data.lastSuccessfulProbe = v.LastSuccessfulProbe.Format(time.DateTime)
-	}
-
-	if !v.LastUnsuccessfulProbe.IsZero() {
-		data.lastUnsuccessfulProbe = v.LastUnsuccessfulProbe.Format(time.DateTime)
-	}
-
-	if v.LongestUp.Duration != 0 {
-		data.longestUptime = fmt.Sprintf("%.0f", v.LongestUp.Duration.Seconds())
-		data.longestConsecutiveUptimeStart = v.LongestUp.Start.Format(time.DateTime)
-		data.longestConsecutiveUptimeEnd = v.LongestUp.End.Format(time.DateTime)
-	}
-
-	if v.LongestDown.Duration != 0 {
-		data.longestDowntime = fmt.Sprintf("%.0f", v.LongestDown.Duration.Seconds())
-		data.longestConsecutiveDowntimeStart = v.LongestDown.Start.Format(time.DateTime)
-		data.longestConsecutiveDowntimeEnd = v.LongestDown.End.Format(time.DateTime)
+		totalPacketLossPercent:          fmt.Sprintf("%.2f", sf.packetLoss),
+		lastSuccessfulProbe:             sf.lastSuccessfulProbe,
+		lastUnsuccessfulProbe:           sf.lastUnsuccessfulProbe,
+		longestUptime:                   sf.longestUp,
+		longestDowntime:                 sf.longestDown,
+		longestConsecutiveUptimeStart:   sf.longestUpStart,
+		longestConsecutiveUptimeEnd:     sf.longestUpEnd,
+		longestConsecutiveDowntimeStart: sf.longestDownStart,
+		longestConsecutiveDowntimeEnd:   sf.longestDownEnd,
+		latencyMin:                      sf.latencyMin,
+		latencyAvg:                      sf.latencyAvg,
+		latencyMax:                      sf.latencyMax,
+		startTimestamp:                  sf.startTimestamp,
+		endTimestamp:                    sf.endTimestamp,
+		totalDuration:                   sf.totalDurationSec,
+		totalUptime:                     sf.totalUptime,
+		totalDowntime:                   sf.totalDowntime,
 	}
 
 	if !v.DestIsIP {
 		data.hostnameResolveRetries = v.RetriedHostnameLookups
 	}
 
-	if v.RTTResults.HasResults {
-		data.latencyMin = fmt.Sprintf("%.3f", v.RTTResults.Min)
-		data.latencyAvg = fmt.Sprintf("%.3f", v.RTTResults.Average)
-		data.latencyMax = fmt.Sprintf("%.3f", v.RTTResults.Max)
-	}
-
-	if !v.EndTime.IsZero() {
-		data.endTimestamp = v.EndTime.Format(time.DateTime)
-	}
-
-	totalDuration := v.TotalDowntime + v.TotalUptime
-	data.totalDuration = fmt.Sprintf("%.0f", totalDuration.Seconds())
-	data.totalUptime = utils.DurationToString(v.TotalUptime)
-	data.totalDowntime = utils.DurationToString(v.TotalDowntime)
-
-	if err := sqlitex.Execute(
-		p.Conn,
+	if _, err := p.Conn.Exec(
 		fmt.Sprintf(statsTableInsertSchema, p.statsTableName),
-		&sqlitex.ExecOptions{Args: data.toArgs()},
+		data.toArgs()...,
 	); err != nil {
-		p.mu.Lock()
 		p.recordErrLocked(err)
-		p.mu.Unlock()
 		p.PrintError("Failed writing statistics to database: %s", err)
 	}
 

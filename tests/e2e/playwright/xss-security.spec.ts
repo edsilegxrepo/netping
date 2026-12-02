@@ -123,4 +123,37 @@ test.describe('Phase 0 XSS Neutralization & Security Headers', () => {
     await expect(page.locator('body')).toContainText('netping');
     expect(externalURLs).toEqual([]);
   });
+
+  test('rejects path traversal inside #exportModal and enforces POST-only telemetry reset', async ({ page, request }) => {
+    await page.goto(srv.baseURL);
+    await page.fill('#authTokenInput', srv.token);
+    await page.click('#authSubmitBtn');
+    await expect(page.locator('#authModal')).toBeHidden();
+
+    // 1. GET /api/v1/reset must fail with 405 Method Not Allowed.
+    const getResetResp = await request.get(`${srv.baseURL}/api/v1/reset`, {
+      headers: { Authorization: `Bearer ${srv.token}` },
+    });
+    expect(getResetResp.status()).toBe(405);
+
+    // 2. Opening Export modal and submitting ../escape.json triggers 403 sandbox toast inside #exportModal flow.
+    await page.click('.table-header button.btn-primary:has-text("Export")');
+    await expect(page.locator('#exportModal')).toBeVisible();
+    await page.fill('#exportFilePath', '../escape.json');
+    await page.click('button:has-text("Save on Host")');
+    await expect(page.locator('#toast')).toBeVisible();
+    await expect(page.locator('#toast')).toContainText('Export failed');
+    await expect(page.locator('#exportModal')).toBeVisible();
+    await page.click('#exportModal .modal-close');
+
+    // 3. Reset action dispatches POST /api/v1/reset and confirms via toast.
+    await page.click('#btnActionMenu');
+    const resetReqPromise = page.waitForResponse(
+      (res) => res.url().includes('/api/v1/reset') && res.request().method() === 'POST'
+    );
+    await page.click('button:has-text("Reset Telemetry Session")');
+    const resetResp = await resetReqPromise;
+    expect(resetResp.status()).toBe(200);
+    await expect(page.locator('#toast')).toContainText('reset');
+  });
 });

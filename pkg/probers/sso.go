@@ -17,6 +17,8 @@ import (
 	"net/url"
 	"strings"
 	"time"
+
+	"github.com/edsilegx/netping/pkg/consts"
 )
 
 // SSOType specifies the sub-protocol for Single Sign-On probing.
@@ -145,7 +147,7 @@ func (s *SSOing) Ping(ctx context.Context) ProbeResult {
 	default:
 		httpReq.Header.Set("Accept", "application/json, application/samlmetadata+xml, application/xml;q=0.9, */*;q=0.8")
 	}
-	httpReq.Header.Set("User-Agent", "netping-sso/3.7.0")
+	httpReq.Header.Set("User-Agent", consts.DefaultUserAgent("sso"))
 
 	client := s.httpClient
 	resp, err := client.Do(httpReq)
@@ -408,7 +410,7 @@ func (s *SSOing) inspectJWKS(jwksURI string, client *http.Client, ctx context.Co
 		return ""
 	}
 	jwksReq.Header.Set("Accept", "application/json")
-	jwksReq.Header.Set("User-Agent", "netping-sso/3.7.0")
+	jwksReq.Header.Set("User-Agent", consts.DefaultUserAgent("sso"))
 
 	resp, err := client.Do(jwksReq)
 	if err != nil {

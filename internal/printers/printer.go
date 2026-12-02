@@ -12,7 +12,7 @@
 //   - PlainPrinter: Streamlined human-readable plain text output.
 //   - JSONPrinter: JSON, Pretty-printed JSON, and NDJSON/JSONL serialization.
 //   - CSVPrinter: RFC 4180 compliant CSV and TSV streaming printer.
-//   - DatabasePrinter: CGo-free SQLite persistence using sqlitex prepared statement caching.
+//   - DatabasePrinter: CGo-free SQLite persistence using modernc.org/sqlite (database/sql).
 //   - DashboardModel: Bubble Tea TUI rendering real-time KPI cards and waveform graphs.
 //
 // Data Flow:
@@ -45,18 +45,6 @@ type PrinterConfig struct {
 	OutputTSVPath     string
 	Target            string
 	Port              uint16
-}
-
-func (p PrinterConfig) GetWithTimestamp() bool {
-	return p.WithTimestamp
-}
-
-func (p PrinterConfig) GetWithSourceAddress() bool {
-	return p.WithSourceAddress
-}
-
-func (p PrinterConfig) GetWithDiags() bool {
-	return p.WithDiags
 }
 
 // Printer defines a set of methods that any printer implementation must provide.
@@ -141,11 +129,6 @@ func NewPrinter(cfg PrinterConfig) (Printer, error) {
 func PrintStats(p Printer, s *stats.Statistics) {
 	s.PrepareForPrintStats(CalcMinAvgMaxRttTime)
 	p.PrintStatistics(s)
-}
-
-// calcMinAvgMaxRttTime is an internal alias for CalcMinAvgMaxRttTime.
-func calcMinAvgMaxRttTime(timeArr []float32) stats.RTTResult {
-	return CalcMinAvgMaxRttTime(timeArr)
 }
 
 // CalcMinAvgMaxRttTime calculates min, avg, max, jitter, p95, and p99 RTT values

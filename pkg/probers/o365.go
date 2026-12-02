@@ -11,6 +11,8 @@ import (
 	"net/netip"
 	"strings"
 	"time"
+
+	"github.com/edsilegx/netping/pkg/consts"
 )
 
 type O365Options struct {
@@ -97,7 +99,7 @@ func (o *O365ing) Ping(ctx context.Context) ProbeResult {
 	if err != nil {
 		return ProbeResult{Err: err}
 	}
-	req.Header.Set("User-Agent", "netping/o365-prober")
+	req.Header.Set("User-Agent", consts.DefaultUserAgent("o365"))
 	req.Header.Set("Accept", "*/*")
 
 	start = time.Now()

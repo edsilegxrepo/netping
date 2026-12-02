@@ -968,7 +968,7 @@
 
         <div id="statusIndicator" class="status-indicator">
           <div class="status-dot"></div>
-          <span id="statusText">LIVE MONITORING</span>
+          <span id="statusText">CONNECTING...</span>
         </div>
       </div>
     </header>
@@ -1659,8 +1659,15 @@
 
     function drawChart() {
       ctx.clearRect(0, 0, canvas.width, canvas.height);
-      const w = canvas.width;
-      const h = canvas.height;
+      renderChartOnContext(ctx, canvas.width, canvas.height, {
+        interactive: true,
+        updateLegend: true
+      });
+    }
+
+    function renderChartOnContext(targetCtx, w, h, opts = {}) {
+      const interactive = Boolean(opts.interactive);
+      const updateLegend = Boolean(opts.updateLegend);
       const padLeft = 58;
       const padBottom = 32;
       const chartW = w - padLeft - 10;
@@ -1692,25 +1699,25 @@
       globalMaxRTT *= 1.25;
 
       // Draw Y-Axis Grid lines & labels
-      ctx.strokeStyle = 'rgba(255, 255, 255, 0.06)';
-      ctx.lineWidth = 1;
+      targetCtx.strokeStyle = 'rgba(255, 255, 255, 0.06)';
+      targetCtx.lineWidth = 1;
       for (let i = 0; i <= 4; i++) {
         const y = 10 + (chartH / 4) * i;
-        ctx.beginPath();
-        ctx.moveTo(padLeft, y);
-        ctx.lineTo(w - 10, y);
-        ctx.stroke();
+        targetCtx.beginPath();
+        targetCtx.moveTo(padLeft, y);
+        targetCtx.lineTo(w - 10, y);
+        targetCtx.stroke();
 
-        ctx.fillStyle = '#9CA3AF';
-        ctx.font = '600 11px ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace';
-        ctx.textAlign = 'right';
+        targetCtx.fillStyle = '#9CA3AF';
+        targetCtx.font = '600 11px ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace';
+        targetCtx.textAlign = 'right';
 
         if (isLatencyCompActive && latencyCompMode === 'stacked') {
           const pctVal = 100 - i * 25;
-          ctx.fillText(`${pctVal}%`, padLeft - 8, y + 4);
+          targetCtx.fillText(`${pctVal}%`, padLeft - 8, y + 4);
         } else {
           const labelVal = (globalMaxRTT - (globalMaxRTT / 4) * i).toFixed(0);
-          ctx.fillText(`${labelVal}ms`, padLeft - 8, y + 4);
+          targetCtx.fillText(`${labelVal}ms`, padLeft - 8, y + 4);
         }
       }
 
@@ -1721,7 +1728,6 @@
         const tickColIdx = Math.round(viewStart + targetFraction * (viewPoints - 1));
         const tickX = padLeft + targetFraction * chartW;
 
-        // Find timestamp from any target with a probe at tickColIdx
         let tickTime = '';
         for (const [_, t] of targetsMap) {
           const offset = maxDataPoints - t.history.length;
@@ -1732,46 +1738,45 @@
           }
         }
 
-        // Draw vertical grid line for time tick
-        ctx.beginPath();
-        ctx.setLineDash([2, 4]);
-        ctx.strokeStyle = 'rgba(255, 255, 255, 0.06)';
-        ctx.moveTo(tickX, 10);
-        ctx.lineTo(tickX, 10 + chartH);
-        ctx.stroke();
-        ctx.setLineDash([]);
+        targetCtx.beginPath();
+        targetCtx.setLineDash([2, 4]);
+        targetCtx.strokeStyle = 'rgba(255, 255, 255, 0.06)';
+        targetCtx.moveTo(tickX, 10);
+        targetCtx.lineTo(tickX, 10 + chartH);
+        targetCtx.stroke();
+        targetCtx.setLineDash([]);
 
-        // Draw time label
         if (tickTime) {
-          ctx.fillStyle = '#9CA3AF';
-          ctx.font = '500 11px ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace';
-          ctx.textAlign = stepIdx === 0 ? 'left' : (stepIdx === numTicks - 1 ? 'right' : 'center');
-          ctx.fillText(tickTime, tickX, 10 + chartH + 20);
+          targetCtx.fillStyle = '#9CA3AF';
+          targetCtx.font = '500 11px ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace';
+          targetCtx.textAlign = stepIdx === 0 ? 'left' : (stepIdx === numTicks - 1 ? 'right' : 'center');
+          targetCtx.fillText(tickTime, tickX, 10 + chartH + 20);
         }
       }
 
-      // Update Dynamic Legend
-      if (isLatencyCompActive) {
-        chartLegend.innerHTML = `
-          <div class="legend-item"><span class="color-dot" style="background:${phaseColors.dns};"></span><span>DNS</span></div>
-          <div class="legend-item"><span class="color-dot" style="background:${phaseColors.tcp};"></span><span>TCP</span></div>
-          <div class="legend-item"><span class="color-dot" style="background:${phaseColors.tls};"></span><span>TLS</span></div>
-          <div class="legend-item"><span class="color-dot" style="background:${phaseColors.server};"></span><span>Server</span></div>
-          ${latencyCompMode === 'curves' ? `<div class="legend-item"><span class="color-dot" style="background:${phaseColors.total};"></span><span>Total</span></div>` : ''}
-        `;
-      } else if (targetsMap.size > 1) {
-        chartLegend.textContent = '';
-        for (const [name, t] of targetsMap) {
-          const item = makeEl('div', { className: 'legend-item' });
-          const dot = makeEl('span', { className: 'color-dot' });
-          dot.style.backgroundColor = t.color;
-          const label = makeEl('span', { text: name });
-          const rttVal = makeEl('span', { style: `color:${t.color}; font-weight:700;`, text: `(${t.latestRTT.toFixed(1)}ms)` });
-          item.append(dot, label, rttVal);
-          chartLegend.appendChild(item);
+      if (updateLegend) {
+        if (isLatencyCompActive) {
+          chartLegend.innerHTML = `
+            <div class="legend-item"><span class="color-dot" style="background:${phaseColors.dns};"></span><span>DNS</span></div>
+            <div class="legend-item"><span class="color-dot" style="background:${phaseColors.tcp};"></span><span>TCP</span></div>
+            <div class="legend-item"><span class="color-dot" style="background:${phaseColors.tls};"></span><span>TLS</span></div>
+            <div class="legend-item"><span class="color-dot" style="background:${phaseColors.server};"></span><span>Server</span></div>
+            ${latencyCompMode === 'curves' ? `<div class="legend-item"><span class="color-dot" style="background:${phaseColors.total};"></span><span>Total</span></div>` : ''}
+          `;
+        } else if (targetsMap.size > 1) {
+          chartLegend.textContent = '';
+          for (const [name, t] of targetsMap) {
+            const item = makeEl('div', { className: 'legend-item' });
+            const dot = makeEl('span', { className: 'color-dot' });
+            dot.style.backgroundColor = t.color;
+            const label = makeEl('span', { text: name });
+            const rttVal = makeEl('span', { style: `color:${t.color}; font-weight:700;`, text: `(${t.latestRTT.toFixed(1)}ms)` });
+            item.append(dot, label, rttVal);
+            chartLegend.appendChild(item);
+          }
+        } else {
+          chartLegend.innerHTML = `<span style="font-size: 0.75rem; color: var(--text-muted);">Window: Last 50 Probes</span>`;
         }
-      } else {
-        chartLegend.innerHTML = `<span style="font-size: 0.75rem; color: var(--text-muted);">Window: Last 50 Probes</span>`;
       }
 
       const step = chartW / (viewPoints - 1);
@@ -1788,7 +1793,6 @@
           const offset = maxDataPoints - primaryTarget.history.length;
 
           if (latencyCompMode === 'stacked') {
-            // STACKED 100% CONTRIBUTION MODE
             const slotWidth = Math.max(2, step * 0.82);
 
             for (let i = 0; i < primaryTarget.history.length; i++) {
@@ -1801,44 +1805,40 @@
               const barX = colCenterX - (slotWidth / 2);
 
               if (!item.success || p.total <= 0) {
-                ctx.fillStyle = '#EF4444';
-                ctx.fillRect(barX, 10, slotWidth, chartH);
+                targetCtx.fillStyle = '#EF4444';
+                targetCtx.fillRect(barX, 10, slotWidth, chartH);
               } else {
                 let curY = 10 + chartH;
 
-                // 1. DNS segment
                 const hDNS = (p.dns / p.total) * chartH;
                 if (hDNS > 0) {
                   curY -= hDNS;
-                  ctx.fillStyle = phaseColors.dns;
-                  ctx.fillRect(barX, curY, slotWidth, hDNS);
+                  targetCtx.fillStyle = phaseColors.dns;
+                  targetCtx.fillRect(barX, curY, slotWidth, hDNS);
                 }
 
-                // 2. TCP segment
                 const hTCP = (p.tcp / p.total) * chartH;
                 if (hTCP > 0) {
                   curY -= hTCP;
-                  ctx.fillStyle = phaseColors.tcp;
-                  ctx.fillRect(barX, curY, slotWidth, hTCP);
+                  targetCtx.fillStyle = phaseColors.tcp;
+                  targetCtx.fillRect(barX, curY, slotWidth, hTCP);
                 }
 
-                // 3. TLS segment
                 const hTLS = (p.tls / p.total) * chartH;
                 if (hTLS > 0) {
                   curY -= hTLS;
-                  ctx.fillStyle = phaseColors.tls;
-                  ctx.fillRect(barX, curY, slotWidth, hTLS);
+                  targetCtx.fillStyle = phaseColors.tls;
+                  targetCtx.fillRect(barX, curY, slotWidth, hTLS);
                 }
 
-                // 4. Server Wait segment (fills the rest)
                 const hServer = curY - 10;
                 if (hServer > 0) {
-                  ctx.fillStyle = phaseColors.server;
-                  ctx.fillRect(barX, 10, slotWidth, hServer);
+                  targetCtx.fillStyle = phaseColors.server;
+                  targetCtx.fillRect(barX, 10, slotWidth, hServer);
                 }
               }
 
-              if (hoverState && hoverState.colIdx === globalIdx) {
+              if (interactive && hoverState && hoverState.colIdx === globalIdx) {
                 pointsToHighlight.push({
                   x: colCenterX,
                   y: 10 + chartH / 2,
@@ -1850,7 +1850,6 @@
               }
             }
           } else if (latencyCompMode === 'bars') {
-            // GROUPED BARS MODE (DNS, TCP, TLS, Server side-by-side)
             const slotWidth = step * 0.84;
             const subBarWidth = Math.max(1.5, (slotWidth / 4) - 1);
 
@@ -1874,11 +1873,11 @@
                 const barX = startX + pIdx * (subBarWidth + 1);
                 const barH = item.success ? Math.max(1, (ph.val / globalMaxRTT) * chartH) : chartH * 0.15;
                 const barY = 10 + chartH - barH;
-                ctx.fillStyle = item.success ? ph.color : '#EF4444';
-                ctx.fillRect(barX, barY, subBarWidth, barH);
+                targetCtx.fillStyle = item.success ? ph.color : '#EF4444';
+                targetCtx.fillRect(barX, barY, subBarWidth, barH);
               });
 
-              if (hoverState && hoverState.colIdx === globalIdx) {
+              if (interactive && hoverState && hoverState.colIdx === globalIdx) {
                 pointsToHighlight.push({
                   x: colCenterX,
                   y: 10 + chartH - (p.total / globalMaxRTT) * chartH,
@@ -1890,7 +1889,6 @@
               }
             }
           } else {
-            // CURVES MODE (Overlay Line Waveforms for all 5 metrics)
             const metrics = [
               { key: 'dns', color: phaseColors.dns, width: 2, label: 'DNS' },
               { key: 'tcp', color: phaseColors.tcp, width: 2, label: 'TCP' },
@@ -1900,7 +1898,7 @@
             ];
 
             metrics.forEach(m => {
-              ctx.beginPath();
+              targetCtx.beginPath();
               let first = true;
               for (let i = 0; i < primaryTarget.history.length; i++) {
                 const globalIdx = offset + i;
@@ -1913,18 +1911,17 @@
                 const y = 10 + chartH - (val / globalMaxRTT) * chartH;
 
                 if (first) {
-                  ctx.moveTo(x, y);
+                  targetCtx.moveTo(x, y);
                   first = false;
                 } else {
-                  ctx.lineTo(x, y);
+                  targetCtx.lineTo(x, y);
                 }
               }
-              ctx.strokeStyle = m.color;
-              ctx.lineWidth = m.width;
-              ctx.stroke();
+              targetCtx.strokeStyle = m.color;
+              targetCtx.lineWidth = m.width;
+              targetCtx.stroke();
             });
 
-            // Draw individual dots on the Total line
             for (let i = 0; i < primaryTarget.history.length; i++) {
               const globalIdx = offset + i;
               if (globalIdx < viewStart || globalIdx > viewEnd) continue;
@@ -1934,12 +1931,12 @@
               const x = padLeft + (globalIdx - viewStart) * step;
               const y = 10 + chartH - (p.total / globalMaxRTT) * chartH;
 
-              ctx.beginPath();
-              ctx.arc(x, y, item.success ? 3.5 : 4.5, 0, Math.PI * 2);
-              ctx.fillStyle = item.success ? phaseColors.total : '#EF4444';
-              ctx.fill();
+              targetCtx.beginPath();
+              targetCtx.arc(x, y, item.success ? 3.5 : 4.5, 0, Math.PI * 2);
+              targetCtx.fillStyle = item.success ? phaseColors.total : '#EF4444';
+              targetCtx.fill();
 
-              if (hoverState && hoverState.colIdx === globalIdx) {
+              if (interactive && hoverState && hoverState.colIdx === globalIdx) {
                 pointsToHighlight.push({
                   x,
                   y,
@@ -1953,7 +1950,6 @@
           }
         }
       } else if (chartVisualizationMode === 'bars') {
-        // Standard Bar Mode
         const slotWidth = step * 0.82;
         const subBarWidth = Math.max(2, (slotWidth / numTargets) - 1);
 
@@ -1972,21 +1968,20 @@
             const barH = Math.max(2, (val / globalMaxRTT) * chartH);
             const barY = 10 + chartH - barH;
 
-            ctx.fillStyle = item.success ? t.color : '#EF4444';
-            ctx.fillRect(barX, barY, subBarWidth, barH);
+            targetCtx.fillStyle = item.success ? t.color : '#EF4444';
+            targetCtx.fillRect(barX, barY, subBarWidth, barH);
 
-            if (hoverState && hoverState.colIdx === globalIdx) {
+            if (interactive && hoverState && hoverState.colIdx === globalIdx) {
               pointsToHighlight.push({ x: barX + subBarWidth / 2, y: barY, color: t.color, item, targetName: t.target });
             }
           }
         });
       } else {
-        // Standard Continuous Line Waveform Mode
         for (const [_, t] of targetsMap) {
           if (t.history.length === 0) continue;
           const offset = maxDataPoints - t.history.length;
 
-          ctx.beginPath();
+          targetCtx.beginPath();
           let first = true;
           for (let i = 0; i < t.history.length; i++) {
             const globalIdx = offset + i;
@@ -1998,18 +1993,17 @@
             const y = 10 + chartH - (val / globalMaxRTT) * chartH;
 
             if (first) {
-              ctx.moveTo(x, y);
+              targetCtx.moveTo(x, y);
               first = false;
             } else {
-              ctx.lineTo(x, y);
+              targetCtx.lineTo(x, y);
             }
           }
 
-          ctx.strokeStyle = t.color;
-          ctx.lineWidth = 2.2;
-          ctx.stroke();
+          targetCtx.strokeStyle = t.color;
+          targetCtx.lineWidth = 2.2;
+          targetCtx.stroke();
 
-          // Area gradient in single target mode
           if (targetsMap.size === 1) {
             const visibleHist = t.history.filter((_, idx) => (offset + idx >= viewStart && offset + idx <= viewEnd));
             if (visibleHist.length > 0) {
@@ -2018,18 +2012,17 @@
               const startX = padLeft + (firstIdx - viewStart) * step;
               const endX = padLeft + (lastIdx - viewStart) * step;
 
-              ctx.lineTo(endX, 10 + chartH);
-              ctx.lineTo(startX, 10 + chartH);
-              ctx.closePath();
-              const grad = ctx.createLinearGradient(0, 0, 0, h);
+              targetCtx.lineTo(endX, 10 + chartH);
+              targetCtx.lineTo(startX, 10 + chartH);
+              targetCtx.closePath();
+              const grad = targetCtx.createLinearGradient(0, 0, 0, h);
               grad.addColorStop(0, 'rgba(56, 189, 248, 0.22)');
               grad.addColorStop(1, 'rgba(56, 189, 248, 0.0)');
-              ctx.fillStyle = grad;
-              ctx.fill();
+              targetCtx.fillStyle = grad;
+              targetCtx.fill();
             }
           }
 
-          // Draw individual data points
           for (let i = 0; i < t.history.length; i++) {
             const globalIdx = offset + i;
             if (globalIdx < viewStart || globalIdx > viewEnd) continue;
@@ -2039,43 +2032,45 @@
             const val = item.success ? item.rtt : 0;
             const y = 10 + chartH - (val / globalMaxRTT) * chartH;
 
-            ctx.beginPath();
-            ctx.arc(x, y, item.success ? 3.5 : 4.5, 0, Math.PI * 2);
-            ctx.fillStyle = item.success ? t.color : '#EF4444';
-            ctx.fill();
+            targetCtx.beginPath();
+            targetCtx.arc(x, y, item.success ? 3.5 : 4.5, 0, Math.PI * 2);
+            targetCtx.fillStyle = item.success ? t.color : '#EF4444';
+            targetCtx.fill();
 
-            // If hovered, record point to draw highlight
-            if (hoverState && hoverState.colIdx === globalIdx) {
+            if (interactive && hoverState && hoverState.colIdx === globalIdx) {
               pointsToHighlight.push({ x, y, color: t.color, item, targetName: t.target });
             }
           }
         }
       }
 
+      if (!interactive) {
+        return;
+      }
+
       // Draw Crosshair and Highlight Hovered Points
       if (hoverState && hoverState.x >= padLeft && hoverState.x <= w - 10) {
         const crosshairX = padLeft + (hoverState.colIdx - viewStart) * step;
-        ctx.beginPath();
-        ctx.setLineDash([3, 3]);
-        ctx.strokeStyle = 'rgba(255, 255, 255, 0.35)';
-        ctx.lineWidth = 1;
-        ctx.moveTo(crosshairX, 10);
-        ctx.lineTo(crosshairX, 10 + chartH);
-        ctx.stroke();
-        ctx.setLineDash([]);
+        targetCtx.beginPath();
+        targetCtx.setLineDash([3, 3]);
+        targetCtx.strokeStyle = 'rgba(255, 255, 255, 0.35)';
+        targetCtx.lineWidth = 1;
+        targetCtx.moveTo(crosshairX, 10);
+        targetCtx.lineTo(crosshairX, 10 + chartH);
+        targetCtx.stroke();
+        targetCtx.setLineDash([]);
 
-        // Render glowing circles on hovered data points
         for (const pt of pointsToHighlight) {
-          ctx.beginPath();
-          ctx.arc(pt.x, pt.y, 7, 0, Math.PI * 2);
-          ctx.fillStyle = pt.color;
-          ctx.shadowColor = pt.color;
-          ctx.shadowBlur = 12;
-          ctx.fill();
-          ctx.shadowBlur = 0;
-          ctx.lineWidth = 2;
-          ctx.strokeStyle = '#FFFFFF';
-          ctx.stroke();
+          targetCtx.beginPath();
+          targetCtx.arc(pt.x, pt.y, 7, 0, Math.PI * 2);
+          targetCtx.fillStyle = pt.color;
+          targetCtx.shadowColor = pt.color;
+          targetCtx.shadowBlur = 12;
+          targetCtx.fill();
+          targetCtx.shadowBlur = 0;
+          targetCtx.lineWidth = 2;
+          targetCtx.strokeStyle = '#FFFFFF';
+          targetCtx.stroke();
         }
 
         // Render Tooltip Card via safe DOM construction (no untrusted innerHTML interpolation).
@@ -2158,11 +2153,11 @@
         const maxX = Math.min(w - 10, Math.max(selectStartX, selectCurrentX));
         const selW = maxX - minX;
 
-        ctx.fillStyle = 'rgba(56, 189, 248, 0.15)';
-        ctx.fillRect(minX, 10, selW, chartH);
-        ctx.strokeStyle = 'rgba(56, 189, 248, 0.7)';
-        ctx.lineWidth = 1.5;
-        ctx.strokeRect(minX, 10, selW, chartH);
+        targetCtx.fillStyle = 'rgba(56, 189, 248, 0.15)';
+        targetCtx.fillRect(minX, 10, selW, chartH);
+        targetCtx.strokeStyle = 'rgba(56, 189, 248, 0.7)';
+        targetCtx.lineWidth = 1.5;
+        targetCtx.strokeRect(minX, 10, selW, chartH);
       }
     }
 
@@ -2447,308 +2442,6 @@
         }
       } catch (err) {
         showToast(`✖ Error saving export: ${err.message}`, true);
-      }
-    }
-
-    function renderChartOnContext(targetCtx, w, h) {
-      const padLeft = 58;
-      const padBottom = 32;
-      const chartW = w - padLeft - 10;
-      const chartH = h - padBottom - 10;
-
-      let viewStart = 0;
-      let viewEnd = maxDataPoints - 1;
-      if (zoomRange) {
-        viewStart = zoomRange.startIdx;
-        viewEnd = zoomRange.endIdx;
-      }
-      const viewPoints = Math.max(2, viewEnd - viewStart + 1);
-
-      let globalMaxRTT = 10;
-      for (const [_, t] of targetsMap) {
-        const offset = maxDataPoints - t.history.length;
-        for (let i = 0; i < t.history.length; i++) {
-          const globalIdx = offset + i;
-          if (globalIdx >= viewStart && globalIdx <= viewEnd) {
-            const item = t.history[i];
-            if (item.success && item.rtt > globalMaxRTT) {
-              globalMaxRTT = item.rtt;
-            }
-          }
-        }
-      }
-      globalMaxRTT *= 1.25;
-
-      // Draw Y-Axis Grid lines & labels
-      targetCtx.strokeStyle = 'rgba(255, 255, 255, 0.06)';
-      targetCtx.lineWidth = 1;
-      for (let i = 0; i <= 4; i++) {
-        const y = 10 + (chartH / 4) * i;
-        targetCtx.beginPath();
-        targetCtx.moveTo(padLeft, y);
-        targetCtx.lineTo(w - 10, y);
-        targetCtx.stroke();
-
-        targetCtx.fillStyle = '#9CA3AF';
-        targetCtx.font = '600 11px ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace';
-        targetCtx.textAlign = 'right';
-
-        if (isLatencyCompActive && latencyCompMode === 'stacked') {
-          const pctVal = 100 - i * 25;
-          targetCtx.fillText(`${pctVal}%`, padLeft - 8, y + 4);
-        } else {
-          const labelVal = (globalMaxRTT - (globalMaxRTT / 4) * i).toFixed(0);
-          targetCtx.fillText(`${labelVal}ms`, padLeft - 8, y + 4);
-        }
-      }
-
-      // X-Axis Time Ticks
-      const numTicks = 5;
-      for (let stepIdx = 0; stepIdx < numTicks; stepIdx++) {
-        const targetFraction = stepIdx / (numTicks - 1);
-        const tickColIdx = Math.round(viewStart + targetFraction * (viewPoints - 1));
-        const tickX = padLeft + targetFraction * chartW;
-
-        let tickTime = '';
-        for (const [_, t] of targetsMap) {
-          const offset = maxDataPoints - t.history.length;
-          const histIdx = tickColIdx - offset;
-          if (histIdx >= 0 && histIdx < t.history.length) {
-            tickTime = t.history[histIdx].timestamp;
-            if (tickTime) break;
-          }
-        }
-
-        targetCtx.beginPath();
-        targetCtx.setLineDash([2, 4]);
-        targetCtx.strokeStyle = 'rgba(255, 255, 255, 0.06)';
-        targetCtx.moveTo(tickX, 10);
-        targetCtx.lineTo(tickX, 10 + chartH);
-        targetCtx.stroke();
-        targetCtx.setLineDash([]);
-
-        if (tickTime) {
-          targetCtx.fillStyle = '#9CA3AF';
-          targetCtx.font = '500 11px ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace';
-          targetCtx.textAlign = stepIdx === 0 ? 'left' : (stepIdx === numTicks - 1 ? 'right' : 'center');
-          targetCtx.fillText(tickTime, tickX, 10 + chartH + 20);
-        }
-      }
-
-      const step = chartW / (viewPoints - 1);
-      const targetEntries = Array.from(targetsMap.entries());
-      const numTargets = Math.max(1, targetEntries.length);
-
-      if (isLatencyCompActive) {
-        const primaryTarget = targetEntries[0] ? targetEntries[0][1] : null;
-        if (primaryTarget && primaryTarget.history.length > 0) {
-          const offset = maxDataPoints - primaryTarget.history.length;
-
-          if (latencyCompMode === 'stacked') {
-            const slotWidth = Math.max(2, step * 0.82);
-            for (let i = 0; i < primaryTarget.history.length; i++) {
-              const globalIdx = offset + i;
-              if (globalIdx < viewStart || globalIdx > viewEnd) continue;
-
-              const item = primaryTarget.history[i];
-              const p = getPhaseBreakdown(item);
-              const colCenterX = padLeft + (globalIdx - viewStart) * step;
-              const barX = colCenterX - (slotWidth / 2);
-
-              if (!item.success || p.total <= 0) {
-                targetCtx.fillStyle = '#EF4444';
-                targetCtx.fillRect(barX, 10, slotWidth, chartH);
-              } else {
-                let curY = 10 + chartH;
-                const hDNS = (p.dns / p.total) * chartH;
-                if (hDNS > 0) {
-                  curY -= hDNS;
-                  targetCtx.fillStyle = phaseColors.dns;
-                  targetCtx.fillRect(barX, curY, slotWidth, hDNS);
-                }
-                const hTCP = (p.tcp / p.total) * chartH;
-                if (hTCP > 0) {
-                  curY -= hTCP;
-                  targetCtx.fillStyle = phaseColors.tcp;
-                  targetCtx.fillRect(barX, curY, slotWidth, hTCP);
-                }
-                const hTLS = (p.tls / p.total) * chartH;
-                if (hTLS > 0) {
-                  curY -= hTLS;
-                  targetCtx.fillStyle = phaseColors.tls;
-                  targetCtx.fillRect(barX, curY, slotWidth, hTLS);
-                }
-                const hServer = curY - 10;
-                if (hServer > 0) {
-                  targetCtx.fillStyle = phaseColors.server;
-                  targetCtx.fillRect(barX, 10, slotWidth, hServer);
-                }
-              }
-            }
-          } else if (latencyCompMode === 'bars') {
-            const slotWidth = step * 0.84;
-            const subBarWidth = Math.max(1.5, (slotWidth / 4) - 1);
-
-            for (let i = 0; i < primaryTarget.history.length; i++) {
-              const globalIdx = offset + i;
-              if (globalIdx < viewStart || globalIdx > viewEnd) continue;
-
-              const item = primaryTarget.history[i];
-              const p = getPhaseBreakdown(item);
-              const colCenterX = padLeft + (globalIdx - viewStart) * step;
-              const startX = colCenterX - (slotWidth / 2);
-
-              const phases = [
-                { val: p.dns, color: phaseColors.dns },
-                { val: p.tcp, color: phaseColors.tcp },
-                { val: p.tls, color: phaseColors.tls },
-                { val: p.server, color: phaseColors.server }
-              ];
-
-              phases.forEach((ph, pIdx) => {
-                const barX = startX + pIdx * (subBarWidth + 1);
-                const barH = item.success ? Math.max(1, (ph.val / globalMaxRTT) * chartH) : chartH * 0.15;
-                const barY = 10 + chartH - barH;
-                targetCtx.fillStyle = item.success ? ph.color : '#EF4444';
-                targetCtx.fillRect(barX, barY, subBarWidth, barH);
-              });
-            }
-          } else {
-            // Curves Mode
-            const metrics = [
-              { key: 'dns', color: phaseColors.dns, width: 2 },
-              { key: 'tcp', color: phaseColors.tcp, width: 2 },
-              { key: 'tls', color: phaseColors.tls, width: 2 },
-              { key: 'server', color: phaseColors.server, width: 2 },
-              { key: 'total', color: phaseColors.total, width: 2.6 }
-            ];
-
-            metrics.forEach(m => {
-              targetCtx.beginPath();
-              let first = true;
-              for (let i = 0; i < primaryTarget.history.length; i++) {
-                const globalIdx = offset + i;
-                if (globalIdx < viewStart || globalIdx > viewEnd) continue;
-
-                const item = primaryTarget.history[i];
-                const p = getPhaseBreakdown(item);
-                const x = padLeft + (globalIdx - viewStart) * step;
-                const val = item.success ? p[m.key] : 0;
-                const y = 10 + chartH - (val / globalMaxRTT) * chartH;
-
-                if (first) {
-                  targetCtx.moveTo(x, y);
-                  first = false;
-                } else {
-                  targetCtx.lineTo(x, y);
-                }
-              }
-              targetCtx.strokeStyle = m.color;
-              targetCtx.lineWidth = m.width;
-              targetCtx.stroke();
-            });
-
-            for (let i = 0; i < primaryTarget.history.length; i++) {
-              const globalIdx = offset + i;
-              if (globalIdx < viewStart || globalIdx > viewEnd) continue;
-
-              const item = primaryTarget.history[i];
-              const p = getPhaseBreakdown(item);
-              const x = padLeft + (globalIdx - viewStart) * step;
-              const y = 10 + chartH - (p.total / globalMaxRTT) * chartH;
-
-              targetCtx.beginPath();
-              targetCtx.arc(x, y, item.success ? 3.5 : 4.5, 0, Math.PI * 2);
-              targetCtx.fillStyle = item.success ? phaseColors.total : '#EF4444';
-              targetCtx.fill();
-            }
-          }
-        }
-      } else if (chartVisualizationMode === 'bars') {
-        const slotWidth = step * 0.82;
-        const subBarWidth = Math.max(2, (slotWidth / numTargets) - 1);
-
-        targetEntries.forEach(([_, t], tIdx) => {
-          if (t.history.length === 0) return;
-          const offset = maxDataPoints - t.history.length;
-
-          for (let i = 0; i < t.history.length; i++) {
-            const globalIdx = offset + i;
-            if (globalIdx < viewStart || globalIdx > viewEnd) continue;
-
-            const item = t.history[i];
-            const colCenterX = padLeft + (globalIdx - viewStart) * step;
-            const barX = colCenterX - (slotWidth / 2) + tIdx * (subBarWidth + 1);
-            const val = item.success ? item.rtt : 0;
-            const barH = Math.max(2, (val / globalMaxRTT) * chartH);
-            const barY = 10 + chartH - barH;
-
-            targetCtx.fillStyle = item.success ? t.color : '#EF4444';
-            targetCtx.fillRect(barX, barY, subBarWidth, barH);
-          }
-        });
-      } else {
-        for (const [_, t] of targetsMap) {
-          if (t.history.length === 0) continue;
-          const offset = maxDataPoints - t.history.length;
-
-          targetCtx.beginPath();
-          let first = true;
-          for (let i = 0; i < t.history.length; i++) {
-            const globalIdx = offset + i;
-            if (globalIdx < viewStart || globalIdx > viewEnd) continue;
-
-            const item = t.history[i];
-            const x = padLeft + (globalIdx - viewStart) * step;
-            const val = item.success ? item.rtt : 0;
-            const y = 10 + chartH - (val / globalMaxRTT) * chartH;
-
-            if (first) {
-              targetCtx.moveTo(x, y);
-              first = false;
-            } else {
-              targetCtx.lineTo(x, y);
-            }
-          }
-
-          targetCtx.strokeStyle = t.color;
-          targetCtx.lineWidth = 2.2;
-          targetCtx.stroke();
-
-          if (targetsMap.size === 1) {
-            const visibleHist = t.history.filter((_, idx) => (offset + idx >= viewStart && offset + idx <= viewEnd));
-            if (visibleHist.length > 0) {
-              const firstIdx = offset + t.history.indexOf(visibleHist[0]);
-              const lastIdx = offset + t.history.indexOf(visibleHist[visibleHist.length - 1]);
-              const startX = padLeft + (firstIdx - viewStart) * step;
-              const endX = padLeft + (lastIdx - viewStart) * step;
-
-              targetCtx.lineTo(endX, 10 + chartH);
-              targetCtx.lineTo(startX, 10 + chartH);
-              targetCtx.closePath();
-              const grad = targetCtx.createLinearGradient(0, 0, 0, h);
-              grad.addColorStop(0, 'rgba(56, 189, 248, 0.22)');
-              grad.addColorStop(1, 'rgba(56, 189, 248, 0.0)');
-              targetCtx.fillStyle = grad;
-              targetCtx.fill();
-            }
-          }
-
-          for (let i = 0; i < t.history.length; i++) {
-            const globalIdx = offset + i;
-            if (globalIdx < viewStart || globalIdx > viewEnd) continue;
-
-            const item = t.history[i];
-            const x = padLeft + (globalIdx - viewStart) * step;
-            const val = item.success ? item.rtt : 0;
-            const y = 10 + chartH - (val / globalMaxRTT) * chartH;
-
-            targetCtx.beginPath();
-            targetCtx.arc(x, y, item.success ? 3.5 : 4.5, 0, Math.PI * 2);
-            targetCtx.fillStyle = item.success ? t.color : '#EF4444';
-            targetCtx.fill();
-          }
-        }
       }
     }
 
@@ -3219,6 +2912,7 @@
     function startSessionIdleChecker() {
       if (sessionIdleCheckTimer) clearInterval(sessionIdleCheckTimer);
       if (sessionIdleTimeoutSec <= 0) return;
+      const pollIntervalMs = Math.min(5000, Math.max(250, Math.floor((sessionIdleTimeoutSec * 1000) / 2)));
       sessionIdleCheckTimer = setInterval(() => {
         const idleDuration = (Date.now() - lastUserActivityTime) / 1000;
         if (idleDuration >= sessionIdleTimeoutSec) {
@@ -3228,7 +2922,7 @@
             handleUnauthorizedState(`Session expired after ${Math.max(1, Math.round(sessionIdleTimeoutSec / 60))} minute(s) of inactivity.`);
           }
         }
-      }, 5000);
+      }, pollIntervalMs);
     }
 
     async function submitAuthLogin() {
@@ -3278,7 +2972,7 @@
         if (logoutBtn) logoutBtn.style.display = 'inline-flex';
         resetUserActivity();
         startSessionIdleChecker();
-        setConnectionStatus('LIVE MONITORING', false);
+        setConnectionStatus('CONNECTING...', false);
         await loadInitialMetrics();
         initSSE();
       } catch (err) {
@@ -3488,7 +3182,7 @@
             resetUserActivity();
             startSessionIdleChecker();
           }
-          setConnectionStatus('LIVE MONITORING', false);
+          setConnectionStatus('CONNECTING...', false);
           await loadInitialMetrics();
           initSSE();
         } else {

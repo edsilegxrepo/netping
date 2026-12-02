@@ -97,4 +97,36 @@ test.describe('Phase 0 ctop-Style Authentication UI & Session Security', () => {
     }
     expect(sawRateLimit).toBe(true);
   });
+
+  test('rejects URL ?token= / ?auth= query tokens with 401 and auto-locks on accelerated --session-timeout', async ({ browser, request }) => {
+    // 1. Query-string credentials must be rejected across UI and API routes (Zero-Leak policy).
+    const qRootResp = await request.get(`${srv.baseURL}/?token=${encodeURIComponent(srv.token)}`);
+    expect(qRootResp.status()).toBe(401);
+    const qTokenResp = await request.get(`${srv.baseURL}/api/v1/metrics?token=${encodeURIComponent(srv.token)}`);
+    expect(qTokenResp.status()).toBe(401);
+    const qAuthResp = await request.get(`${srv.baseURL}/api/v1/auth/status?auth=${encodeURIComponent(srv.token)}`);
+    expect(qAuthResp.status()).toBe(401);
+
+    // 2. Spin up a short-lived server with --session-timeout 2 to verify automatic idle lock.
+    await srv.stop();
+    srv = await startNetpingTriggerServer({ enableAuth: true, sessionTimeoutSec: 2 });
+
+    const page = await browser.newPage();
+    try {
+      await page.goto(srv.baseURL);
+      await expect(page.locator('#authModal')).toBeVisible();
+
+      await page.fill('#authTokenInput', srv.token);
+      await page.click('#authSubmitBtn');
+      await expect(page.locator('#authModal')).toBeHidden();
+      await expect(page.locator('#logoutBtn')).toBeVisible();
+
+      // Leave page idle past the 2s session timeout and assert UI re-locks automatically.
+      await expect(page.locator('#authModal')).toBeVisible({ timeout: 8_000 });
+      await expect(page.locator('#statusText')).toHaveText('LOCKED');
+      await expect(page.locator('#logoutBtn')).toBeHidden();
+    } finally {
+      await page.close();
+    }
+  });
 });

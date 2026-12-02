@@ -4,7 +4,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
-	"math"
 	"os"
 	"sync"
 	"time"
@@ -102,7 +101,7 @@ func (p *JSONPrinter) PrintStart(s *stats.Statistics) {
 	defer p.mu.Unlock()
 	_ = p.encoder.Encode(JSONData{
 		Type:     startEvent,
-		Message:  fmt.Sprintf("TCPinging %s on port %d", v.Hostname, v.Port),
+		Message:  fmt.Sprintf("Probing %s on port %d", v.Hostname, v.Port),
 		Hostname: v.Hostname,
 		Port:     v.Port,
 	})
@@ -315,22 +314,18 @@ func (p *JSONPrinter) PrintError(format string, args ...any) {
 	})
 }
 
-// PrintStatistics prints detailed statistics about the TCPing session.
+// PrintStatistics prints detailed statistics about the netping session.
 func (p *JSONPrinter) PrintStatistics(s *stats.Statistics) {
 	v := s.View()
 	f := false
 	t := true
 
 	totalPackets := v.TotalSuccessfulProbes + v.TotalUnsuccessfulProbes
-	packetLoss := (float32(v.TotalUnsuccessfulProbes) / float32(totalPackets)) * 100
-
-	if math.IsNaN(float64(packetLoss)) {
-		packetLoss = 0
-	}
+	packetLoss := calcPacketLossPercent(v.TotalSuccessfulProbes, v.TotalUnsuccessfulProbes)
 
 	data := JSONData{
 		Type:                     statisticsEvent,
-		Message:                  fmt.Sprintf("--- %s TCPing statistics ---", v.Hostname),
+		Message:                  fmt.Sprintf("--- %s netping statistics ---", v.Hostname),
 		Hostname:                 v.Hostname,
 		IPAddr:                   v.IP,
 		Port:                     v.Port,
@@ -347,7 +342,7 @@ func (p *JSONPrinter) PrintStatistics(s *stats.Statistics) {
 
 	if v.Hostname != v.IP {
 		data.DestIsIP = &f
-		data.Message = fmt.Sprintf("--- %s (%s) TCPing statistics ---", v.Hostname, v.IP)
+		data.Message = fmt.Sprintf("--- %s (%s) netping statistics ---", v.Hostname, v.IP)
 		data.HostnameResolveRetries = v.RetriedHostnameLookups
 		data.HostnameChanges = v.HostnameChanges
 	}

@@ -10,7 +10,7 @@ For complete architectural specifications, concurrency mechanics, and dependency
 
 Traditional ping utilities are typically restricted to Layer 3 ICMP or simple Layer 4 TCP handshakes. Modern distributed systems, cloud infrastructures, and microservice meshes require granular application-layer latency analysis, TLS certificate verification, database responsiveness checks, and real-time observability.
 
-- **Layer 3 to Layer 7 Unified Probing**: Measure handshake, TTFB, and protocol responsiveness across 59 network and application protocols (HTTP/S, gRPC/S, WebSocket/S, DNS/DoH/DoT, Redis/S, DBs, MongoDB Atlas `mongodb+srv`, Mail, Queues, Storage, Directory, SMB, Rsync, FTP/S, SSH, O365, Kerberos TCP/UDP, OIDC, SAML 2.0, OAuth 2.0, SSO, WinRM/S, Microsoft Entra ID, HashiCorp Vault / Cloud KMS).
+- **Layer 3 to Layer 7 Unified Probing**: Measure handshake, TTFB, and protocol responsiveness across 60 network and application protocol identifiers (HTTP/S, gRPC/S, WebSocket/S, DNS/DoH/DoT, Redis/S, DBs, MongoDB Atlas `mongodb+srv`, Mail, Queues, Storage, Directory, SMB, Rsync, FTP/S, SSH, O365, Kerberos TCP/UDP, OIDC, SAML 2.0, OAuth 2.0, SSO, WinRM/S, Microsoft Entra ID, HashiCorp Vault / Cloud KMS).
 - **Deep Protocol Diagnostics (`--diags`)**: Extract TLS cipher suites, certificate expiration, HTTP headers, WAF signatures (Cloudflare, Imperva, Akamai, AWS WAF, Fastly, F5), database banners, message queue metadata, Kerberos skew, JWKS key rotation, and KMS seal/vault states.
 - **Real-Time Visual Telemetry**:
   - **120-Column Interactive TUI Dashboard (`--dashboard`)** with a 106-point latency waveform chart.

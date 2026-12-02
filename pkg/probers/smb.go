@@ -132,57 +132,6 @@ func buildSMB311NegotiatePacket() []byte {
 	return packet
 }
 
-// BuildMultiProtocolNegotiatePacket constructs a universal multi-protocol negotiate packet for legacy servers.
-func BuildMultiProtocolNegotiatePacket() []byte {
-	dialects := []string{
-		"PC NETWORK PROGRAM 1.0",
-		"LANMAN1.0",
-		"Windows for Workgroups 3.1a",
-		"LM1.2X002",
-		"LANMAN2.1",
-		"NT LM 0.12",
-		"SMB 2.002",
-		"SMB 2.???",
-	}
-
-	var dialectBuf []byte
-	for _, d := range dialects {
-		dialectBuf = append(dialectBuf, 0x02)
-		dialectBuf = append(dialectBuf, []byte(d)...)
-		dialectBuf = append(dialectBuf, 0x00)
-	}
-
-	byteCount := len(dialectBuf)
-
-	smb1Header := []byte{
-		0xff, 'S', 'M', 'B',
-		0x72,
-		0x00, 0x00, 0x00, 0x00,
-		0x18,
-		0x53, 0xc8,
-		0x00, 0x00,
-		0x00, 0x00, 0x00, 0x00,
-		0x00, 0x00, 0x00, 0x00,
-		0x00, 0x00,
-		0x00, 0x00,
-		0x00, 0x00,
-		0x00, 0x00,
-		0x00, 0x00,
-	}
-
-	body := []byte{0x00, byte(byteCount & 0xff), byte((byteCount >> 8) & 0xff)}
-	body = append(body, dialectBuf...)
-
-	payloadLen := len(smb1Header) + len(body)
-	tcpHeader := []byte{0x00, byte((payloadLen >> 16) & 0xff), byte((payloadLen >> 8) & 0xff), byte(payloadLen & 0xff)}
-
-	packet := make([]byte, 0, 4+payloadLen)
-	packet = append(packet, tcpHeader...)
-	packet = append(packet, smb1Header...)
-	packet = append(packet, body...)
-	return packet
-}
-
 // parseSMBNegotiateResponse parses the server response and extracts diagnostic metadata.
 func parseSMBNegotiateResponse(resp []byte) (string, error) {
 	if len(resp) < 4 {

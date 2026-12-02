@@ -10,8 +10,6 @@ import (
 
 	"github.com/edsilegx/netping/pkg/stats"
 	"github.com/stretchr/testify/assert"
-	"zombiezen.com/go/sqlite"
-	"zombiezen.com/go/sqlite/sqlitex"
 )
 
 const (
@@ -100,19 +98,22 @@ func TestNewDatabasePrinter(t *testing.T) {
 			// Verify tables were created
 			query := "SELECT name FROM sqlite_master WHERE type='table';"
 			var foundProbe, foundStats bool
-			err = sqlitex.Execute(db.Conn, query, &sqlitex.ExecOptions{
-				ResultFunc: func(stmt *sqlite.Stmt) error {
-					tableName := stmt.ColumnText(0)
+			rows, err := db.Conn.Query(query)
+			assert.NoError(t, err)
+			if rows != nil {
+				defer func() { _ = rows.Close() }()
+				for rows.Next() {
+					var tableName string
+					assert.NoError(t, rows.Scan(&tableName))
 					if tableName == db.probeTableName {
 						foundProbe = true
 					}
 					if tableName == db.statsTableName {
 						foundStats = true
 					}
-					return nil
-				},
-			})
-			assert.NoError(t, err)
+				}
+				assert.NoError(t, rows.Err())
+			}
 			assert.True(t, foundProbe, "probe table not created")
 			assert.True(t, foundStats, "stats table not created")
 		})
@@ -137,18 +138,22 @@ func TestDatabasePrinter_PrintProbeSuccess(t *testing.T) {
 
 	query := fmt.Sprintf(probeDataQuery, db.probeTableName)
 	var records int
-	err = sqlitex.Execute(db.Conn, query, &sqlitex.ExecOptions{
-		Args: []interface{}{string(ProbeEvent)},
-		ResultFunc: func(stmt *sqlite.Stmt) error {
-			assert.Equal(t, "true", stmt.ColumnText(1))
-			assert.Equal(t, "93.184.216.34", stmt.ColumnText(3))
-			assert.Equal(t, int64(443), stmt.ColumnInt64(5))
-			assert.Equal(t, int64(1), stmt.ColumnInt64(9))
-			records++
-			return nil
-		},
-	})
+	rows, err := db.Conn.Query(query, string(ProbeEvent))
 	assert.NoError(t, err)
+	if rows != nil {
+		defer func() { _ = rows.Close() }()
+		for rows.Next() {
+			var kind, success, ts, ipAddr, host, srcAddr, destIsIP, tVal string
+			var portNum, ongoingSucc, ongoingFail int64
+			assert.NoError(t, rows.Scan(&kind, &success, &ts, &ipAddr, &host, &portNum, &srcAddr, &destIsIP, &tVal, &ongoingSucc, &ongoingFail))
+			assert.Equal(t, "true", success)
+			assert.Equal(t, "93.184.216.34", ipAddr)
+			assert.Equal(t, int64(443), portNum)
+			assert.Equal(t, int64(1), ongoingSucc)
+			records++
+		}
+		assert.NoError(t, rows.Err())
+	}
 	assert.Equal(t, 1, records)
 }
 
@@ -169,18 +174,22 @@ func TestDatabasePrinter_PrintProbeFailure(t *testing.T) {
 
 	query := fmt.Sprintf(probeDataQuery, db.probeTableName)
 	var records int
-	err = sqlitex.Execute(db.Conn, query, &sqlitex.ExecOptions{
-		Args: []interface{}{string(ProbeEvent)},
-		ResultFunc: func(stmt *sqlite.Stmt) error {
-			assert.Equal(t, "false", stmt.ColumnText(1))
-			assert.Equal(t, "93.184.216.34", stmt.ColumnText(3))
-			assert.Equal(t, int64(443), stmt.ColumnInt64(5))
-			assert.Equal(t, int64(3), stmt.ColumnInt64(10))
-			records++
-			return nil
-		},
-	})
+	rows, err := db.Conn.Query(query, string(ProbeEvent))
 	assert.NoError(t, err)
+	if rows != nil {
+		defer func() { _ = rows.Close() }()
+		for rows.Next() {
+			var kind, success, ts, ipAddr, host, srcAddr, destIsIP, tVal string
+			var portNum, ongoingSucc, ongoingFail int64
+			assert.NoError(t, rows.Scan(&kind, &success, &ts, &ipAddr, &host, &portNum, &srcAddr, &destIsIP, &tVal, &ongoingSucc, &ongoingFail))
+			assert.Equal(t, "false", success)
+			assert.Equal(t, "93.184.216.34", ipAddr)
+			assert.Equal(t, int64(443), portNum)
+			assert.Equal(t, int64(3), ongoingFail)
+			records++
+		}
+		assert.NoError(t, rows.Err())
+	}
 	assert.Equal(t, 1, records)
 }
 
@@ -209,19 +218,23 @@ func TestDatabasePrinter_PrintStatistics(t *testing.T) {
 
 	query := fmt.Sprintf(statsDataQuery, db.statsTableName)
 	var records int
-	err = sqlitex.Execute(db.Conn, query, &sqlitex.ExecOptions{
-		Args: []interface{}{string(StatisticsEvent)},
-		ResultFunc: func(stmt *sqlite.Stmt) error {
-			assert.Equal(t, "93.184.216.34", stmt.ColumnText(2))
-			assert.Equal(t, "example.com", stmt.ColumnText(3))
-			assert.Equal(t, int64(443), stmt.ColumnInt64(4))
-			assert.Equal(t, int64(10), stmt.ColumnInt64(9))
-			assert.Equal(t, int64(2), stmt.ColumnInt64(10))
-			records++
-			return nil
-		},
-	})
+	rows, err := db.Conn.Query(query, string(StatisticsEvent))
 	assert.NoError(t, err)
+	if rows != nil {
+		defer func() { _ = rows.Close() }()
+		for rows.Next() {
+			var kind, ts, ipAddr, host, totDur, totUp, totDown, lossPct, longUp, longDown, changes, lastSucc, lastFail, upS, upE, downS, downE, latMin, latAvg, latMax, startT, endT string
+			var portNum, totPkt, totSucc, totFail, retried int64
+			assert.NoError(t, rows.Scan(&kind, &ts, &ipAddr, &host, &portNum, &totDur, &totUp, &totDown, &totPkt, &totSucc, &totFail, &lossPct, &longUp, &longDown, &retried, &changes, &lastSucc, &lastFail, &upS, &upE, &downS, &downE, &latMin, &latAvg, &latMax, &startT, &endT))
+			assert.Equal(t, "93.184.216.34", ipAddr)
+			assert.Equal(t, "example.com", host)
+			assert.Equal(t, int64(443), portNum)
+			assert.Equal(t, int64(10), totSucc)
+			assert.Equal(t, int64(2), totFail)
+			records++
+		}
+		assert.NoError(t, rows.Err())
+	}
 	assert.Equal(t, 1, records)
 }
 

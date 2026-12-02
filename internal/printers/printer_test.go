@@ -73,7 +73,7 @@ func TestNewPrinter(t *testing.T) {
 
 func TestCalcMinAvgMaxRttTime(t *testing.T) {
 	t.Run("empty array", func(t *testing.T) {
-		res := calcMinAvgMaxRttTime(nil)
+		res := CalcMinAvgMaxRttTime(nil)
 		assert.False(t, res.HasResults)
 		assert.Equal(t, float32(0), res.Min)
 		assert.Equal(t, float32(0), res.Average)
@@ -81,7 +81,7 @@ func TestCalcMinAvgMaxRttTime(t *testing.T) {
 	})
 
 	t.Run("single element", func(t *testing.T) {
-		res := calcMinAvgMaxRttTime([]float32{12.345})
+		res := CalcMinAvgMaxRttTime([]float32{12.345})
 		assert.True(t, res.HasResults)
 		assert.Equal(t, float32(12.345), res.Min)
 		assert.Equal(t, float32(12.345), res.Average)
@@ -89,7 +89,7 @@ func TestCalcMinAvgMaxRttTime(t *testing.T) {
 	})
 
 	t.Run("multiple elements", func(t *testing.T) {
-		res := calcMinAvgMaxRttTime([]float32{10.0, 20.0, 30.0})
+		res := CalcMinAvgMaxRttTime([]float32{10.0, 20.0, 30.0})
 		assert.True(t, res.HasResults)
 		assert.Equal(t, float32(10.0), res.Min)
 		assert.Equal(t, float32(20.0), res.Average)
@@ -172,15 +172,15 @@ func TestPlainAndColorPrinterMethods(t *testing.T) {
 	})
 }
 
-func TestPrinterConfig_Getters(t *testing.T) {
+func TestPrinterConfig_Fields(t *testing.T) {
 	cfg := PrinterConfig{
 		WithTimestamp:     true,
 		WithSourceAddress: true,
 		WithDiags:         true,
 	}
-	assert.True(t, cfg.GetWithTimestamp())
-	assert.True(t, cfg.GetWithSourceAddress())
-	assert.True(t, cfg.GetWithDiags())
+	assert.True(t, cfg.WithTimestamp)
+	assert.True(t, cfg.WithSourceAddress)
+	assert.True(t, cfg.WithDiags)
 }
 
 func TestGenerateDefaultExportPath(t *testing.T) {

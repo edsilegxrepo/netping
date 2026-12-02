@@ -2,12 +2,23 @@ import { defineConfig } from '@playwright/test';
 import * as fs from 'fs';
 
 function resolveChromiumExecutable(): string | undefined {
+  const candidates: string[] = [];
   const envBin = process.env.CHROME_BIN;
-  if (envBin && fs.existsSync(envBin)) {
-    return envBin;
+  if (envBin) {
+    candidates.push(envBin);
+    candidates.push(`${envBin}/chrome`, `${envBin}/chrome.exe`);
   }
-  if (process.platform === 'linux' && fs.existsSync('/var/opt/chromium/chrome')) {
-    return '/var/opt/chromium/chrome';
+  if (process.platform === 'linux') {
+    candidates.push('/var/opt/chromium/chrome');
+  }
+  for (const p of candidates) {
+    try {
+      if (fs.existsSync(p) && fs.statSync(p).isFile()) {
+        return p;
+      }
+    } catch {
+      // ignore inaccessible candidate
+    }
   }
   return undefined;
 }

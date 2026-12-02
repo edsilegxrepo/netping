@@ -138,7 +138,7 @@ func (i ICMPing) Ping(ctx context.Context) ProbeResult {
 	packet[3] = 0
 	binary.BigEndian.PutUint16(packet[4:6], pid)
 	binary.BigEndian.PutUint16(packet[6:8], seq)
-	copy(packet[8:], []byte("tcping ICMP echo probe payload"))
+	copy(packet[8:], []byte("netping ICMP echo probe payload"))
 
 	if !i.useIPv6 {
 		csum := computeChecksum(packet)

@@ -2,7 +2,7 @@
 // and deterministic diagnostic exit codes used across netping.
 //
 // Objectives:
-//   - Centralize protocol enumeration (55 supported L3-L7 protocols).
+//   - Centralize protocol enumeration (60 supported L3-L7 protocol identifiers).
 //   - Provide standardized, machine-readable diagnostic process exit codes.
 //
 // Core Components:

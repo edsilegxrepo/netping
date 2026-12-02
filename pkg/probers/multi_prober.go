@@ -517,8 +517,8 @@ func (m *MultiProber) PrintSummaryTable() {
 		}
 
 		fmt.Printf("--------------------------------------\n")
-		fmt.Printf("TCPing started at:   %v\n", startTime.Format(time.DateTime))
-		fmt.Printf("TCPing ended at:     %v\n", endTime.Format(time.DateTime))
+		fmt.Printf("netping started at:   %v\n", startTime.Format(time.DateTime))
+		fmt.Printf("netping ended at:     %v\n", endTime.Format(time.DateTime))
 		durationTime := time.Time{}.Add(dur)
 		fmt.Printf("duration (HH:MM:SS): %v\n\n", durationTime.Format(time.TimeOnly))
 	} else {
@@ -583,8 +583,8 @@ func (m *MultiProber) PrintSummaryTable() {
 		}
 
 		fmt.Printf("\033[38;5;240m--------------------------------------\033[0m\n")
-		fmt.Printf("\033[38;5;244mTCPing started at:\033[0m   \033[38;5;250m%v\033[0m\n", startTime.Format(time.DateTime))
-		fmt.Printf("\033[38;5;244mTCPing ended at:\033[0m     \033[38;5;250m%v\033[0m\n", endTime.Format(time.DateTime))
+		fmt.Printf("\033[38;5;244mnetping started at:\033[0m   \033[38;5;250m%v\033[0m\n", startTime.Format(time.DateTime))
+		fmt.Printf("\033[38;5;244mnetping ended at:\033[0m     \033[38;5;250m%v\033[0m\n", endTime.Format(time.DateTime))
 		durationTime := time.Time{}.Add(dur)
 		fmt.Printf("\033[38;5;244mduration (HH:MM:SS):\033[0m \033[1;37m%v\033[0m\n\n", durationTime.Format(time.TimeOnly))
 	}

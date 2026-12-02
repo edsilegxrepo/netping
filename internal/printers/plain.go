@@ -2,7 +2,6 @@ package printers
 
 import (
 	"fmt"
-	"math"
 	"time"
 
 	"github.com/edsilegx/netping/pkg/stats"
@@ -23,14 +22,14 @@ func (p *PlainPrinter) Shutdown(s *stats.Statistics) {
 	PrintStats(p, s)
 }
 
-// PrintStart prints the start message for a TCPing session.
+// PrintStart prints the start message for a netping session.
 func (p *PlainPrinter) PrintStart(s *stats.Statistics) {
 	v := s.View()
 	if v.Port == 0 {
 		fmt.Printf("Probing %s via ICMP\n", v.Hostname)
 		return
 	}
-	fmt.Printf("TCPinging %s on port %d\n", v.Hostname, v.Port)
+	fmt.Printf("Probing %s on port %d\n", v.Hostname, v.Port)
 }
 
 // PrintProbeSuccess prints a message when a probe is successful.
@@ -116,13 +115,13 @@ func (p *PlainPrinter) PrintError(format string, args ...any) {
 	fmt.Printf(format+"\n", args...)
 }
 
-// PrintStatistics prints detailed statistics about the TCPing session.
+// PrintStatistics prints detailed statistics about the netping session.
 func (p *PlainPrinter) PrintStatistics(s *stats.Statistics) {
 	v := s.View()
-	msg := fmt.Sprintf("\n--- %s TCPing statistics ---\n", v.Hostname)
+	msg := fmt.Sprintf("\n--- %s netping statistics ---\n", v.Hostname)
 
 	if !v.DestIsIP {
-		msg = fmt.Sprintf("\n--- %s (%s) TCPing statistics ---\n",
+		msg = fmt.Sprintf("\n--- %s (%s) netping statistics ---\n",
 			v.Hostname,
 			v.IP)
 	}
@@ -139,11 +138,7 @@ func (p *PlainPrinter) PrintStatistics(s *stats.Statistics) {
 		portMsg,
 		v.TotalSuccessfulProbes)
 
-	packetLoss := (float32(v.TotalUnsuccessfulProbes) / float32(totalPackets)) * 100
-
-	if math.IsNaN(float64(packetLoss)) {
-		packetLoss = 0
-	}
+	packetLoss := calcPacketLossPercent(v.TotalSuccessfulProbes, v.TotalUnsuccessfulProbes)
 
 	msg += fmt.Sprintf("%.2f%% packet loss\n", packetLoss)
 
@@ -214,11 +209,11 @@ func (p *PlainPrinter) PrintStatistics(s *stats.Statistics) {
 	}
 
 	msg += "--------------------------------------\n"
-	msg += fmt.Sprintf("TCPing started at: %v\n", v.StartTime.Format(time.DateTime))
+	msg += fmt.Sprintf("netping started at: %v\n", v.StartTime.Format(time.DateTime))
 
 	/* If the program was not terminated, no need to show the end time */
 	if !v.EndTime.IsZero() {
-		msg += fmt.Sprintf("TCPing ended at:   %v\n", v.EndTime.Format(time.DateTime))
+		msg += fmt.Sprintf("netping ended at:   %v\n", v.EndTime.Format(time.DateTime))
 	}
 
 	durationTime := time.Time{}.Add(v.TotalDowntime + v.TotalUptime)

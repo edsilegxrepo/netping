@@ -80,6 +80,7 @@ func NewGRPCing(opts GRPCOptions) *GRPCing {
 			tlsCfg.ServerName = opts.Hostname
 		}
 		if opts.SkipVerify {
+			// #nosec G402 -- explicit user opt-in via --tls-skip-verify
 			tlsCfg.InsecureSkipVerify = true
 		}
 	}

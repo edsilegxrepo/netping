@@ -8,7 +8,8 @@ MAINTAINER := https://github.com/edsilegxrepo
 DESCRIPTION := Modern, multi-protocol network latency and diagnostics prober. Written in Go
 
 VERSION_PACKAGE := github.com/edsilegx/netping/internal/config
-GO_LDFLAGS := -ldflags "-s -w -X $(VERSION_PACKAGE).version=$(VERSION)"
+CONSTS_PACKAGE := github.com/edsilegx/netping/pkg/consts
+GO_LDFLAGS := -ldflags "-s -w -X $(VERSION_PACKAGE).version=$(VERSION) -X $(CONSTS_PACKAGE).Version=$(VERSION)"
 GO_MAIN_PATH := ./cmd
 
 # IO directories
@@ -36,7 +37,7 @@ RELEASE_ARTIFACTS := \
 # Phony Targets
 # ==================================================
 
-.PHONY: all build release check clean update format lint vet sec test tidyup
+.PHONY: all build release check clean update format lint vet sec test test-unit test-e2e test-ui test-all tidyup
 
 all: build
 
@@ -74,9 +75,21 @@ sec:
 	@echo "[+] Running Gosec"
 	@gosec ./...
 
-test:
-	@echo "[+] Running all unit and integration tests with race detector"
-	@go test -tags=integration -count=1 -race ./...
+test: test-unit
+
+test-unit:
+	@echo "[+] Running unit and offline E2E tests with race detector"
+	@CGO_ENABLED=1 go test -count=1 -race ./...
+
+test-e2e:
+	@echo "[+] Running live integration tests with race detector"
+	@CGO_ENABLED=1 go test -tags=integration -count=1 -race ./tests/integration
+
+test-ui:
+	@echo "[+] Running Playwright Web UI E2E suite"
+	@cd tests/e2e/playwright && node ./node_modules/@playwright/test/cli.js test
+
+test-all: vet lint sec test-unit test-ui test-e2e
 
 tidyup:
 	@echo "[+] Running go mod tidy"

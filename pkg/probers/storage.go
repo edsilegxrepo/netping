@@ -11,6 +11,8 @@ import (
 	"net/netip"
 	"strings"
 	"time"
+
+	"github.com/edsilegx/netping/pkg/consts"
 )
 
 type StorageType string
@@ -114,7 +116,7 @@ func (s *Storageing) Ping(ctx context.Context) ProbeResult {
 	if err != nil {
 		return ProbeResult{Err: err}
 	}
-	req.Header.Set("User-Agent", "netping/cloud-storage-prober")
+	req.Header.Set("User-Agent", consts.DefaultUserAgent("storage"))
 	if s.storageType == StorageAzureBlob {
 		req.Header.Set("x-ms-version", "2023-08-03")
 	}

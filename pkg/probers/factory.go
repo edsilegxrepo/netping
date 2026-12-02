@@ -9,7 +9,7 @@ import (
 	"github.com/edsilegx/netping/pkg/consts"
 )
 
-// FactoryOptions defines all parameters necessary to construct any of the 51 protocol pingers.
+// FactoryOptions defines all parameters necessary to construct any of the 60 supported protocol identifiers.
 type FactoryOptions struct {
 	Protocol    consts.Protocol
 	Hostname    string

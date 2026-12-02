@@ -2,7 +2,6 @@ package printers
 
 import (
 	"fmt"
-	"math"
 	"time"
 
 	"github.com/edsilegx/netping/pkg/stats"
@@ -115,23 +114,17 @@ func (p *ColorPrinter) PrintError(format string, args ...any) {
 func (p *ColorPrinter) PrintStatistics(s *stats.Statistics) {
 	v := s.View()
 	if !v.DestIsIP {
-		fmt.Printf("\n\033[1;37m--- \033[1;38;5;75m%s (%s)\033[1;37m TCPing statistics ---\033[0m\n",
+		fmt.Printf("\n\033[1;37m--- \033[1;38;5;75m%s (%s)\033[1;37m netping statistics ---\033[0m\n",
 			v.Hostname,
 			v.IP)
 	} else {
-		fmt.Printf("\n\033[1;37m--- \033[1;38;5;75m%s\033[1;37m TCPing statistics ---\033[0m\n", v.Hostname)
+		fmt.Printf("\n\033[1;37m--- \033[1;38;5;75m%s\033[1;37m netping statistics ---\033[0m\n", v.Hostname)
 	}
 
 	totalPackets := v.TotalSuccessfulProbes + v.TotalUnsuccessfulProbes
 
 	lossStr := "\033[38;5;71m0.00%\033[0m"
-	packetLoss := float32(0)
-	if totalPackets > 0 {
-		packetLoss = (float32(v.TotalUnsuccessfulProbes) / float32(totalPackets)) * 100
-		if math.IsNaN(float64(packetLoss)) {
-			packetLoss = 0
-		}
-	}
+	packetLoss := calcPacketLossPercent(v.TotalSuccessfulProbes, v.TotalUnsuccessfulProbes)
 	if packetLoss > 0 && packetLoss <= 30 {
 		lossStr = fmt.Sprintf("\033[38;5;221m%.2f%%\033[0m", packetLoss)
 	} else if packetLoss > 30 {
@@ -205,10 +198,10 @@ func (p *ColorPrinter) PrintStatistics(s *stats.Statistics) {
 	}
 
 	fmt.Printf("\033[38;5;240m--------------------------------------\033[0m\n")
-	fmt.Printf("\033[38;5;244mTCPing started at:\033[0m   \033[38;5;250m%v\033[0m\n", v.StartTime.Format(time.DateTime))
+	fmt.Printf("\033[38;5;244mnetping started at:\033[0m   \033[38;5;250m%v\033[0m\n", v.StartTime.Format(time.DateTime))
 
 	if !v.EndTime.IsZero() {
-		fmt.Printf("\033[38;5;244mTCPing ended at:\033[0m     \033[38;5;250m%v\033[0m\n", v.EndTime.Format(time.DateTime))
+		fmt.Printf("\033[38;5;244mnetping ended at:\033[0m     \033[38;5;250m%v\033[0m\n", v.EndTime.Format(time.DateTime))
 	}
 
 	durationTime := time.Time{}.Add(v.TotalDowntime + v.TotalUptime)

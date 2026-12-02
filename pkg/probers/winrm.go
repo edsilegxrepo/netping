@@ -15,6 +15,8 @@ import (
 	"net/url"
 	"strings"
 	"time"
+
+	"github.com/edsilegx/netping/pkg/consts"
 )
 
 // Standard WS-Management Identify SOAP request envelope
@@ -143,7 +145,7 @@ func (w *WinRMing) Ping(ctx context.Context) ProbeResult {
 	}
 
 	httpReq.Header.Set("Content-Type", "application/soap+xml;charset=UTF-8")
-	httpReq.Header.Set("User-Agent", "netping-winrm/0.6.2")
+	httpReq.Header.Set("User-Agent", consts.DefaultUserAgent("winrm"))
 
 	resp, err := w.httpClient.Do(httpReq)
 	rtt := time.Since(start)
@@ -275,15 +277,7 @@ func (w *WinRMing) parseDiagnostics(resp *http.Response, body []byte, tlsState *
 	}
 
 	// 4. TLS Security Info
-	if tlsState != nil {
-		lines = append(lines, fmt.Sprintf("TLSVersion: %s", tlsVersionToString(tlsState.Version)))
-		lines = append(lines, fmt.Sprintf("CipherSuite: %s", tls.CipherSuiteName(tlsState.CipherSuite)))
-		if len(tlsState.PeerCertificates) > 0 {
-			cert := tlsState.PeerCertificates[0]
-			daysRemaining := int(time.Until(cert.NotAfter).Hours() / 24)
-			lines = append(lines, fmt.Sprintf("CertExpiry: %s (%dd remaining)", cert.NotAfter.Format("2006-01-02"), daysRemaining))
-		}
-	}
+	lines = appendTLSKVDiags(lines, tlsState)
 
 	return strings.Join(lines, " | ")
 }

@@ -17,6 +17,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/edsilegx/netping/pkg/consts"
 )
 
 // EntraOptions defines configuration parameters for the Microsoft Entra ID prober.
@@ -144,7 +146,7 @@ func (e *Entraing) Ping(ctx context.Context) ProbeResult {
 	}
 
 	httpReq.Header.Set("Accept", "application/json")
-	httpReq.Header.Set("User-Agent", "netping-entra/0.6.2")
+	httpReq.Header.Set("User-Agent", consts.DefaultUserAgent("entra"))
 
 	transport := &http.Transport{
 		Proxy:                 nil,
@@ -307,15 +309,7 @@ func (e *Entraing) parseDiagnostics(body []byte, client *http.Client, ctx contex
 	}
 
 	// 5. TLS Security
-	if tlsState != nil {
-		parts = append(parts, fmt.Sprintf("TLSVersion: %s", tlsVersionToString(tlsState.Version)))
-		parts = append(parts, fmt.Sprintf("CipherSuite: %s", tls.CipherSuiteName(tlsState.CipherSuite)))
-		if len(tlsState.PeerCertificates) > 0 {
-			cert := tlsState.PeerCertificates[0]
-			daysRemaining := int(time.Until(cert.NotAfter).Hours() / 24)
-			parts = append(parts, fmt.Sprintf("CertExpiry: %s (%dd remaining)", cert.NotAfter.Format("2006-01-02"), daysRemaining))
-		}
-	}
+	parts = appendTLSKVDiags(parts, tlsState)
 
 	return strings.Join(parts, " │ ")
 }
@@ -344,7 +338,7 @@ func (e *Entraing) auditJWKS(jwksURI string, client *http.Client, ctx context.Co
 		return ""
 	}
 	req.Header.Set("Accept", "application/json")
-	req.Header.Set("User-Agent", "netping-entra/0.6.1")
+	req.Header.Set("User-Agent", consts.DefaultUserAgent("entra"))
 
 	resp, err := client.Do(req)
 	if err != nil {

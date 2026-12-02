@@ -18,6 +18,14 @@ import (
 // version is set at compile time via the Makefile
 var version = "dev"
 
+func init() {
+	if version != "" && version != "dev" {
+		consts.Version = version
+	} else if consts.Version != "" && consts.Version != "dev" {
+		version = consts.Version
+	}
+}
+
 // Used when checking for updates
 const (
 	owner = "edsilegx"
@@ -47,25 +55,6 @@ func ParseHostPort(target string, defaultPort uint16) (string, uint16) {
 		return h, defaultPort
 	}
 	return target, defaultPort
-}
-
-// ParseHostPortArgs handles both "host port" and "host:port" formats
-func ParseHostPortArgs(args []string) (host, port string) {
-	if len(args) == 0 {
-		return "", ""
-	}
-
-	// If the first argument is already in host:port format, extract it
-	if h, p, err := net.SplitHostPort(args[0]); err == nil {
-		return h, p
-	}
-
-	// If provided as separate arguments [host, port, ...]
-	if len(args) >= 2 {
-		return args[0], args[1]
-	}
-
-	return args[0], ""
 }
 
 // ResolveProtocolAndPort parses protocol strings and provides default ports and cloud target hostnames.
@@ -441,7 +430,7 @@ func showVersion() {
 	os.Exit(consts.ExitSuccess)
 }
 
-// compareVersions is used to compare tcping versions
+// compareVersions is used to compare netping versions
 func compareVersions(v1, v2 string) int {
 	parts1 := strings.Split(v1, ".")
 	parts2 := strings.Split(v2, ".")

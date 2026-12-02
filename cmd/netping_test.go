@@ -1,7 +1,7 @@
 // Test Strategy (cmd/netping - End-to-End & Integration):
 //  1. Full Lifecycle Integration: Validate key generation, idle daemon initialization, authenticated REST triggering,
 //     real-time SSE streaming, standing metrics computation, and Web UI target inventory registration.
-//  2. Protocol Factory Coverage: Validate BuildPinger construction across all 49 supported L3-L7 protocols.
+//  2. Protocol Factory Coverage: Validate BuildPinger construction across all 60 supported L3-L7 protocol identifiers.
 //  3. Security & Boundary Hardening: Test oversized HTTP body rejection (MaxBytesReader), malformed JSON payloads,
 //     tampered keystores, invalid auth headers, and high-concurrency trigger bursts.
 //  4. Diagnostic Exit Codes: Validate deterministic process termination status mappings.

@@ -2630,12 +2630,6 @@ func TestMemcached_FormatBytes(t *testing.T) {
 	assert.Equal(t, "1.5G", formatBytes(1610612736))
 }
 
-func TestSMB_BuildMultiProtocolNegotiatePacket(t *testing.T) {
-	pkt := BuildMultiProtocolNegotiatePacket()
-	assert.NotEmpty(t, pkt)
-	assert.True(t, len(pkt) > 30)
-}
-
 func TestMultiProber_Workers_And_Badge(t *testing.T) {
 	w1 := TargetWorker{
 		Target:   "1.1.1.1:443",

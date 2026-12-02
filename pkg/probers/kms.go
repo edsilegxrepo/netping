@@ -15,6 +15,8 @@ import (
 	"regexp"
 	"strings"
 	"time"
+
+	"github.com/edsilegx/netping/pkg/consts"
 )
 
 // KMSType identifies the specific KMS or Secrets Vault provider.
@@ -134,7 +136,7 @@ func (k *KMSing) Ping(ctx context.Context) ProbeResult {
 	}
 
 	httpReq.Header.Set("Accept", "application/json, */*")
-	httpReq.Header.Set("User-Agent", "netping-kms/0.6.2")
+	httpReq.Header.Set("User-Agent", consts.DefaultUserAgent("kms"))
 
 	transport := &http.Transport{
 		Proxy:                 nil,
@@ -406,15 +408,7 @@ func (k *KMSing) parseDiagnostics(detectedType KMSType, resp *http.Response, bod
 	}
 
 	// Append TLS details if available
-	if tlsState != nil {
-		parts = append(parts, fmt.Sprintf("TLSVersion: %s", tlsVersionToString(tlsState.Version)))
-		parts = append(parts, fmt.Sprintf("CipherSuite: %s", tls.CipherSuiteName(tlsState.CipherSuite)))
-		if len(tlsState.PeerCertificates) > 0 {
-			cert := tlsState.PeerCertificates[0]
-			daysRemaining := int(time.Until(cert.NotAfter).Hours() / 24)
-			parts = append(parts, fmt.Sprintf("CertExpiry: %s (%dd remaining)", cert.NotAfter.Format("2006-01-02"), daysRemaining))
-		}
-	}
+	parts = appendTLSKVDiags(parts, tlsState)
 
 	return strings.Join(parts, " │ ")
 }

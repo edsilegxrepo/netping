@@ -80,7 +80,7 @@ func (u UDPing) Ping(ctx context.Context) ProbeResult {
 				0x00, 0x01, // Class: IN
 			}
 		} else {
-			payload = []byte("tcping UDP probe packet\x00\x00\x00\x00\x00\x00\x00\x00")
+			payload = []byte("netping UDP probe packet\x00\x00\x00\x00\x00\x00\x00\x00")
 		}
 	}
 

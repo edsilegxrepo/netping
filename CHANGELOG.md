@@ -1,5 +1,21 @@
 # Changelog
 
+## v0.6.7 - 2026-11-23
+
+- **SQLite Driver Consolidation**:
+  - Migrated `DatabasePrinter` (`internal/printers/sqlite3.go`, `sqlite3_test.go`) and `tests/integration/integration_test.go` onto `database/sql` + pure-Go `modernc.org/sqlite` (matching `export.go`), dropping `zombiezen.com/go/sqlite` from `go.mod` and `go.sum`.
+- **Modularity, Decomposition & Dead-Code Cleanup**:
+  - Split `internal/config/config.go` (`config_flags.go` for `flagOptions`, `registerFlags`, `flagsRequiringValue`, `permuteArgs`) and decomposed `internal/printers/dashboard.go` into `dashboard.go`, `dashboard_single.go`, `dashboard_multi.go`, and `dashboard_render.go`.
+  - Removed unused legacy helpers (`Config.Get*`, `PrinterConfig.Get*`, `calcMinAvgMaxRttTime`, `BuildMultiProtocolNegotiatePacket`, `ParseHostPortArgs`, and duplicate `TestParseHostPort`).
+  - Synchronized protocol count references (`60` canonical `consts.Protocol` identifiers) across Go docstrings (`consts.go`, `factory.go`, `probers.go`, `cmd/netping_test.go`) and Markdown docs (`README.md`, `ARCHITECTURE.md`, `TESTING.md`).
+- **DRY Printers, Diagnostics & Build-Injected User-Agents**:
+  - Extracted `internal/printers/summary.go` (`calcPacketLossPercent`, `buildSummaryFields`) shared across `plain.go`, `color.go`, `json.go`, `csv.go`, and `sqlite3.go`; prevented duplicate `"Statistics have been saved to:"` output in `CSVPrinter.Done()` / multi-target mode (`cmd/netping.go`); cleaned remaining `TCPing`/`TCPinging` UI and log strings while preserving `tcping_*` Prometheus metrics.
+  - Replaced `tlsVersionToString` and repeated TLS key/value blocks across `entra.go`, `kms.go`, and `winrm.go` with `appendTLSKVDiags` (`pkg/probers/probers.go`).
+  - Added `pkg/consts/version.go` (`Version`, `DefaultUserAgent`) synced with `internal/config.version` (`-ldflags` in `Makefile`), replacing hardcoded `User-Agent` strings across `entra`, `kms`, `o365`, `sso`, `storage`, `winrm`, and `http` probers; added scoped `gosec` annotations for `--tls-skip-verify` and `--tls-ca`.
+- **Web Canvas Unification, Harness Hardening & Cross-Platform UI Sign-Off**:
+  - Consolidated `drawChart()` onto shared `renderChartOnContext()` in `pkg/web/dashboard.html` (~300 lines of duplication removed) and deferred `LIVE MONITORING` until `evtSource.onopen` (with responsive `startSessionIdleChecker()` polling and `DISCONNECTED` on `evtSource.onerror`).
+  - Hardened `tests/integration/integration_test.go` with `t.TempDir()` auto-building (`ensureTestBinary`) and `exec.Command` error checks, added `Makefile` targets (`test-unit`, `test-e2e`, `test-ui`, `test-all`), and completed the Chromium Playwright E2E suite (`dashboard.spec.ts`, `auth.spec.ts`, `xss-security.spec.ts`); verified on both Windows and WSL Linux with `go vet`, strict `golangci-lint` (`0 issues`), `gosec` (`0 issues`), `govulncheck`, `go test -race -count=1 ./...`, targeted `-tags=integration` checks, and all 8 Playwright Web UI tests.
+
 ## v0.6.6 - 2026-11-22
 
 - **HTTP Client Reuse & Socket Performance**:

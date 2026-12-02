@@ -5,8 +5,10 @@ package integration
 import (
 	"bufio"
 	"context"
+	"database/sql"
 	"encoding/csv"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
@@ -30,8 +32,7 @@ import (
 	"github.com/edsilegx/netping/pkg/web"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	"zombiezen.com/go/sqlite"
-	"zombiezen.com/go/sqlite/sqlitex"
+	_ "modernc.org/sqlite"
 )
 
 // ==========================================
@@ -351,13 +352,16 @@ func TestLive_FTP_Rebex(t *testing.T) {
 const dockerHost = "cs-main-wsl001.csysinet.com"
 
 func ensureDockerDBContainers(t *testing.T) {
+	t.Helper()
 	cmdName := "docker"
 	args := []string{"start", "mysqldb", "postgresdb", "postgresqldb", "mssqldb", "oracledb", "hanadb"}
 	if runtime.GOOS == "windows" {
 		cmdName = "wsl"
 		args = append([]string{"docker"}, args...)
 	}
-	_ = exec.Command(cmdName, args...).Run()
+	if out, err := exec.Command(cmdName, args...).CombinedOutput(); err != nil {
+		t.Logf("docker start skipped or partial (%v): %s", err, strings.TrimSpace(string(out)))
+	}
 }
 
 func waitForPort(host string, port int, timeout time.Duration) bool {
@@ -1078,68 +1082,55 @@ func TestLive_MultiTarget_Outputs_AllFormats_E2E(t *testing.T) {
 		dbPrinter.Done()
 
 		// SQL Verification: Open SQLite connection and query table rows
-		conn, err := sqlite.OpenConn(dbFile, sqlite.OpenReadOnly)
+		conn, err := sql.Open("sqlite", dbFile)
 		require.NoError(t, err, "Must be able to open generated SQLite3 database")
 		defer func() { _ = conn.Close() }()
 
 		// Find user tables created in the database
 		var probeTable, statsTable string
-		err = sqlitex.Execute(conn, "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%';", &sqlitex.ExecOptions{
-			ResultFunc: func(stmt *sqlite.Stmt) error {
-				name := stmt.ColumnText(0)
-				if strings.HasSuffix(name, "_stats") {
-					statsTable = name
-				} else {
-					probeTable = name
-				}
-				return nil
-			},
-		})
+		tblRows, err := conn.Query("SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%';")
 		require.NoError(t, err)
+		for tblRows.Next() {
+			var name string
+			require.NoError(t, tblRows.Scan(&name))
+			if strings.HasSuffix(name, "_stats") {
+				statsTable = name
+			} else {
+				probeTable = name
+			}
+		}
+		require.NoError(t, tblRows.Err())
+		require.NoError(t, tblRows.Close())
 		require.NotEmpty(t, probeTable, "Probe data table must exist in SQLite database")
 		require.NotEmpty(t, statsTable, "Statistics table must exist in SQLite database")
 
 		// Query 1: SELECT count(*) on Probe Data Table
 		var probeCount int64
 		probeCountQuery := fmt.Sprintf("SELECT count(*) FROM %s;", probeTable)
-		err = sqlitex.Execute(conn, probeCountQuery, &sqlitex.ExecOptions{
-			ResultFunc: func(stmt *sqlite.Stmt) error {
-				probeCount = stmt.ColumnInt64(0)
-				return nil
-			},
-		})
-		require.NoError(t, err)
+		require.NoError(t, conn.QueryRow(probeCountQuery).Scan(&probeCount))
 		assert.Equal(t, int64(4), probeCount, "SELECT count(*) on probe table must return exactly 4 rows (2 per worker)")
 
 		// Query 2: SELECT count(*) on Statistics Table
 		var statsCount int64
 		statsCountQuery := fmt.Sprintf("SELECT count(*) FROM %s;", statsTable)
-		err = sqlitex.Execute(conn, statsCountQuery, &sqlitex.ExecOptions{
-			ResultFunc: func(stmt *sqlite.Stmt) error {
-				statsCount = stmt.ColumnInt64(0)
-				return nil
-			},
-		})
-		require.NoError(t, err)
+		require.NoError(t, conn.QueryRow(statsCountQuery).Scan(&statsCount))
 		assert.Equal(t, int64(2), statsCount, "SELECT count(*) on stats table must return exactly 2 summary rows (1 per worker)")
 
 		// Query 3: Verify Column Data Integrity in Probe Table
 		dataQuery := fmt.Sprintf("SELECT success, hostname, ip_address, port FROM %s;", probeTable)
-		err = sqlitex.Execute(conn, dataQuery, &sqlitex.ExecOptions{
-			ResultFunc: func(stmt *sqlite.Stmt) error {
-				success := stmt.ColumnText(0)
-				hostname := stmt.ColumnText(1)
-				ip := stmt.ColumnText(2)
-				port := stmt.ColumnInt64(3)
-
-				assert.Equal(t, "true", success)
-				assert.NotEmpty(t, hostname)
-				assert.NotEmpty(t, ip)
-				assert.True(t, port == 443 || port == 53)
-				return nil
-			},
-		})
+		dataRows, err := conn.Query(dataQuery)
 		require.NoError(t, err)
+		for dataRows.Next() {
+			var success, hostname, ip string
+			var port int64
+			require.NoError(t, dataRows.Scan(&success, &hostname, &ip, &port))
+			assert.Equal(t, "true", success)
+			assert.NotEmpty(t, hostname)
+			assert.NotEmpty(t, ip)
+			assert.True(t, port == 443 || port == 53)
+		}
+		require.NoError(t, dataRows.Err())
+		require.NoError(t, dataRows.Close())
 	})
 
 	// 4. JSON Formatted Output & Object Stream Decoding Test
@@ -1875,6 +1866,21 @@ func TestLive_Kerberos_UDP_E2E(t *testing.T) {
 	assert.Contains(t, res.Diagnostics, kdcRealm)
 }
 
+// ensureTestBinary builds a fresh netping binary into t.TempDir() for CLI E2E integration tests.
+func ensureTestBinary(t *testing.T) string {
+	t.Helper()
+	binName := "netping"
+	if runtime.GOOS == "windows" {
+		binName += ".exe"
+	}
+	binPath := filepath.Join(t.TempDir(), binName)
+	buildCmd := exec.Command("go", "build", "-o", binPath, "../../cmd")
+	if out, err := buildCmd.CombinedOutput(); err != nil {
+		require.NoError(t, err, "failed building test binary: %s", string(out))
+	}
+	return binPath
+}
+
 func TestLive_Kerberos_CLI_Diags_E2E(t *testing.T) {
 	ensureDockerKDCContainer(t)
 	host := getKDCHost()
@@ -1882,10 +1888,7 @@ func TestLive_Kerberos_CLI_Diags_E2E(t *testing.T) {
 		t.Skipf("Kerberos KDC on %s:88 is not accessible", host)
 	}
 
-	binPath := filepath.Join("..", "..", "bin", "netping")
-	if runtime.GOOS == "windows" {
-		binPath += ".exe"
-	}
+	binPath := ensureTestBinary(t)
 
 	cmd := exec.Command(binPath, "--host", host, "--port", "88", "--protocol", "kerberos", "--count", "2", "--diags")
 	output, err := cmd.CombinedOutput()
@@ -1960,10 +1963,7 @@ func TestLive_SSO_OAuth2_Microsoft_E2E(t *testing.T) {
 }
 
 func TestLive_SSO_CLI_Diags_E2E(t *testing.T) {
-	binPath := filepath.Join("..", "..", "bin", "netping")
-	if runtime.GOOS == "windows" {
-		binPath += ".exe"
-	}
+	binPath := ensureTestBinary(t)
 
 	cmd := exec.Command(binPath, "--host", "accounts.google.com", "--protocol", "oidc", "--count", "1", "--diags")
 	output, err := cmd.CombinedOutput()
@@ -2044,10 +2044,7 @@ func TestLive_HashiCorpVault_E2E(t *testing.T) {
 }
 
 func TestLive_Entra_CLI_Diags_E2E(t *testing.T) {
-	binPath := filepath.Join("..", "..", "bin", "netping")
-	if runtime.GOOS == "windows" {
-		binPath = filepath.Join("..", "..", "bin", "netping.exe")
-	}
+	binPath := ensureTestBinary(t)
 
 	cmd := exec.Command(binPath, "--protocol", "entra", "--count", "1", "--diags")
 	output, err := cmd.CombinedOutput()
@@ -2061,10 +2058,7 @@ func TestLive_Entra_CLI_Diags_E2E(t *testing.T) {
 }
 
 func TestLive_KMS_CLI_Diags_E2E(t *testing.T) {
-	binPath := filepath.Join("..", "..", "bin", "netping")
-	if runtime.GOOS == "windows" {
-		binPath = filepath.Join("..", "..", "bin", "netping.exe")
-	}
+	binPath := ensureTestBinary(t)
 
 	cmd := exec.Command(binPath, "--host", "kms.us-east-1.amazonaws.com", "--protocol", "kms", "--count", "1", "--diags")
 	output, err := cmd.CombinedOutput()
@@ -2078,10 +2072,7 @@ func TestLive_KMS_CLI_Diags_E2E(t *testing.T) {
 }
 
 func TestLive_WAF_CLI_Diags_E2E(t *testing.T) {
-	binPath := filepath.Join("..", "..", "bin", "netping")
-	if runtime.GOOS == "windows" {
-		binPath = filepath.Join("..", "..", "bin", "netping.exe")
-	}
+	binPath := ensureTestBinary(t)
 
 	cmd := exec.Command(binPath, "--host", "www.google.com", "--protocol", "https", "--waf", "--count", "1", "--diags")
 	output, err := cmd.CombinedOutput()
@@ -2095,10 +2086,7 @@ func TestLive_WAF_CLI_Diags_E2E(t *testing.T) {
 }
 
 func TestLive_HTTP_Method_UA_CLI_E2E(t *testing.T) {
-	binPath := filepath.Join("..", "..", "bin", "netping")
-	if runtime.GOOS == "windows" {
-		binPath = filepath.Join("..", "..", "bin", "netping.exe")
-	}
+	binPath := ensureTestBinary(t)
 
 	cmd := exec.Command(binPath, "--host", "www.google.com", "--protocol", "https", "--method", "GET", "--user-agent", "CustomE2E/1.0", "--count", "1", "--diags")
 	output, err := cmd.CombinedOutput()
@@ -2121,13 +2109,14 @@ func TestLive_MongoDB_SRV_Atlas_E2E(t *testing.T) {
 	}
 
 	// Test CLI execution with mongodb+srv URI
-	binPath := filepath.Join("..", "..", "bin", "netping")
-	if runtime.GOOS == "windows" {
-		binPath = filepath.Join("..", "..", "bin", "netping.exe")
-	}
+	binPath := ensureTestBinary(t)
 
 	cmd := exec.Command(binPath, "--uri", "mongodb+srv://gfusw-qecm300-gdwxy.gcp.mongodb.net", "--count", "1")
-	output, _ := cmd.CombinedOutput()
+	output, err := cmd.CombinedOutput()
+	if err != nil {
+		var exitErr *exec.ExitError
+		require.True(t, errors.As(err, &exitErr), "failed to execute netping binary: %v\noutput:\n%s", err, string(output))
+	}
 	out := string(output)
 	assert.Contains(t, out, "shard")
 	assert.Contains(t, out, "MONGODBS")

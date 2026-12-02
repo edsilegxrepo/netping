@@ -1,5 +1,5 @@
 // Package probers implements high-precision Layer 3 to Layer 7 network diagnostic probers,
-// protocol handshakes, and wire-level timing measurements across 49 supported protocols.
+// protocol handshakes, and wire-level timing measurements across 60 supported protocol identifiers.
 //
 // Objectives:
 //   - Execute latency and connectivity checks with nanosecond clock precision.
@@ -249,18 +249,17 @@ func (p *Prober) finalizeStatistics() {
 	p.Statistics.Finalize(time.Now())
 }
 
-// tlsVersionToString maps standard TLS uint16 versions to readable strings.
-func tlsVersionToString(v uint16) string {
-	switch v {
-	case tls.VersionTLS10:
-		return "TLS 1.0"
-	case tls.VersionTLS11:
-		return "TLS 1.1"
-	case tls.VersionTLS12:
-		return "TLS 1.2"
-	case tls.VersionTLS13:
-		return "TLS 1.3"
-	default:
-		return fmt.Sprintf("TLS 0x%04x", v)
+// appendTLSKVDiags appends TLS version, cipher suite, and certificate expiry diagnostics.
+func appendTLSKVDiags(parts []string, tlsState *tls.ConnectionState) []string {
+	if tlsState == nil {
+		return parts
 	}
+	parts = append(parts, fmt.Sprintf("TLSVersion: %s", tls.VersionName(tlsState.Version)))
+	parts = append(parts, fmt.Sprintf("CipherSuite: %s", tls.CipherSuiteName(tlsState.CipherSuite)))
+	if len(tlsState.PeerCertificates) > 0 {
+		cert := tlsState.PeerCertificates[0]
+		daysRemaining := int(time.Until(cert.NotAfter).Hours() / 24)
+		parts = append(parts, fmt.Sprintf("CertExpiry: %s (%dd remaining)", cert.NotAfter.Format("2006-01-02"), daysRemaining))
+	}
+	return parts
 }

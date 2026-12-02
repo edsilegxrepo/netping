@@ -14,7 +14,36 @@ import (
 	"net"
 	"net/netip"
 	"time"
+
+	"github.com/edsilegx/netping/pkg/consts"
 )
+
+// InterfaceError represents a failure resolving or binding a requested local network interface.
+type InterfaceError struct {
+	Source string
+	Err    error
+}
+
+// Error returns the interface failure message.
+func (e *InterfaceError) Error() string {
+	if e == nil || e.Err == nil {
+		return "network interface error"
+	}
+	return e.Err.Error()
+}
+
+// Unwrap returns the underlying error.
+func (e *InterfaceError) Unwrap() error {
+	if e == nil {
+		return nil
+	}
+	return e.Err
+}
+
+// ExitCode maps network interface failures to consts.ExitNetworkInterfaceError.
+func (e *InterfaceError) ExitCode() int {
+	return consts.ExitNetworkInterfaceError
+}
 
 // NetworkInterface represents a network interface used for connecting to the target.
 type NetworkInterface struct {
@@ -59,7 +88,7 @@ func NewNetworkInterface(
 	if interfaceAddress != nil { // we are given an IP address
 		ifaceAddrs, err := net.InterfaceAddrs()
 		if err != nil {
-			return NetworkInterface{}, fmt.Errorf("unable to get interface IP addresses")
+			return NetworkInterface{}, &InterfaceError{Source: sourceAddress, Err: fmt.Errorf("unable to get interface IP addresses: %w", err)}
 		}
 
 		for _, ifaceAddr := range ifaceAddrs {
@@ -73,17 +102,17 @@ func NewNetworkInterface(
 		}
 
 		if !found {
-			return NetworkInterface{}, fmt.Errorf("IP address %s is not assigned to any interfaces", sourceAddress)
+			return NetworkInterface{}, &InterfaceError{Source: sourceAddress, Err: fmt.Errorf("IP address %s is not assigned to any interfaces", sourceAddress)}
 		}
 	} else { // we are probably given an interface name
 		iface, err := net.InterfaceByName(sourceAddress)
 		if err != nil {
-			return NetworkInterface{}, fmt.Errorf("interface %s was not found", sourceAddress)
+			return NetworkInterface{}, &InterfaceError{Source: sourceAddress, Err: fmt.Errorf("interface %s was not found: %w", sourceAddress, err)}
 		}
 
 		netAddrs, err := iface.Addrs()
 		if err != nil {
-			return NetworkInterface{}, fmt.Errorf("unable to get IP addresses of %s", iface.Name)
+			return NetworkInterface{}, &InterfaceError{Source: sourceAddress, Err: fmt.Errorf("unable to get IP addresses of %s: %w", iface.Name, err)}
 		}
 
 		for _, netAddr := range netAddrs {
@@ -115,7 +144,7 @@ func NewNetworkInterface(
 		}
 
 		if interfaceAddress == nil {
-			return NetworkInterface{}, fmt.Errorf("unable to find an IP address associated with %s", iface.Name)
+			return NetworkInterface{}, &InterfaceError{Source: sourceAddress, Err: fmt.Errorf("unable to find an IP address associated with %s", iface.Name)}
 		}
 	}
 

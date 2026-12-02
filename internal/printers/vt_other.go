@@ -2,8 +2,14 @@
 
 package printers
 
-// EnableVirtualTerminalProcessing on non-Windows platforms always returns true
-// as POSIX terminals support ANSI escape sequences natively.
+import (
+	"os"
+
+	"golang.org/x/term"
+)
+
+// EnableVirtualTerminalProcessing reports whether standard output is attached to an
+// interactive terminal supporting ANSI escape sequences (false when piped or redirected).
 func EnableVirtualTerminalProcessing() bool {
-	return true
+	return term.IsTerminal(int(os.Stdout.Fd()))
 }

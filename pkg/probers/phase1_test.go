@@ -13,10 +13,8 @@ import (
 	"net/http/httptest"
 	"net/http/httptrace"
 	"net/netip"
-	"os"
 	"strconv"
 	"sync"
-	"syscall"
 	"testing"
 	"time"
 
@@ -214,9 +212,13 @@ func TestTraceroute_Helpers(t *testing.T) {
 	assert.True(t, parseTracerouteICMPReply(buf6, true, 8443))
 	assert.False(t, parseTracerouteICMPReply(buf6, true, 443))
 
-	// Error classification: ECONNREFUSED => reached=true, deadline => timedOut=true, unreachable => false,false
-	refused := &os.SyscallError{Syscall: "connect", Err: syscall.Errno(111)}
-	reached, timedOut := classifyTracerouteDialError(refused)
+	// Error classification: real ECONNREFUSED => reached=true, deadline => timedOut=true, unreachable => false,false
+	refusedLn, lnErr := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, lnErr)
+	closedAddr := refusedLn.Addr().String()
+	_ = refusedLn.Close()
+	_, dialErr := (&net.Dialer{Timeout: 500 * time.Millisecond}).Dial("tcp", closedAddr)
+	reached, timedOut := classifyTracerouteDialError(dialErr)
 	assert.True(t, reached)
 	assert.False(t, timedOut)
 

@@ -73,9 +73,7 @@ func (t Tcping) Ping(ctx context.Context) ProbeResult {
 		}
 	}
 
-	if tcpConn, ok := conn.(*net.TCPConn); ok && t.fastClose {
-		_ = tcpConn.SetLinger(0)
-	}
+	tuneTCPSocket(conn, t.fastClose)
 
 	defer func() { _ = conn.Close() }()
 

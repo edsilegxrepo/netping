@@ -10,6 +10,9 @@ import (
 	"strings"
 	"sync/atomic"
 	"time"
+
+	"github.com/edsilegx/netping/pkg/consts"
+	"github.com/edsilegx/netping/pkg/utils"
 )
 
 var icmpSeq uint32
@@ -98,9 +101,13 @@ func (i ICMPing) Ping(ctx context.Context) ProbeResult {
 
 	pc, unprivileged, err := openICMPSocket(i.useIPv6)
 	if err != nil {
+		sockErr := fmt.Errorf("icmp socket open failed: %w", err)
+		if utils.IsPermissionError(err) {
+			sockErr = consts.WithExitCode(consts.ExitPermissionError, sockErr)
+		}
 		return ProbeResult{
 			RTT: time.Since(start),
-			Err: fmt.Errorf("icmp socket open failed: %w", err),
+			Err: sockErr,
 		}
 	}
 	defer func() { _ = pc.Close() }()

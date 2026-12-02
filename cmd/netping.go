@@ -163,14 +163,14 @@ func configureAndStartWebServer(
 	switch {
 	case envToken != "":
 		if err := webServer.EnableAuthWithToken(envToken); err != nil {
-			return rt, fmt.Errorf("invalid NETPING_WEB_AUTH_TOKEN: %w", err)
+			return rt, consts.WithExitCode(consts.ExitAuthError, fmt.Errorf("invalid NETPING_WEB_AUTH_TOKEN: %w", err))
 		}
 		rt.authMode = "Token Required (NETPING_WEB_AUTH_TOKEN)"
 	case cfg.WebAuthToken:
 		if cfg.PersistentToken {
 			if existing, err := auth.ReadSecureTokenFile(cfg.WebAuthTokenFile); err == nil && existing != "" {
 				if err := webServer.EnableAuthWithToken(existing); err != nil {
-					return rt, fmt.Errorf("invalid persistent token in %q: %w", cfg.WebAuthTokenFile, err)
+					return rt, consts.WithExitCode(consts.ExitAuthError, fmt.Errorf("invalid persistent token in %q: %w", cfg.WebAuthTokenFile, err))
 				}
 				tokenPath := cfg.WebAuthTokenFile
 				if tokenPath == "" {
@@ -183,11 +183,15 @@ func configureAndStartWebServer(
 		}
 		token, err := webServer.EnableAuth()
 		if err != nil {
-			return rt, fmt.Errorf("failed generating web auth token: %w", err)
+			return rt, consts.WithExitCode(consts.ExitAuthError, fmt.Errorf("failed generating web auth token: %w", err))
 		}
 		writtenPath, err := auth.WriteSecureTokenFile(cfg.WebAuthTokenFile, token)
 		if err != nil {
-			return rt, fmt.Errorf("failed writing secure web auth token file: %w", err)
+			wrapped := fmt.Errorf("failed writing secure web auth token file: %w", err)
+			if utils.IsPermissionError(err) {
+				return rt, consts.WithExitCode(consts.ExitPermissionError, wrapped)
+			}
+			return rt, consts.WithExitCode(consts.ExitAuthError, wrapped)
 		}
 		rt.tokenPath = writtenPath
 		if cfg.PersistentToken {
@@ -205,6 +209,48 @@ func configureAndStartWebServer(
 		return rt, err
 	}
 	return rt, nil
+}
+
+func exitCodeFromError(err error, fallback int) int {
+	if err == nil {
+		return consts.ExitSuccess
+	}
+	if code := consts.ExitCodeForError(err, -1); code >= 0 {
+		return code
+	}
+	if utils.IsPermissionError(err) {
+		return consts.ExitPermissionError
+	}
+	return fallback
+}
+
+func checkInitialDNSError(cfg config.Config) error {
+	if len(cfg.TargetConfigs) == 0 {
+		return nil
+	}
+	if !cfg.TracerouteMode && (cfg.ExplicitRetryResolve || cfg.ResolveEveryProbe) {
+		return nil
+	}
+	var firstErr error
+	for _, t := range cfg.TargetConfigs {
+		if t.TargetIsIP || t.IP.IsValid() {
+			return nil
+		}
+		if t.ResolveErr != nil && firstErr == nil {
+			firstErr = t.ResolveErr
+		}
+	}
+	return firstErr
+}
+
+func flushAndCheckPrinterErr(p printers.Printer) error {
+	if c, ok := p.(interface{ Done() }); ok {
+		c.Done()
+	}
+	if e, ok := p.(interface{ Err() error }); ok {
+		return e.Err()
+	}
+	return nil
 }
 
 func main() {
@@ -233,7 +279,7 @@ func run() int {
 		webRT, err := configureAndStartWebServer(probeCtx, cfg, webAddr, nil, broadcaster, nil)
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "Error starting trigger listener: %v\n", err)
-			return consts.ExitGeneralError
+			return exitCodeFromError(err, consts.ExitGeneralError)
 		}
 		defer webRT.cleanup()
 
@@ -266,8 +312,8 @@ func run() int {
 
 	printer, err := printers.NewPrinter(cfg.PrinterConfig)
 	if err != nil {
-		fmt.Printf("Failed to create printer: %s\n", err)
-		return consts.ExitStorageError
+		fmt.Fprintln(os.Stderr, "Failed to create printer:", err)
+		return exitCodeFromError(err, consts.ExitStorageError)
 	}
 	defer func() {
 		if c, ok := printer.(interface{ Done() }); ok {
@@ -275,17 +321,24 @@ func run() int {
 		}
 	}()
 
+	if dnsErr := checkInitialDNSError(cfg); dnsErr != nil {
+		fmt.Fprintf(os.Stderr, "Failed to resolve target hostname: %v\n", dnsErr)
+		return exitCodeFromError(dnsErr, consts.ExitDNSResolutionFailed)
+	}
+
 	probeCtx, cancel := app.SetupSignalHandler(context.Background())
 	defer cancel()
 
 	// Mode 2: Layer-4 Hop-by-Hop Traceroute Discovery (--traceroute)
 	if cfg.TracerouteMode {
+		var traceErr error
+		reachedAny := false
 		for i, tCfg := range cfg.TargetConfigs {
 			if i > 0 {
 				fmt.Println()
 			}
 			fmt.Printf("traceroute to %s:%d (%s), 30 hops max, %s probe\n", tCfg.Host, tCfg.Port, tCfg.IP, tCfg.Protocol)
-			_, err := probers.RunTraceroute(probeCtx, probers.TracerouteOptions{
+			hops, err := probers.RunTraceroute(probeCtx, probers.TracerouteOptions{
 				Target:   tCfg.Host,
 				IP:       tCfg.IP,
 				Port:     tCfg.Port,
@@ -294,6 +347,9 @@ func run() int {
 				Probes:   3,
 				Timeout:  cfg.Timeout,
 			}, func(hop probers.TraceHop) {
+				if hop.Reached {
+					reachedAny = true
+				}
 				if hop.Timeout && len(hop.RTTs) == 0 {
 					fmt.Printf("%2d  * * *\n", hop.Hop)
 				} else {
@@ -311,12 +367,26 @@ func run() int {
 					fmt.Printf("%2d  %-35s%s\n", hop.Hop, addrStr, rttStr)
 				}
 			})
+			for _, hop := range hops {
+				if hop.Reached {
+					reachedAny = true
+				}
+			}
 			if err != nil && !errors.Is(err, context.Canceled) {
-				fmt.Printf("traceroute error: %v\n", err)
+				fmt.Fprintf(os.Stderr, "traceroute error: %v\n", err)
+				if traceErr == nil {
+					traceErr = err
+				}
 			}
 		}
 		if probeCtx.Err() == context.Canceled {
 			return consts.ExitInterrupted
+		}
+		if traceErr != nil {
+			return exitCodeFromError(traceErr, consts.ExitGeneralError)
+		}
+		if !reachedAny {
+			return consts.ExitTargetUnreachable
 		}
 		return consts.ExitSuccess
 	}
@@ -386,7 +456,7 @@ func run() int {
 			webRT, err := configureAndStartWebServer(probeCtx, cfg, webAddr, nil, broadcaster, fleetSupplier)
 			if err != nil {
 				fmt.Fprintf(os.Stderr, "Error starting web server: %v\n", err)
-				return consts.ExitGeneralError
+				return exitCodeFromError(err, consts.ExitGeneralError)
 			}
 			defer webRT.cleanup()
 			if webRT.tokenPath != "" {
@@ -527,17 +597,35 @@ func run() int {
 			}
 		}
 
+		if pErr := flushAndCheckPrinterErr(printer); pErr != nil {
+			fmt.Fprintf(os.Stderr, "Storage flush error: %v\n", pErr)
+			return exitCodeFromError(pErr, consts.ExitStorageError)
+		}
+
 		if probeCtx.Err() == context.Canceled {
 			return consts.ExitInterrupted
 		}
 		var totalSucc, totalFail uint
+		allDNSFailed := true
+		allPermDenied := true
 		for _, w := range workers {
-			w.Stats.Mu.RLock()
-			totalSucc += w.Stats.TotalSuccessfulProbes
-			totalFail += w.Stats.TotalUnsuccessfulProbes
-			w.Stats.Mu.RUnlock()
+			v := w.Stats.View()
+			totalSucc += v.TotalSuccessfulProbes
+			totalFail += v.TotalUnsuccessfulProbes
+			if v.LastFailureReason != "DNS Resolution Failed" {
+				allDNSFailed = false
+			}
+			if v.LastFailureReason != "Permission Denied" {
+				allPermDenied = false
+			}
 		}
 		if totalSucc == 0 && totalFail > 0 {
+			if allPermDenied {
+				return consts.ExitPermissionError
+			}
+			if allDNSFailed {
+				return consts.ExitDNSResolutionFailed
+			}
 			return consts.ExitTargetUnreachable
 		} else if totalFail > 0 {
 			return consts.ExitPartialPacketLoss
@@ -585,7 +673,7 @@ func run() int {
 		webRT, err := configureAndStartWebServer(probeCtx, cfg, webAddr, stat, broadcaster, nil)
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "Error starting web server: %v\n", err)
-			return consts.ExitGeneralError
+			return exitCodeFromError(err, consts.ExitGeneralError)
 		}
 		defer webRT.cleanup()
 		if webRT.tokenPath != "" {
@@ -673,12 +761,24 @@ func run() int {
 	} else {
 		printers.PrintStats(printer, resStats)
 	}
+	if pErr := flushAndCheckPrinterErr(printer); pErr != nil {
+		fmt.Fprintf(os.Stderr, "Storage flush error: %v\n", pErr)
+		return exitCodeFromError(pErr, consts.ExitStorageError)
+	}
 
+	snap := resStats.View()
 	if probeCtx.Err() == context.Canceled {
 		return consts.ExitInterrupted
-	} else if resStats.TotalSuccessfulProbes == 0 && resStats.TotalUnsuccessfulProbes > 0 {
-		return consts.ExitTargetUnreachable
-	} else if resStats.TotalUnsuccessfulProbes > 0 {
+	} else if snap.TotalSuccessfulProbes == 0 && snap.TotalUnsuccessfulProbes > 0 {
+		switch snap.LastFailureReason {
+		case "Permission Denied":
+			return consts.ExitPermissionError
+		case "DNS Resolution Failed":
+			return consts.ExitDNSResolutionFailed
+		default:
+			return consts.ExitTargetUnreachable
+		}
+	} else if snap.TotalUnsuccessfulProbes > 0 {
 		return consts.ExitPartialPacketLoss
 	}
 	return consts.ExitSuccess

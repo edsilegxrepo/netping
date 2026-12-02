@@ -1,0 +1,59 @@
+//go:build unix
+
+package main
+
+import (
+	"context"
+	"errors"
+	"net"
+	"os"
+	"os/exec"
+	"strconv"
+	"syscall"
+	"testing"
+	"time"
+
+	"github.com/edsilegx/netping/pkg/consts"
+	"github.com/edsilegx/netping/pkg/utils"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+)
+
+func TestCLI_SIGINT_ExitInterrupted_Unix(t *testing.T) {
+	binPath := buildTestCLI(t)
+	ln, port := startTestTCPTarget(t)
+	defer func() { _ = ln.Close() }()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	cmd := exec.CommandContext(ctx, binPath, "--host", "127.0.0.1", "--port", strconv.Itoa(int(port)), "--count", "100", "--interval", "0.2", "--no-color")
+	require.NoError(t, cmd.Start())
+
+	time.Sleep(250 * time.Millisecond)
+	require.NoError(t, cmd.Process.Signal(syscall.SIGINT))
+
+	err := cmd.Wait()
+	var exitErr *exec.ExitError
+	require.True(t, errors.As(err, &exitErr), "expected ExitError after SIGINT, got %v", err)
+	assert.Equal(t, consts.ExitInterrupted, exitErr.ExitCode())
+}
+
+func TestCLI_ExitPermissionError_Unix(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("running as root; privileged bind succeeds without EACCES")
+	}
+	// Pre-check that binding 127.0.0.1:80 yields an OS permission error on this kernel/user
+	ln, err := net.Listen("tcp", "127.0.0.1:80")
+	if err == nil {
+		_ = ln.Close()
+		t.Skip("unprivileged low-port bind permitted (net.ipv4.ip_unprivileged_port_start <= 80)")
+	}
+	if !utils.IsPermissionError(err) {
+		t.Skipf("port 80 bind failed with non-permission error (%v); skipping", err)
+	}
+
+	binPath := buildTestCLI(t)
+	code9, out9 := runCLIExitCode(t, binPath, "--trigger-mode", "--listen", "127.0.0.1:80")
+	assert.Equal(t, consts.ExitPermissionError, code9, "expected ExitPermissionError: %s", out9)
+}

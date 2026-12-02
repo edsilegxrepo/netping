@@ -89,5 +89,7 @@ const (
 	ExitTargetUnreachable     = 5   // 100% packet loss (target did not respond to any probe)
 	ExitPartialPacketLoss     = 6   // Completed with partial packet loss (>0% and <100%)
 	ExitStorageError          = 7   // Failed to open, write, or flush CSV or SQLite database
+	ExitAuthError             = 8   // Authentication or TLS configuration/guardrail failure
+	ExitPermissionError       = 9   // Insufficient privileges for socket or local resource bind
 	ExitInterrupted           = 130 // Terminated by user via SIGINT (Ctrl+C) / SIGTERM
 )

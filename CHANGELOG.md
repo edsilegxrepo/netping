@@ -1,5 +1,19 @@
 # Changelog
 
+## v0.6.6 - 2026-11-22
+
+- **HTTP Client Reuse & Socket Performance**:
+  - Reused persistent per-prober `http.Transport` and `http.Client` instances across `Ping()` invocations in `SSOing` and `WinRMing`, eliminating per-probe transport allocation overhead while preserving fresh latency telemetry.
+  - Standardized platform socket tuning and hop-limit helpers (`sockopt_linux.go` with `TCP_QUICKACK`, `sockopt_unix.go`, `sockopt_windows.go`) across TCP/TLS and traceroute probers, replacing `ttl_posix.go` and `ttl_windows.go`.
+- **Cross-Platform Error Mapping & POSIX Terminal Detection**:
+  - Replaced hardcoded OS `errno` numbers in `ClassifyError` (`pkg/utils`) and `traceroute.go` with OS-native constants via `errors_unix.go` (`golang.org/x/sys/unix`) and `errors_windows.go` (`golang.org/x/sys/windows`), evaluated before generic `net.Error.Timeout()` checks so Unix `ETIMEDOUT` and Windows `WSAETIMEDOUT` match consistently, alongside `IsConnectionRefused` and `IsPermissionError` (including `os.ErrPermission`).
+  - Updated `vt_other.go` to check `term.IsTerminal(int(os.Stdout.Fd()))` so piped or redirected POSIX stdout cleanly suppresses ANSI color escape sequences.
+- **Typed Domain Errors & Granular Diagnostic Exit Codes**:
+  - Introduced `ExitCoder`, `CodedError`, `WithExitCode`, `ExitCodeForError`, `ExitAuthError (8)`, and `ExitPermissionError (9)` in `pkg/consts`.
+  - Wired typed domain errors across DNS (`ResolutionError` -> `3`), NIC (`InterfaceError` -> `4`), CSV/SQLite storage printers (`Err()` / `ExitStorageError` -> `7`), auth/TLS/guardrail validation (`ExitAuthError` -> `8`), local socket/bind permission failures (`ExitPermissionError` -> `9`), and non-zero `--traceroute` failure/unreachable exit handling (`1`/`3`/`5`/`9`/`130`) in `cmd/netping.go`.
+- **Phase 2 Testing & Cross-Platform Verification**:
+  - Added unit tests for `ExitCoder` wrappers, platform `errno` classification (`errors_unix_test.go`, `errors_windows_test.go`), `SSOing`/`WinRMing` client reuse, socket tuning (`phase2_test.go`), and full CLI subprocess E2E coverage (`TestCLI_ExitCodes_And_NonTTY_E2E`, `TestCLI_SIGINT_ExitInterrupted_Unix`, `TestCLI_ExitPermissionError_Unix`) covering exit codes (`0–9`, `130`), piped ANSI suppression, and non-zero `--traceroute`; verified on Windows and WSL Linux with `go vet`, strict `golangci-lint` (`0 issues`), `go test -race -count=1 ./...`, and integration tests.
+
 ## v0.6.5 - 2026-11-21
 
 - **Concurrency, Data Race Elimination & Lock-Free Snapshots**:

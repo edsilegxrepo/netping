@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/edsilegx/netping/pkg/consts"
+	"github.com/edsilegx/netping/pkg/utils"
 )
 
 type TraceHop struct {
@@ -128,15 +129,12 @@ func classifyTracerouteDialError(err error) (reached bool, timedOut bool) {
 	if os.IsTimeout(err) || errors.Is(err, context.DeadlineExceeded) {
 		return false, true
 	}
+	if utils.IsConnectionRefused(err) {
+		return true, false
+	}
 	var sysErr *os.SyscallError
 	if errors.As(err, &sysErr) {
-		var errno syscall.Errno
-		if errors.As(sysErr.Err, &errno) {
-			if errno == 111 || errno == 10061 { // ECONNREFUSED / WSAECONNREFUSED
-				return true, false
-			}
-			return false, false
-		}
+		return false, false
 	}
 	lower := strings.ToLower(err.Error())
 	if strings.Contains(lower, "refused") {

@@ -43,14 +43,16 @@ type WinRMOptions struct {
 
 // WinRMing implements probers.Pinger for Windows Remote Management (WS-Management).
 type WinRMing struct {
-	hostname  string
-	ip        netip.Addr
-	port      uint16
-	useTLS    bool
-	uri       string
-	timeout   time.Duration
-	tlsConfig *tls.Config
-	dialer    *net.Dialer
+	hostname   string
+	ip         netip.Addr
+	port       uint16
+	useTLS     bool
+	uri        string
+	timeout    time.Duration
+	tlsConfig  *tls.Config
+	dialer     *net.Dialer
+	transport  *http.Transport
+	httpClient *http.Client
 }
 
 // WSManIdentifyResponse captures the XML schema for WS-Management identify responses.
@@ -84,7 +86,7 @@ func NewWinRMing(opts WinRMOptions) *WinRMing {
 		}
 	}
 
-	return &WinRMing{
+	w := &WinRMing{
 		hostname:  opts.Hostname,
 		ip:        opts.IP,
 		port:      port,
@@ -94,6 +96,30 @@ func NewWinRMing(opts WinRMOptions) *WinRMing {
 		tlsConfig: tlsConfig,
 		dialer:    dialer,
 	}
+	w.transport = &http.Transport{
+		Proxy:                 nil,
+		DisableKeepAlives:     true,
+		ForceAttemptHTTP2:     true,
+		TLSClientConfig:       w.tlsConfig.Clone(),
+		ResponseHeaderTimeout: w.timeout,
+		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+			dialAddr := addr
+			if w.ip.IsValid() {
+				dialAddr = net.JoinHostPort(w.ip.String(), fmt.Sprintf("%d", w.port))
+			}
+			return w.dialer.DialContext(ctx, network, dialAddr)
+		},
+	}
+	w.httpClient = &http.Client{
+		Transport: w.transport,
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			if len(via) >= 3 {
+				return fmt.Errorf("stopped after 3 redirects")
+			}
+			return nil
+		},
+	}
+	return w
 }
 
 // Ping executes the WinRM WS-Management diagnostic probe.
@@ -119,31 +145,7 @@ func (w *WinRMing) Ping(ctx context.Context) ProbeResult {
 	httpReq.Header.Set("Content-Type", "application/soap+xml;charset=UTF-8")
 	httpReq.Header.Set("User-Agent", "netping-winrm/0.6.2")
 
-	transport := &http.Transport{
-		Proxy:                 nil,
-		TLSClientConfig:       w.tlsConfig.Clone(),
-		ResponseHeaderTimeout: w.timeout,
-		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
-			dialAddr := addr
-			if w.ip.IsValid() {
-				dialAddr = net.JoinHostPort(w.ip.String(), fmt.Sprintf("%d", w.port))
-			}
-			return w.dialer.DialContext(ctx, network, dialAddr)
-		},
-	}
-	defer transport.CloseIdleConnections()
-
-	client := &http.Client{
-		Transport: transport,
-		CheckRedirect: func(req *http.Request, via []*http.Request) error {
-			if len(via) >= 3 {
-				return fmt.Errorf("stopped after 3 redirects")
-			}
-			return nil
-		},
-	}
-
-	resp, err := client.Do(httpReq)
+	resp, err := w.httpClient.Do(httpReq)
 	rtt := time.Since(start)
 	snap := tc.Snapshot()
 

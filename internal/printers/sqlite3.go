@@ -9,6 +9,7 @@ import (
 	"time"
 	"unicode"
 
+	"github.com/edsilegx/netping/pkg/consts"
 	"github.com/edsilegx/netping/pkg/stats"
 	"github.com/edsilegx/netping/pkg/utils"
 	"zombiezen.com/go/sqlite"
@@ -221,10 +222,24 @@ func (d *statsData) toArgs() []interface{} {
 // DatabasePrinter represents a SQLite database connection for storing TCPing results.
 type DatabasePrinter struct {
 	mu             sync.Mutex
+	lastErr        error
 	Conn           *sqlite.Conn
 	probeTableName string
 	statsTableName string
 	FilePath       string
+}
+
+// Err returns the first storage write or close error encountered, if any.
+func (p *DatabasePrinter) Err() error {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return consts.WithExitCode(consts.ExitStorageError, p.lastErr)
+}
+
+func (p *DatabasePrinter) recordErrLocked(err error) {
+	if err != nil && p.lastErr == nil {
+		p.lastErr = err
+	}
 }
 
 // NewDatabasePrinter initializes a new sqlite3 Database instance, creates the data table, and returns a pointer to it.
@@ -309,7 +324,7 @@ func (p *DatabasePrinter) Done() {
 	defer p.mu.Unlock()
 
 	if p.Conn != nil {
-		_ = p.Conn.Close()
+		p.recordErrLocked(p.Conn.Close())
 		p.Conn = nil
 	}
 }
@@ -516,6 +531,9 @@ func (p *DatabasePrinter) PrintStatistics(s *stats.Statistics) {
 		fmt.Sprintf(statsTableInsertSchema, p.statsTableName),
 		&sqlitex.ExecOptions{Args: data.toArgs()},
 	); err != nil {
+		p.mu.Lock()
+		p.recordErrLocked(err)
+		p.mu.Unlock()
 		p.PrintError("Failed writing statistics to database: %s", err)
 	}
 

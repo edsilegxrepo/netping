@@ -37,7 +37,9 @@ import (
 
 	"github.com/edsilegx/netping/internal/printers"
 	"github.com/edsilegx/netping/pkg/auth"
+	"github.com/edsilegx/netping/pkg/consts"
 	"github.com/edsilegx/netping/pkg/stats"
+	"github.com/edsilegx/netping/pkg/utils"
 )
 
 //go:embed dashboard.html
@@ -237,7 +239,7 @@ func (s *Server) EnableAuth() (string, error) {
 func (s *Server) EnableAuthWithToken(token string) error {
 	trimmed := strings.TrimSpace(token)
 	if len(trimmed) < auth.MinAuthTokenLength {
-		return fmt.Errorf("auth token must be at least %d characters", auth.MinAuthTokenLength)
+		return consts.WithExitCode(consts.ExitAuthError, fmt.Errorf("auth token must be at least %d characters", auth.MinAuthTokenLength))
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -332,7 +334,7 @@ func (s *Server) Start(ctx context.Context) error {
 	if s.dynamicExecutor != nil && s.authToken == "" && !s.allowInsecureTrigger && !isLoopbackIPString(s.addr) {
 		addr := s.addr
 		s.mu.Unlock()
-		return fmt.Errorf("refusing to bind unauthenticated trigger API on non-loopback address %s without --web-auth-token or --allow-insecure-trigger", addr)
+		return consts.WithExitCode(consts.ExitAuthError, fmt.Errorf("refusing to bind unauthenticated trigger API on non-loopback address %s without --web-auth-token or --allow-insecure-trigger", addr))
 	}
 
 	// Enforce ctop transport invariant: authenticated servers without TLS only bind loopback.
@@ -349,7 +351,11 @@ func (s *Server) Start(ctx context.Context) error {
 	ln, err := net.Listen("tcp", s.addr)
 	if err != nil {
 		s.mu.Unlock()
-		return fmt.Errorf("failed to bind web dashboard to %s: %w", s.addr, err)
+		bindErr := fmt.Errorf("failed to bind web dashboard to %s: %w", s.addr, err)
+		if utils.IsPermissionError(err) {
+			return consts.WithExitCode(consts.ExitPermissionError, bindErr)
+		}
+		return bindErr
 	}
 	s.addr = ln.Addr().String()
 	s.httpServer.Addr = s.addr

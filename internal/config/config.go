@@ -152,6 +152,7 @@ type TargetConfig struct {
 	ServiceName             string
 	URI                     string
 	ShouldRetryResolve      bool
+	ResolveErr              error
 	RetryResolveAfterNFails uint
 	HTTPMethod              string
 	UserAgent               string
@@ -180,6 +181,7 @@ type Config struct {
 	RetryHostnameLookupAfter   uint // Number of failed requests before retrying to resolve the hostname.
 	TargetIsIP                 bool // Flag indicating whether the destination is an IP address (not a hostname).
 	ShouldRetryResolve         bool
+	ExplicitRetryResolve       bool
 	ShowFailuresOnly           bool
 	Resolver                   *dns.Resolver
 	SendData                   string
@@ -507,7 +509,7 @@ func ProcessUserInput() Config {
 	cfg, err := parseConfigFromParsed(flag.CommandLine, opts)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, err)
-		os.Exit(consts.ExitUsageError)
+		os.Exit(consts.ExitCodeForError(err, consts.ExitUsageError))
 	}
 	return *cfg
 }
@@ -536,7 +538,7 @@ func parseConfigFromParsed(fs *flag.FlagSet, opts flagOptions) (*Config, error) 
 		return nil, fmt.Errorf("--token-file requires --web-auth-token")
 	}
 	if (*opts.webTLSCert != "" && *opts.webTLSKey == "") || (*opts.webTLSCert == "" && *opts.webTLSKey != "") {
-		return nil, fmt.Errorf("--web-tls-cert and --web-tls-key must both be specified")
+		return nil, consts.WithExitCode(consts.ExitAuthError, fmt.Errorf("--web-tls-cert and --web-tls-key must both be specified"))
 	}
 
 	var probeTLSConfig *tls.Config
@@ -544,14 +546,14 @@ func parseConfigFromParsed(fs *flag.FlagSet, opts flagOptions) (*Config, error) 
 	if tlsCAFile != "" {
 		caPEM, err := os.ReadFile(tlsCAFile)
 		if err != nil {
-			return nil, fmt.Errorf("failed to read --tls-ca file %q: %w", tlsCAFile, err)
+			return nil, consts.WithExitCode(consts.ExitAuthError, fmt.Errorf("failed to read --tls-ca file %q: %w", tlsCAFile, err))
 		}
 		pool, err := x509.SystemCertPool()
 		if err != nil || pool == nil {
 			pool = x509.NewCertPool()
 		}
 		if !pool.AppendCertsFromPEM(caPEM) {
-			return nil, fmt.Errorf("failed to parse any PEM certificates from --tls-ca file %q", tlsCAFile)
+			return nil, consts.WithExitCode(consts.ExitAuthError, fmt.Errorf("failed to parse any PEM certificates from --tls-ca file %q", tlsCAFile))
 		}
 		probeTLSConfig = &tls.Config{
 			RootCAs:    pool,
@@ -619,7 +621,7 @@ func parseConfigFromParsed(fs *flag.FlagSet, opts flagOptions) (*Config, error) 
 
 	for _, tDef := range targetPool {
 		var targetIsAlreadyIP bool
-		resolvedIP, _ := resolver.ResolveHostname(tDef.Host)
+		resolvedIP, resolveErr := resolver.ResolveHostname(tDef.Host)
 		if resolvedIP.IsValid() && resolvedIP.String() == tDef.Host {
 			targetIsAlreadyIP = true
 		}
@@ -638,6 +640,7 @@ func parseConfigFromParsed(fs *flag.FlagSet, opts flagOptions) (*Config, error) 
 			ServiceName:             tDef.ServiceName,
 			URI:                     tDef.URI,
 			ShouldRetryResolve:      shouldRetryResolve,
+			ResolveErr:              resolveErr,
 			RetryResolveAfterNFails: *opts.retryHostnameResolveAfterNFailures,
 			HTTPMethod:              method,
 			UserAgent:               ua,
@@ -782,6 +785,7 @@ func parseConfigFromParsed(fs *flag.FlagSet, opts flagOptions) (*Config, error) 
 		RetryHostnameLookupAfter:   *opts.retryHostnameResolveAfterNFailures,
 		TargetIsIP:                 primaryTarget.TargetIsIP,
 		ShouldRetryResolve:         primaryTarget.ShouldRetryResolve,
+		ExplicitRetryResolve:       *opts.retryHostnameResolveAfterNFailures > 0,
 		ShowFailuresOnly:           *opts.showFailuresOnly,
 		Resolver:                   resolver,
 		SendData:                   *opts.sendData,

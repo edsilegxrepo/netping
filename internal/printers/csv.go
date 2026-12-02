@@ -11,6 +11,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/edsilegx/netping/pkg/consts"
 	"github.com/edsilegx/netping/pkg/stats"
 	"github.com/edsilegx/netping/pkg/utils"
 )
@@ -35,10 +36,24 @@ const (
 type CSVPrinter struct {
 	mu            sync.Mutex
 	headerWritten bool
+	lastErr       error
 	ProbeWriter   *csv.Writer
 	StatsWriter   *csv.Writer
 	ProbeFile     *os.File
 	StatsFile     *os.File
+}
+
+// Err returns the first storage write, flush, or close error encountered, if any.
+func (p *CSVPrinter) Err() error {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return consts.WithExitCode(consts.ExitStorageError, p.lastErr)
+}
+
+func (p *CSVPrinter) recordErrLocked(err error) {
+	if err != nil && p.lastErr == nil {
+		p.lastErr = err
+	}
 }
 
 // NewCSVPrinter initializes a CSVPrinter instance with the given filename and settings.
@@ -130,19 +145,21 @@ func (p *CSVPrinter) Done() {
 
 	if p.ProbeWriter != nil {
 		p.ProbeWriter.Flush()
+		p.recordErrLocked(p.ProbeWriter.Error())
 	}
 
 	if p.ProbeFile != nil {
-		_ = p.ProbeFile.Close()
+		p.recordErrLocked(p.ProbeFile.Close())
 		p.ProbeFile = nil
 	}
 
 	if p.StatsWriter != nil {
 		p.StatsWriter.Flush()
+		p.recordErrLocked(p.StatsWriter.Error())
 	}
 
 	if p.StatsFile != nil {
-		_ = p.StatsFile.Close()
+		p.recordErrLocked(p.StatsFile.Close())
 		p.StatsFile = nil
 	}
 }
@@ -418,6 +435,7 @@ func (p *CSVPrinter) PrintStatistics(s *stats.Statistics) {
 			safeRecord[i] = utils.SanitizeCSVField(cell)
 		}
 		if err := p.StatsWriter.Write(safeRecord); err != nil {
+			p.recordErrLocked(err)
 			p.PrintError("Failed to write statistics record: %v", err)
 			return
 		}

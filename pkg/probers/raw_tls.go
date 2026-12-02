@@ -79,9 +79,7 @@ func (t *TLSing) Ping(ctx context.Context) ProbeResult {
 	}
 	defer func() { _ = tcpConn.Close() }()
 
-	if realTCP, ok := tcpConn.(*net.TCPConn); ok && t.fastClose {
-		_ = realTCP.SetLinger(0)
-	}
+	tuneTCPSocket(tcpConn, t.fastClose)
 
 	_ = tcpConn.SetDeadline(time.Now().Add(t.timeout))
 

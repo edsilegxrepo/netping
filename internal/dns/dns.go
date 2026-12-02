@@ -26,8 +26,36 @@ import (
 	"sync"
 	"time"
 
+	"github.com/edsilegx/netping/pkg/consts"
 	"github.com/edsilegx/netping/pkg/stats"
 )
+
+// ResolutionError identifies a failure resolving a target hostname or selecting a matching IP family.
+type ResolutionError struct {
+	Host string
+	Err  error
+}
+
+// Error returns the human-readable resolution error message.
+func (e *ResolutionError) Error() string {
+	if e == nil || e.Err == nil {
+		return "dns resolution failed"
+	}
+	return e.Err.Error()
+}
+
+// Unwrap exposes the underlying lookup or IP-family selection error.
+func (e *ResolutionError) Unwrap() error {
+	if e == nil {
+		return nil
+	}
+	return e.Err
+}
+
+// ExitCode maps DNS resolution failures to consts.ExitDNSResolutionFailed.
+func (e *ResolutionError) ExitCode() int {
+	return consts.ExitDNSResolutionFailed
+}
 
 const (
 	DefaultTimeout = 2 * time.Second
@@ -212,10 +240,14 @@ func (r *Resolver) ResolveHostname(hostname string) (netip.Addr, error) {
 
 	ipAddrs, err := r.Resolver.LookupNetIP(ctx, IPv4OrIPv6, hostname)
 	if err != nil {
-		return ip, err
+		return ip, &ResolutionError{Host: hostname, Err: err}
 	}
 
-	return r.selectAddress(hostname, ipAddrs)
+	resolved, err := r.selectAddress(hostname, ipAddrs)
+	if err != nil {
+		return ip, &ResolutionError{Host: hostname, Err: err}
+	}
+	return resolved, nil
 }
 
 func (r *Resolver) selectAddress(hostname string, ipAddrs []netip.Addr) (netip.Addr, error) {

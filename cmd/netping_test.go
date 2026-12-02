@@ -20,7 +20,10 @@ import (
 	"net/http/httptest"
 	"net/netip"
 	"net/url"
+	"os"
+	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"testing"
@@ -30,6 +33,7 @@ import (
 	"github.com/edsilegx/netping/pkg/auth"
 	"github.com/edsilegx/netping/pkg/consts"
 	"github.com/edsilegx/netping/pkg/engine"
+	"github.com/edsilegx/netping/pkg/utils"
 	"github.com/edsilegx/netping/pkg/web"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -957,5 +961,110 @@ func TestDiagnosticExitCodes(t *testing.T) {
 	assert.Equal(t, 5, consts.ExitTargetUnreachable)
 	assert.Equal(t, 6, consts.ExitPartialPacketLoss)
 	assert.Equal(t, 7, consts.ExitStorageError)
+	assert.Equal(t, 8, consts.ExitAuthError)
+	assert.Equal(t, 9, consts.ExitPermissionError)
 	assert.Equal(t, 130, consts.ExitInterrupted)
+}
+
+func buildTestCLI(t *testing.T) string {
+	t.Helper()
+	binName := "netping_test_bin"
+	if runtime.GOOS == "windows" {
+		binName += ".exe"
+	}
+	binPath := filepath.Join(t.TempDir(), binName)
+	buildCmd := exec.Command("go", "build", "-o", binPath, ".")
+	out, err := buildCmd.CombinedOutput()
+	require.NoError(t, err, "failed building test binary: %s", string(out))
+	return binPath
+}
+
+func runCLIExitCode(t *testing.T, binPath string, args ...string) (int, string) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, binPath, args...)
+	outBytes, err := cmd.CombinedOutput()
+	if err == nil {
+		return 0, string(outBytes)
+	}
+	var exitErr *exec.ExitError
+	if assert.ErrorAs(t, err, &exitErr) {
+		return exitErr.ExitCode(), string(outBytes)
+	}
+	t.Fatalf("unexpected non-ExitError running %v: %v (%s)", args, err, string(outBytes))
+	return -1, string(outBytes)
+}
+
+func TestCLI_ExitCodes_And_NonTTY_E2E(t *testing.T) {
+	binPath := buildTestCLI(t)
+
+	// 1. ExitSuccess (0) and Piped Non-TTY ANSI Suppression
+	ln, port := startTestTCPTarget(t)
+	defer func() { _ = ln.Close() }()
+
+	code0, out0 := runCLIExitCode(t, binPath, "--host", "127.0.0.1", "--port", strconv.Itoa(int(port)), "--count", "1")
+	assert.Equal(t, consts.ExitSuccess, code0, "expected ExitSuccess: %s", out0)
+	assert.False(t, strings.Contains(out0, "\x1b["), "piped non-TTY stdout must suppress ANSI escape sequences: %q", out0)
+
+	// 2. ExitGeneralError (1): trigger listener bind failure on already-occupied loopback port
+	occLn, occPort := startTestTCPTarget(t)
+	defer func() { _ = occLn.Close() }()
+	code1, out1 := runCLIExitCode(t, binPath, "--trigger-mode", "--listen", fmt.Sprintf("127.0.0.1:%d", occPort))
+	assert.Equal(t, consts.ExitGeneralError, code1, "expected ExitGeneralError on occupied port: %s", out1)
+
+	// 3. ExitUsageError (2): conflicting flags
+	code2, _ := runCLIExitCode(t, binPath, "--ipv4", "--ipv6", "--host", "127.0.0.1", "--port", "80")
+	assert.Equal(t, consts.ExitUsageError, code2)
+
+	// 4. ExitDNSResolutionFailed (3): unresolvable host (normal + --traceroute)
+	code3, out3 := runCLIExitCode(t, binPath, "--host", "nonexistent-phase2-check.invalid", "--port", "80", "--count", "1")
+	assert.Equal(t, consts.ExitDNSResolutionFailed, code3, "expected ExitDNSResolutionFailed: %s", out3)
+
+	codeTraceDNS, outTraceDNS := runCLIExitCode(t, binPath, "--traceroute", "--host", "nonexistent-phase2-trace.invalid", "--port", "80")
+	assert.Equal(t, consts.ExitDNSResolutionFailed, codeTraceDNS, "expected non-zero traceroute DNS failure: %s", outTraceDNS)
+
+	// 5. ExitNetworkInterfaceError (4): unknown interface
+	code4, out4 := runCLIExitCode(t, binPath, "--host", "127.0.0.1", "--port", strconv.Itoa(int(port)), "--interface", "nonexistent_nic_phase2_999", "--count", "1")
+	assert.Equal(t, consts.ExitNetworkInterfaceError, code4, "expected ExitNetworkInterfaceError: %s", out4)
+
+	// 6. ExitTargetUnreachable (5): closed loopback port
+	closedLn, closedPort := startTestTCPTarget(t)
+	_ = closedLn.Close()
+	code5, out5 := runCLIExitCode(t, binPath, "--host", "127.0.0.1", "--port", strconv.Itoa(int(closedPort)), "--count", "1", "--timeout", "0.2")
+	assert.Equal(t, consts.ExitTargetUnreachable, code5, "expected ExitTargetUnreachable: %s", out5)
+
+	// 7. ExitPartialPacketLoss (6): 1st probe succeeds and triggers listener shutdown before 2nd probe
+	flakyRawLn, lnErr := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, lnErr)
+	flakyPort := uint16(flakyRawLn.Addr().(*net.TCPAddr).Port)
+	go func() {
+		if c, aErr := flakyRawLn.Accept(); aErr == nil {
+			_ = c.Close()
+		}
+		_ = flakyRawLn.Close()
+	}()
+	code6, out6 := runCLIExitCode(t, binPath, "--host", "127.0.0.1", "--port", strconv.Itoa(int(flakyPort)), "--count", "2", "--interval", "0.2", "--timeout", "0.2")
+	assert.Equal(t, consts.ExitPartialPacketLoss, code6, "expected ExitPartialPacketLoss: %s", out6)
+
+	// 8. ExitStorageError (7): unwritable parent directory for CSV export
+	badCSV := filepath.Join(t.TempDir(), "no_such_dir", "probes.csv")
+	code7, out7 := runCLIExitCode(t, binPath, "--host", "127.0.0.1", "--port", strconv.Itoa(int(port)), "--output-format", "csv", "--output-file", badCSV, "--count", "1")
+	assert.Equal(t, consts.ExitStorageError, code7, "expected ExitStorageError: %s", out7)
+
+	// 9. ExitAuthError (8): invalid --tls-ca path and unauthenticated remote --trigger-mode
+	badCA := filepath.Join(t.TempDir(), "missing_ca.pem")
+	code8a, out8a := runCLIExitCode(t, binPath, "--host", "127.0.0.1", "--port", "443", "--protocol", "https", "--tls-ca", badCA, "--count", "1")
+	assert.Equal(t, consts.ExitAuthError, code8a, "expected ExitAuthError for --tls-ca: %s", out8a)
+
+	code8b, out8b := runCLIExitCode(t, binPath, "--trigger-mode", "--listen", "0.0.0.0:39991")
+	assert.Equal(t, consts.ExitAuthError, code8b, "expected ExitAuthError for unauth non-loopback trigger: %s", out8b)
+
+	// 10. Traceroute loopback success and Permission error mapping
+	codeTrace, outTrace := runCLIExitCode(t, binPath, "--traceroute", "--host", "127.0.0.1", "--port", strconv.Itoa(int(port)), "--timeout", "0.2")
+	assert.Equal(t, consts.ExitSuccess, codeTrace, "loopback traceroute should succeed: %s", outTrace)
+
+	assert.Equal(t, consts.ExitPermissionError, exitCodeFromError(consts.WithExitCode(consts.ExitPermissionError, os.ErrPermission), consts.ExitGeneralError))
+	assert.Equal(t, consts.ExitPermissionError, exitCodeFromError(os.ErrPermission, consts.ExitGeneralError))
+	_ = utils.IsPermissionError(os.ErrPermission)
 }

@@ -18,10 +18,8 @@ import (
 	"fmt"
 	"math"
 	"net"
-	"os"
 	"slices"
 	"strings"
-	"syscall"
 	"time"
 
 	"github.com/edsilegx/netping/pkg/stats"
@@ -159,26 +157,13 @@ func ClassifyError(err error) string {
 		return ""
 	}
 
+	if label, ok := classifyPlatformErrno(err); ok {
+		return label
+	}
+
 	var netErr net.Error
 	if errors.As(err, &netErr) && netErr.Timeout() {
 		return "Timeout"
-	}
-
-	var sysErr *os.SyscallError
-	if errors.As(err, &sysErr) {
-		var errno syscall.Errno
-		if errors.As(sysErr.Err, &errno) {
-			switch int(errno) {
-			case 10061, 111: // WSAECONNREFUSED, ECONNREFUSED
-				return "Connection Refused"
-			case 10065, 113: // WSAEHOSTUNREACH, EHOSTUNREACH
-				return "Host Unreachable"
-			case 10051, 101: // WSAENETUNREACH, ENETUNREACH
-				return "Network Unreachable"
-			case 10060, 110: // WSAETIMEDOUT, ETIMEDOUT
-				return "Connection Timed Out"
-			}
-		}
 	}
 
 	errStr := strings.ToLower(err.Error())
@@ -191,6 +176,8 @@ func ClassifyError(err error) string {
 		return "Timeout"
 	case strings.Contains(errStr, "no such host") || strings.Contains(errStr, "dns"):
 		return "DNS Resolution Failed"
+	case strings.Contains(errStr, "permission denied") || strings.Contains(errStr, "access is denied") || strings.Contains(errStr, "operation not permitted"):
+		return "Permission Denied"
 	default:
 		return "Probe Failed"
 	}

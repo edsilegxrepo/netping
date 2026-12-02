@@ -25,6 +25,7 @@ import (
 	"slices"
 	"strconv"
 
+	"github.com/edsilegx/netping/pkg/consts"
 	"github.com/edsilegx/netping/pkg/stats"
 	"github.com/edsilegx/netping/pkg/utils"
 )
@@ -112,13 +113,16 @@ func NewPrinter(cfg PrinterConfig) (Printer, error) {
 		return NewJSONPrinter(cfg.PrettyJSON), nil
 
 	case cfg.OutputDBPath != "":
-		return NewDatabasePrinter(cfg.Target, strconv.Itoa(int(cfg.Port)), cfg.OutputDBPath)
+		p, err := NewDatabasePrinter(cfg.Target, strconv.Itoa(int(cfg.Port)), cfg.OutputDBPath)
+		return p, consts.WithExitCode(consts.ExitStorageError, err)
 
 	case cfg.OutputCSVPath != "":
-		return NewCSVPrinter(cfg.OutputCSVPath)
+		p, err := NewCSVPrinter(cfg.OutputCSVPath)
+		return p, consts.WithExitCode(consts.ExitStorageError, err)
 
 	case cfg.OutputTSVPath != "":
-		return NewTSVPrinter(cfg.OutputTSVPath)
+		p, err := NewTSVPrinter(cfg.OutputTSVPath)
+		return p, consts.WithExitCode(consts.ExitStorageError, err)
 
 	case cfg.NoColor:
 		return NewPlainPrinter(), nil

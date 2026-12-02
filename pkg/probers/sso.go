@@ -46,14 +46,16 @@ type SSOOptions struct {
 
 // SSOing implements probers.Pinger for OpenID Connect, SAML 2.0, and OAuth 2.0 IdP endpoints.
 type SSOing struct {
-	ssoType   SSOType
-	hostname  string
-	ip        netip.Addr
-	port      uint16
-	uri       string
-	timeout   time.Duration
-	tlsConfig *tls.Config
-	dialer    *net.Dialer
+	ssoType    SSOType
+	hostname   string
+	ip         netip.Addr
+	port       uint16
+	uri        string
+	timeout    time.Duration
+	tlsConfig  *tls.Config
+	dialer     *net.Dialer
+	transport  *http.Transport
+	httpClient *http.Client
 }
 
 // NewSSOing constructs an initialized SSOing prober.
@@ -79,7 +81,7 @@ func NewSSOing(opts SSOOptions) *SSOing {
 		sType = SSOTypeAuto
 	}
 
-	return &SSOing{
+	s := &SSOing{
 		ssoType:   sType,
 		hostname:  opts.Hostname,
 		ip:        opts.IP,
@@ -89,6 +91,30 @@ func NewSSOing(opts SSOOptions) *SSOing {
 		tlsConfig: tlsConfig,
 		dialer:    dialer,
 	}
+	s.transport = &http.Transport{
+		Proxy:                 nil,
+		DisableKeepAlives:     true,
+		ForceAttemptHTTP2:     true,
+		TLSClientConfig:       s.tlsConfig.Clone(),
+		ResponseHeaderTimeout: s.timeout,
+		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+			dialAddr := addr
+			if s.ip.IsValid() {
+				dialAddr = net.JoinHostPort(s.ip.String(), fmt.Sprintf("%d", s.port))
+			}
+			return s.dialer.DialContext(ctx, network, dialAddr)
+		},
+	}
+	s.httpClient = &http.Client{
+		Transport: s.transport,
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			if len(via) >= 5 {
+				return fmt.Errorf("stopped after 5 redirects")
+			}
+			return nil
+		},
+	}
+	return s
 }
 
 // Ping executes the SSO diagnostic probe.
@@ -121,32 +147,7 @@ func (s *SSOing) Ping(ctx context.Context) ProbeResult {
 	}
 	httpReq.Header.Set("User-Agent", "netping-sso/3.7.0")
 
-	// Custom Transport with dialed connection & TLS config
-	transport := &http.Transport{
-		Proxy:                 nil,
-		TLSClientConfig:       s.tlsConfig.Clone(),
-		ResponseHeaderTimeout: s.timeout,
-		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
-			// If IP override provided, dial resolved IP
-			dialAddr := addr
-			if s.ip.IsValid() {
-				dialAddr = net.JoinHostPort(s.ip.String(), fmt.Sprintf("%d", s.port))
-			}
-			return s.dialer.DialContext(ctx, network, dialAddr)
-		},
-	}
-	defer transport.CloseIdleConnections()
-
-	client := &http.Client{
-		Transport: transport,
-		CheckRedirect: func(req *http.Request, via []*http.Request) error {
-			if len(via) >= 5 {
-				return fmt.Errorf("stopped after 5 redirects")
-			}
-			return nil
-		},
-	}
-
+	client := s.httpClient
 	resp, err := client.Do(httpReq)
 	rtt := time.Since(start)
 	snap := tc.Snapshot()

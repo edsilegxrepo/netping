@@ -100,7 +100,7 @@ graph TD
 ### 3.1. Backend Base-Path & Prefix Routing
 
 #### 3.1.1. CLI Configuration Flag & Environment Variable
-Add `--url-prefix` (with `--base-path` alias) and `NETPING_URL_PREFIX` in `internal/config/config.go`:
+Configured via `--url-prefix` (and `NETPING_URL_PREFIX` environment variable) in `internal/config`:
 
 ```go
 type Config struct {
@@ -169,23 +169,8 @@ w.Header().Set("Connection", "keep-alive")
 w.Header().Set("X-Accel-Buffering", "no") // Prevents Nginx/proxy buffer stalling for SSE
 ```
 
-#### 3.1.4. Swagger UI / OpenAPI Documentation Dynamic Pathing
-In `handleAPIDocs` (`pkg/web/server.go`), dynamically resolve the OpenAPI spec relative to the active document URL:
-```javascript
-window.onload = function() {
-  const specURL = window.location.pathname
-    .replace(/\/(docs|swagger|api\/docs)\/?$/i, '')
-    .replace(/\/+$/, '') + '/api/openapi.json';
-
-  SwaggerUIBundle({
-    url: specURL,
-    dom_id: '#swagger-ui',
-    presets: [SwaggerUIBundle.presets.apis, SwaggerUIBundle.SwaggerUIStandalonePreset],
-    layout: "BaseLayout",
-    deepLinking: true
-  });
-};
-```
+#### 3.1.4. Self-Contained OpenAPI Documentation Dynamic Pathing
+In `handleAPIDocs` (`pkg/web/server.go`), serves a self-contained HTML OpenAPI reference (zero external CDN requests) that fetches `./api/openapi.json` relative to the active subpath prefix.
 
 ---
 
@@ -347,6 +332,6 @@ backend netping_backend
 | **Configured Prefix (`--url-prefix /probe`)** | `GET /probe/` & `GET /probe/api/v1/health` | Returns 200 OK; all JS calls use `/probe/api/v1/...`. |
 | **Trailing Slash Redirect** | `GET /probe` | Returns `301 Moved Permanently` to `/probe/`. |
 | **SSE Stream Stability** | `GET /probe/api/v1/stream` | Continuous event stream without buffering stalls. |
-| **Swagger / OpenAPI UI** | `GET /probe/docs` | Swagger UI loads `/probe/api/openapi.json` correctly. |
-| **Static Analysis & Audit** | `code_audit.sh --auto --fix` | `[PASSED] ALL CONTROLS COMPLIANT` (0 issues). |
-| **Race Detector** | `go test -race ./...` | 0 data races under concurrent subpath requests. |
+| **OpenAPI Docs UI** | `GET /probe/docs` | Serves self-contained interactive docs loading `/probe/api/openapi.json`. |
+| **Static Analysis & Audit** | `make lint` | Runs `go mod tidy`, `gofumpt`, `go vet`, `golangci-lint`, `govulncheck`, `gosec`. |
+| **Live & Browser E2E** | `make test-e2e` / `make test-ui` | Verified by `TestLive_Web_ReverseProxy_URLPrefix_E2E` & Playwright `dashboard.spec.ts`. |

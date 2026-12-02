@@ -41,8 +41,9 @@ graph TD
     web --> stats
     web --> utils
     web --> auth
-    web --> engine
+    web --> consts
 
+    engine --> web
     engine --> probers
     engine --> stats
     engine --> consts
@@ -139,15 +140,17 @@ type Snapshot struct {
 
 | Exit Code | Identifier | Scenario | Reference |
 | :---: | :--- | :--- | :--- |
-| **`0`** | `ExitSuccess` | Probing finished with 0% packet loss (all probes succeeded). | [`pkg/consts/exit.go`](pkg/consts/exit.go) |
-| **`1`** | `ExitGeneralError` | Unhandled error, panic recovery, or generic runtime failure. | [`pkg/consts/exit.go`](pkg/consts/exit.go) |
-| **`2`** | `ExitUsageError` | Invalid CLI arguments, bad port syntax, conflicting flags. | [`pkg/consts/exit.go`](pkg/consts/exit.go) |
-| **`3`** | `ExitDNSResolutionFailed` | Failed to resolve target hostname or unreachable custom DNS server. | [`pkg/consts/exit.go`](pkg/consts/exit.go) |
-| **`4`** | `ExitNetworkInterfaceError` | Interface not found, no IP assigned, or routing failure. | [`pkg/consts/exit.go`](pkg/consts/exit.go) |
-| **`5`** | `ExitTargetUnreachable` | 100% packet loss (target did not respond to any probe). | [`pkg/consts/exit.go`](pkg/consts/exit.go) |
-| **`6`** | `ExitPartialPacketLoss` | Probing completed with partial packet loss (>0% and <100%). | [`pkg/consts/exit.go`](pkg/consts/exit.go) |
-| **`7`** | `ExitStorageError` | Failed to open, write, or flush CSV or SQLite database files. | [`pkg/consts/exit.go`](pkg/consts/exit.go) |
-| **`130`**| `ExitInterrupted` | Terminated by user via SIGINT (`Ctrl+C`) or SIGTERM. | [`pkg/consts/exit.go`](pkg/consts/exit.go) |
+| **`0`** | `ExitSuccess` | Probing finished with 0% packet loss (all probes succeeded). | [`pkg/consts/consts.go`](pkg/consts/consts.go) |
+| **`1`** | `ExitGeneralError` | Unhandled error, panic recovery, or generic runtime failure. | [`pkg/consts/consts.go`](pkg/consts/consts.go) |
+| **`2`** | `ExitUsageError` | Invalid CLI arguments, bad port syntax, conflicting flags. | [`pkg/consts/consts.go`](pkg/consts/consts.go) |
+| **`3`** | `ExitDNSResolutionFailed` | Failed to resolve target hostname or unreachable custom DNS server. | [`pkg/consts/consts.go`](pkg/consts/consts.go) |
+| **`4`** | `ExitNetworkInterfaceError` | Interface not found, no IP assigned, or routing failure. | [`pkg/consts/consts.go`](pkg/consts/consts.go) |
+| **`5`** | `ExitTargetUnreachable` | 100% packet loss (target did not respond to any probe). | [`pkg/consts/consts.go`](pkg/consts/consts.go) |
+| **`6`** | `ExitPartialPacketLoss` | Probing completed with partial packet loss (>0% and <100%). | [`pkg/consts/consts.go`](pkg/consts/consts.go) |
+| **`7`** | `ExitStorageError` | Failed to open, write, or flush CSV or SQLite database files. | [`pkg/consts/consts.go`](pkg/consts/consts.go) |
+| **`8`** | `ExitAuthError` | Authentication or TLS configuration/guardrail failure. | [`pkg/consts/consts.go`](pkg/consts/consts.go) |
+| **`9`** | `ExitPermissionError` | Insufficient privileges for socket or local resource bind. | [`pkg/consts/consts.go`](pkg/consts/consts.go) |
+| **`130`**| `ExitInterrupted` | Terminated by user via SIGINT (`Ctrl+C`) or SIGTERM. | [`pkg/consts/consts.go`](pkg/consts/consts.go) |
 
 ---
 
@@ -263,7 +266,7 @@ flowchart TD
 - [x] **Failure Reason Classification**:
   - Classify socket and OS errors into: `Connection Refused`, `Connection Timeout`, `Host Unreachable`, `Network Unreachable`, and `DNS Resolution Failed` ([`pkg/utils/utils.go`](pkg/utils/utils.go)).
   - Output categorized failure reasons across console printers ([`internal/printers/color.go`](internal/printers/color.go), [`internal/printers/plain.go`](internal/printers/plain.go)).
-- [x] **Granular Diagnostic Exit Codes**: Implement exit codes `0` (Success), `5` (Target Unreachable), `6` (Partial Packet Loss), and `130` (Interrupted) in [`cmd/netping.go`](cmd/netping.go) and [`pkg/consts/exit.go`](pkg/consts/exit.go).
+- [x] **Granular Diagnostic Exit Codes**: Implement exit codes `0`–`9` and `130` (`ExitSuccess`, `ExitGeneralError`, `ExitUsageError`, `ExitDNSResolutionFailed`, `ExitNetworkInterfaceError`, `ExitTargetUnreachable`, `ExitPartialPacketLoss`, `ExitStorageError`, `ExitAuthError`, `ExitPermissionError`, `ExitInterrupted`) in [`cmd/netping.go`](../cmd/netping.go) and [`pkg/consts/consts.go`](../pkg/consts/consts.go).
 
 ### Phase 5: Protocol Expansion, Socket Controls & Observability (Completed)
 - [x] **HTTP / HTTPS Application Layer Probing**:
@@ -359,11 +362,11 @@ flowchart TD
   - Integrated into `Prober.Probe` in [`pkg/probers/probers.go`](pkg/probers/probers.go).
   - CLI Flags: `--retry <n>`, `--retry-backoff <seconds>`, `--retry-max-backoff <seconds>`, `--retry-jitter`.
   - Supports configurable transient failure retries with randomized full jitter to prevent thundering herd during network instability.
-- [x] **Embedded Real-Time Web Dashboard (`--web` & `--web-addr`)**:
+- [x] **Embedded Real-Time Web Dashboard (`--web` & `--listen`)**:
   - Implemented `Server` and `Broadcaster` in [`pkg/web/server.go`](pkg/web/server.go) and [`pkg/web/broadcaster.go`](pkg/web/broadcaster.go).
   - Zero-dependency embedded single-page application in [`pkg/web/dashboard.html`](pkg/web/dashboard.html).
   - Features real-time Server-Sent Events (SSE), Canvas 2D latency waveform charts, telemetry KPI cards, and live scrolling probe event stream.
-  - Enabled via `--web` (default `http://127.0.0.1:3000`) or `--web-addr <addr>`.
+  - Enabled via `--web` (default `http://127.0.0.1:3000`) or `--listen <addr>`.
 - [x] **Enterprise Color Palette & Refined Typography**:
   - Replaced high-saturation arcade neon colors with clean enterprise slate gray, steel blue, soft sage green, and muted coral in [`internal/printers/color.go`](internal/printers/color.go) and [`internal/printers/dashboard.go`](internal/printers/dashboard.go).
   - Aligned 120-column frame and normalized vertical separators (`│`) across all summary grids.

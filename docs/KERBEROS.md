@@ -289,7 +289,7 @@ The parser inspects `e-data` (Tag `[12]`) containing `PA-DATA` sequences:
 ## 6. Implementation Details (`pkg/probers/kerberos.go`)
 
 ### 6.1. Struct Definitions & Pinger Interface
-`Kerberosing` implements the centralized [`probers.Pinger`](file:///e:/data/devel/build/code/public/netping/pkg/probers/probers.go#L53) interface:
+`Kerberosing` implements the centralized [`probers.Pinger`](../pkg/probers/probers.go#L53) interface:
 
 ```go
 type KerberosOptions struct {
@@ -366,7 +366,7 @@ func (k *Kerberosing) Ping(ctx context.Context) ProbeResult {
 ## 7. Factory & CLI Integration
 
 ### 7.1. Constants & Alias Normalization
-In [`pkg/consts/consts.go`](file:///e:/data/devel/build/code/public/netping/pkg/consts/consts.go) and [`pkg/consts/protocols.go`](file:///e:/data/devel/build/code/public/netping/pkg/consts/protocols.go):
+In [`pkg/consts/consts.go`](../pkg/consts/consts.go) and [`pkg/consts/protocols.go`](../pkg/consts/protocols.go):
 
 ```go
 const (
@@ -416,9 +416,8 @@ netping --host kdc01.corp.example.com --protocol kerberos --web --listen :3000
 
 ### 9.1. Unit Test Matrix (`pkg/probers/kerberos_test.go`)
 - **15 unit test suites** covering ASN.1 length wrapping, integer decoding, string decoding, generalized time parsing, `KRB-ERROR` parsing, in-memory mock TCP KDC servers, in-memory mock UDP KDC servers, and timeout cancellation.
-- **Statement Coverage**:
-  - `pkg/probers/kerberos.go`: **$>95\%$ statement coverage**
-  - `pkg/probers` (Entire Package): **$84.9\%$ statement coverage**
+- **Statement Coverage (`make test-cover`)**:
+  - `pkg/probers` (Entire Package): **$79.5\%$ statement coverage** (`kerberos.go` deeply covered across 15 unit tests)
 
 ### 9.2. Cross-Platform Container E2E Integration Suite
 - **Image**: `gcavalcante8808/krb5-server:latest`

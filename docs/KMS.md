@@ -307,6 +307,6 @@ The KMS testing framework includes:
    - Mock HTTP/TLS servers simulating all 5 providers (HashiCorp unsealed, sealed, standby, Azure Key Vault 401 challenge, CyberArk health JSON, AWS KMS 400 bad request, GCP KMS 404).
    - Validation of regex parsers, tenant ID extractors, and seal alert triggers.
 2. **E2E Live Tests (`tests/integration/integration_test.go`)**:
-   - Integration tests probing real public endpoints (`vault.azure.net`, `kms.us-east-1.amazonaws.com`, `cloudkms.googleapis.com`).
+   - Integration tests probing live AWS KMS (`kms.us-east-1.amazonaws.com`), GCP Cloud KMS (`cloudkms.googleapis.com`), and auto-started Docker HashiCorp Vault (`netping-vault` on port `8200`).
 3. **Negative Fault Injection**:
    - Simulation of TLS handshake timeout, connection refused, corrupted JSON responses, and HTTP 500 internal server errors.

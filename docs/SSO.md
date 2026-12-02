@@ -240,42 +240,43 @@ If no custom path is specified, `netping` appends `/.well-known/openid-configura
 ## 5. Code Architecture & Implementation (`pkg/probers/sso.go`)
 
 ### 5.1. Struct Design & Pinger Interface
-The SSO engine implements the centralized [`probers.Pinger`](file:///e:/data/devel/build/code/public/netping/pkg/probers/probers.go#L53) contract:
+The SSO engine implements the centralized [`probers.Pinger`](../pkg/probers/probers.go#L53) contract:
 
 ```go
 type SSOType string
 
 const (
-    SSO_OIDC   SSOType = "OIDC"
-    SSO_SAML   SSOType = "SAML"
-    SSO_OAUTH2 SSOType = "OAUTH2"
-    SSO_AUTO   SSOType = "SSO"
+    SSOTypeOIDC   SSOType = "OIDC"
+    SSOTypeSAML   SSOType = "SAML"
+    SSOTypeOAuth2 SSOType = "OAUTH2"
+    SSOTypeAuto   SSOType = "SSO"
 )
 
 type SSOOptions struct {
-    Type         SSOType
-    Hostname     string
-    IP           netip.Addr
-    Port         uint16
-    URI          string
-    Path         string
-    Timeout      time.Duration
-    TLSConfig    *tls.Config
-    Dialer       *net.Dialer
-    FetchJWKS    bool
+    Type       SSOType
+    Hostname   string
+    IP         netip.Addr
+    Port       uint16
+    URI        string
+    Timeout    time.Duration
+    SkipVerify bool
+    TLSConfig  *tls.Config
+    Dialer     *net.Dialer
+    UseIPv4    bool
+    UseIPv6    bool
 }
 
 type SSOing struct {
-    ssoType   SSOType
-    hostname  string
-    ip        netip.Addr
-    port      uint16
-    uri       string
-    path      string
-    timeout   time.Duration
-    tlsConfig *tls.Config
-    dialer    *net.Dialer
-    client    *http.Client
+    ssoType    SSOType
+    hostname   string
+    ip         netip.Addr
+    port       uint16
+    uri        string
+    timeout    time.Duration
+    tlsConfig  *tls.Config
+    dialer     *net.Dialer
+    transport  *http.Transport
+    httpClient *http.Client
 }
 ```
 
@@ -356,20 +357,20 @@ netping --host auth.api.example.com --protocol oauth2 --diags
    - In-memory HTTP server serving RFC 8414 JSON metadata.
    - Tests PKCE `S256` detection and legacy `plain` warning.
 
-### 8.2. Cross-Platform Container Integration Suite
-- Integrates with standing WSL Docker container `authelia/authelia:4.38` (`authelia-sso` on port 9091).
-- Live public tests:
-  - Google Accounts OIDC (`accounts.google.com`)
+### 8.2. Live E2E Integration Suite (`tests/integration/integration_test.go`)
+- Live public tests (`TestLive_SSO_*`):
+  - Google Accounts OIDC (`accounts.google.com`) via prober and CLI `--diags` subprocess
   - Microsoft Entra ID SAML Metadata (`login.microsoftonline.com`)
+  - Microsoft Entra ID OAuth 2.0 Authorization Server Metadata (`login.microsoftonline.com`)
 
 ---
 
-## 9. Implementation Checklist
+## 9. Implementation Checklist (Completed)
 
-- [ ] Register `OIDC`, `SAML`, `OAUTH2`, `SSO` constants in `pkg/consts/consts.go` (Total protocols: 55).
-- [ ] Register Port 443 and aliases in `pkg/consts/protocols.go`.
-- [ ] Implement `SSOing` engine with pure Go JSON/XML/X.509 decoders in `pkg/probers/sso.go`.
-- [ ] Wire `SSO` cases in `pkg/probers/factory.go`.
-- [ ] Build comprehensive unit test suite in `pkg/probers/sso_test.go` ($\ge 80\%$ coverage).
-- [ ] Add live integration tests in `tests/integration/integration_test.go`.
-- [ ] Update `README.md`, `ARCHITECTURE.md`, `TESTING.md`, `CHANGELOG.md`.
+- [x] Register `OIDC`, `SAML`, `OAUTH2`, `SSO` constants in `pkg/consts/consts.go` (Total protocols: 60).
+- [x] Register Port 443 and aliases in `pkg/consts/protocols.go`.
+- [x] Implement `SSOing` engine with pure Go JSON/XML/X.509 decoders and `jwks_uri` SSRF scheme/host/IP guards in `pkg/probers/sso.go`.
+- [x] Wire `SSO` cases in `pkg/probers/factory.go`.
+- [x] Build comprehensive unit test suite in `pkg/probers/sso_test.go` (reusing shared `http.Transport`/`http.Client`).
+- [x] Add live integration tests in `tests/integration/integration_test.go`.
+- [x] Update `README.md`, `ARCHITECTURE.md`, `TESTING.md`, `CHANGELOG.md`.

@@ -116,16 +116,19 @@ sequenceDiagram
 
 ### D. Web Dashboard (`--web`)
 - **Fleet Summary Bar:** Top-level metrics (`Total Targets`, `Healthy`, `Degraded`, `Fleet Avg RTT`).
-- **Synchronized Multi-Series Chart:** Interactive multi-color timeline plotting all targets on a shared time axis with toggleable legend chips.
+- **Synchronized Multi-Series Chart:** Interactive multi-color timeline plotting all targets on a shared time axis with toggleable legend chips, zooming, and Curves / Bars / Stacked % latency modes.
 - **Responsive Target Cards:** Live gauges, sparklines, and status badges (`UP` emerald green, `SLA WARN` amber, `DOWN` crimson).
-- **In-Memory Ring Buffers:** Stores the last 100 probe points per target so new browser tabs render immediate historical curves upon connection.
+- **In-Memory Ring Buffers:** Configurable broadcaster history (`--history-limit`, default `1,000,000`, max `5,000,000`) restores recent chart history when a browser tab connects.
 - **Optimized SSE Streaming:** Batch-rendered via `requestAnimationFrame` to maintain smooth 60 FPS performance even under high probe frequencies.
 
 ### E. Prometheus Metrics Exporter (`--metrics-addr`)
-- Exposes standardized multi-dimensional labels:
-  - `netping_rtt_seconds{target="web1:443", host="web1", port="443"}`
-  - `netping_probe_total{target="web1:443", status="success"}`
-  - `netping_packet_loss_ratio{target="web1:443"}`
+- Exposes multi-target Prometheus text metrics (`StartMultiMetricsServer`) on `/metrics`:
+  - `netping_up{target="web1:443",ip="...",port="443"}`
+  - `netping_probe_duration_seconds{target="web1:443",ip="...",port="443"}`
+  - `netping_jitter_seconds{target="web1:443",ip="...",port="443"}`
+  - `netping_packet_loss_ratio{target="web1:443",ip="...",port="443"}`
+  - `netping_probes_total{target="web1:443",ip="...",port="443",status="success|failure"}`
+  - `netping_uptime_seconds` / `netping_downtime_seconds`
 
 ---
 
@@ -139,7 +142,7 @@ sequenceDiagram
 3. **`internal/printers`**:
    - Implement target badge prefixes and comparative summary table printer.
 4. **`pkg/web` & `pkg/metrics`**:
-   - Upgrade REST payload (`/api/stats`), SSE broadcaster, and multi-series chart frontend.
+   - Expose fleet REST endpoints (`/api/v1/targets`, `/api/v1/metrics`, `/api/v1/probes`), SSE broadcaster (`/api/v1/stream`), and multi-series chart frontend.
 5. **Testing Suite**:
    - Comprehensive unit tests in `internal/config` for all target combinations.
    - Live parallel integration tests in `tests/integration/integration_test.go`.

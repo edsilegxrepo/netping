@@ -1,10 +1,12 @@
 // Test Strategy (cmd/netping - End-to-End & Integration):
 //  1. Full Lifecycle Integration: Validate key generation, idle daemon initialization, authenticated REST triggering,
-//     real-time SSE streaming, standing metrics computation, and Web UI target inventory registration.
-//  2. Protocol Factory Coverage: Validate BuildPinger construction across all 60 supported L3-L7 protocol identifiers.
-//  3. Security & Boundary Hardening: Test oversized HTTP body rejection (MaxBytesReader), malformed JSON payloads,
-//     tampered keystores, invalid auth headers, and high-concurrency trigger bursts.
-//  4. Diagnostic Exit Codes: Validate deterministic process termination status mappings.
+//     real-time SSE streaming, standing metrics computation, and Web UI target inventory registration via httptest.Server
+//     and an ephemeral local TCP echo listener (startTestTCPTarget).
+//  2. Protocol Factory Coverage: Validate buildPingerForTarget construction across all 48 listed L3-L7 protocol identifiers.
+//  3. Security & Boundary Hardening: Test CORS origin allowlisting, oversized HTTP body rejection (MaxBytesReader),
+//     malformed JSON payloads, export path traversal rejection, invalid auth headers, and concurrent trigger bursts.
+//  4. Diagnostic Exit Codes & CLI E2E: Compile the CLI binary (buildTestCLI) into t.TempDir() and verify deterministic
+//     process exit codes (0..9) and non-TTY ANSI escape suppression via runCLIExitCode.
 package main
 
 import (
@@ -38,6 +40,10 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
+
+// ==================================================
+// Protocol Factory Tests
+// ==================================================
 
 func TestBuildPinger_AllProtocols(t *testing.T) {
 	protocols := []consts.Protocol{
@@ -112,6 +118,11 @@ func TestBuildPinger_AllProtocols(t *testing.T) {
 	}
 }
 
+// ==================================================
+// Test Fixtures & Trigger Server Helpers
+// ==================================================
+
+// startTestTCPTarget launches an ephemeral localhost TCP echo listener for deterministic probe tests.
 func startTestTCPTarget(t *testing.T) (net.Listener, uint16) {
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	require.NoError(t, err)
@@ -138,6 +149,8 @@ func startTestTCPTarget(t *testing.T) (net.Listener, uint16) {
 	return ln, port
 }
 
+// setupTriggerEnvironment provisions an authenticated httptest.Server backed by a
+// DynamicTargetRegistry, DynamicEngine, and isolated temp export/token directories.
 func setupTriggerEnvironment(t *testing.T) (*httptest.Server, string, *engine.DynamicTargetRegistry) {
 	tmpDir := t.TempDir()
 	tokenPath := filepath.Join(tmpDir, "keys", "web_auth_token")
@@ -163,6 +176,10 @@ func setupTriggerEnvironment(t *testing.T) (*httptest.Server, string, *engine.Dy
 	ts := httptest.NewServer(server.Handler())
 	return ts, rawToken, registry
 }
+
+// ==================================================
+// Token Lifecycle & Trigger API Integration Tests
+// ==================================================
 
 func TestEndToEnd_TokenFileLifecycleAndConstantTimeAuth(t *testing.T) {
 	tmpDir := t.TempDir()
@@ -952,6 +969,10 @@ func TestEndToEnd_TriggerMode_EdgeCases_And_SecurityBoundaries(t *testing.T) {
 	assert.Equal(t, http.StatusBadRequest, overResp.StatusCode, "oversized payload should be rejected with 400 Bad Request")
 }
 
+// ==================================================
+// Diagnostic Exit Code & CLI Binary E2E Tests
+// ==================================================
+
 func TestDiagnosticExitCodes(t *testing.T) {
 	assert.Equal(t, 0, consts.ExitSuccess)
 	assert.Equal(t, 1, consts.ExitGeneralError)
@@ -966,6 +987,7 @@ func TestDiagnosticExitCodes(t *testing.T) {
 	assert.Equal(t, 130, consts.ExitInterrupted)
 }
 
+// buildTestCLI compiles the cmd package binary into a per-test temporary directory.
 func buildTestCLI(t *testing.T) string {
 	t.Helper()
 	binName := "netping_test_bin"
@@ -979,6 +1001,7 @@ func buildTestCLI(t *testing.T) string {
 	return binPath
 }
 
+// runCLIExitCode executes the compiled test binary with a bounded context timeout and returns its exit code and output.
 func runCLIExitCode(t *testing.T, binPath string, args ...string) (int, string) {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)

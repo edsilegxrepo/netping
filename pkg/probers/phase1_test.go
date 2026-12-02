@@ -1,3 +1,23 @@
+// File: pkg/probers/phase1_test.go
+//
+// Objectives:
+//   Verify Phase 1 correctness fixes covering HTTP trace race safety, gRPC
+//   HTTP/2 trailer handling, IPv6 URL formatting, TLS config construction,
+//   ICMP/traceroute packet & error helpers, and MultiProber cancellation.
+//
+// Test Strategy:
+//   - What is tested: HTTPTraceCollector concurrency, GRPCing HTTP/2 TLS and
+//     trailer parsing, IPv6 bracketed URL helpers, buildProberTLSConfig cloning,
+//     parseICMPEchoReply, traceroute reply/dial-error/lookup helpers, and
+//     MultiProber semaphore cancellation and statistics finalization.
+//   - Isolation & Fixtures: Uses `httptest` HTTP/2 TLS servers with self-signed
+//     certs, synthetic byte-level ICMPv4/ICMPv6 packet buffers, ephemeral TCP
+//     listeners (and closed ports for ECONNREFUSED), and a mock `blockingPinger`.
+//   - Key Assertions & Edge Cases: Asserts strict TLS rejects untrusted certs
+//     while custom RootCAs succeed, IPv6 addresses are bracketed with default
+//     ports omitted, privileged vs. unprivileged ICMP PID rules hold, and
+//     MultiProber exits promptly under context cancellation with Concurrency=1.
+
 package probers
 
 import (
@@ -24,6 +44,12 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+// ==================================================
+// HTTP Trace Concurrency & gRPC HTTP/2 Framing
+// ==================================================
+
+// TestHTTPTraceCollector_ConcurrentEarlyCancelRace exercises concurrent httptrace
+// callbacks against Snapshot() to catch synchronization races.
 func TestHTTPTraceCollector_ConcurrentEarlyCancelRace(t *testing.T) {
 	for iter := 0; iter < 20; iter++ {
 		tc := NewHTTPTraceCollector(time.Now())
@@ -58,6 +84,8 @@ func TestHTTPTraceCollector_ConcurrentEarlyCancelRace(t *testing.T) {
 	}
 }
 
+// TestGRPCing_HTTP2TrailersAndFrame verifies strict vs. custom-CA TLS handling
+// and HTTP/2 trailer extraction for gRPC health checks.
 func TestGRPCing_HTTP2TrailersAndFrame(t *testing.T) {
 	var gotBody []byte
 	var mu sync.Mutex
@@ -117,6 +145,12 @@ func TestGRPCing_HTTP2TrailersAndFrame(t *testing.T) {
 	mu.Unlock()
 }
 
+// ==================================================
+// IPv6 URL & TLS Configuration Helpers
+// ==================================================
+
+// TestIPv6URLHelpers_AllProbers ensures IPv6 literals are bracketed properly and
+// standard default ports are omitted across HTTP/gRPC/O365 URL builders.
 func TestIPv6URLHelpers_AllProbers(t *testing.T) {
 	u := buildHTTPTargetURL("https", "::1", 8443, true, "/dns-query")
 	assert.Equal(t, "https://[::1]:8443/dns-query", u)
@@ -139,6 +173,8 @@ func TestIPv6URLHelpers_AllProbers(t *testing.T) {
 	assert.Contains(t, o.url, "https://[::1]:443/")
 }
 
+// TestBuildProberTLSConfig_VerifyAndCustomCA verifies TLS config defaults,
+// SkipVerify toggling, ServerName override, and non-mutating base config cloning.
 func TestBuildProberTLSConfig_VerifyAndCustomCA(t *testing.T) {
 	cfgDefault := buildProberTLSConfig("api.internal", false, nil)
 	assert.Equal(t, "api.internal", cfgDefault.ServerName)
@@ -157,6 +193,12 @@ func TestBuildProberTLSConfig_VerifyAndCustomCA(t *testing.T) {
 	assert.NotSame(t, base, cfgCloned)
 }
 
+// ==================================================
+// ICMP & Traceroute Packet/Error Helpers
+// ==================================================
+
+// TestICMP_ParseEchoReply validates IPv4/IPv6 echo reply decoding, TTL extraction,
+// privileged PID checks, unprivileged datagram mode, and sequence filtering.
 func TestICMP_ParseEchoReply(t *testing.T) {
 	// IPv4 reply wrapped in 20-byte IP header with TTL=64
 	ipv4Pkt := make([]byte, 28)
@@ -192,6 +234,8 @@ func TestICMP_ParseEchoReply(t *testing.T) {
 	assert.False(t, ok)
 }
 
+// TestTraceroute_Helpers verifies embedded ICMPv4/ICMPv6 packet matching, TCP dial
+// error classification, and cancellation-aware reverse DNS lookups.
 func TestTraceroute_Helpers(t *testing.T) {
 	// IPv4 Time Exceeded (type 11) with embedded IPv4 + dstPort 443
 	buf4 := make([]byte, 20+8+20+8)
@@ -238,10 +282,16 @@ func TestTraceroute_Helpers(t *testing.T) {
 	assert.Less(t, time.Since(start), 200*time.Millisecond)
 }
 
+// ==================================================
+// MultiProber Scheduling, Cancellation & Finalization
+// ==================================================
+
+// blockingPinger is a test Pinger fixture that optionally blocks until ctx is canceled.
 type blockingPinger struct {
 	blockUntilCancel bool
 }
 
+// Ping either blocks until context cancellation or returns an immediate 1ms ProbeResult.
 func (b *blockingPinger) Ping(ctx context.Context) ProbeResult {
 	if b.blockUntilCancel {
 		<-ctx.Done()
@@ -250,6 +300,8 @@ func (b *blockingPinger) Ping(ctx context.Context) ProbeResult {
 	return ProbeResult{RTT: time.Millisecond}
 }
 
+// TestMultiProber_CancelFullSemaphoreAndFinalize verifies fast exit on context
+// cancellation when semaphore slots are full and proper uptime streak finalization.
 func TestMultiProber_CancelFullSemaphoreAndFinalize(t *testing.T) {
 	// 1. Blocked worker holding Concurrency=1 semaphore does not hang 2nd worker when canceled
 	workers := []TargetWorker{
@@ -292,12 +344,12 @@ func TestMultiProber_CancelFullSemaphoreAndFinalize(t *testing.T) {
 		Timeout: time.Second,
 	})
 	w := []TargetWorker{{
-		Target:   fmt.Sprintf("127.0.0.1:%d", portNum),
-		Host:     "127.0.0.1",
-		IP:       netip.MustParseAddr("127.0.0.1"),
-		Port:     uint16(portNum),
-		Pinger:   p,
-		Stats:    st,
+		Target: fmt.Sprintf("127.0.0.1:%d", portNum),
+		Host:   "127.0.0.1",
+		IP:     netip.MustParseAddr("127.0.0.1"),
+		Port:   uint16(portNum),
+		Pinger: p,
+		Stats:  st,
 	}}
 	multi := NewMultiProber(w, MultiProberOptions{
 		ProbeCount:        2,

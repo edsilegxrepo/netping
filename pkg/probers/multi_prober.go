@@ -1,3 +1,19 @@
+// File: pkg/probers/multi_prober.go
+//
+// Objectives:
+//   - Execute concurrent, bounded-parallelism probing across heterogeneous target endpoints.
+//   - Synchronize live terminal logging and aggregate comparative summary tables across workers.
+//
+// Core Components:
+//   - TargetWorker: Per-target descriptor pairing endpoint metadata, Pinger engine, and Statistics.
+//   - MultiProberOptions: Shared execution, retry, concurrency, and display configuration.
+//   - MultiProber: Coordinator managing worker goroutines, semaphore throttling, and reporting.
+//
+// Functionality & Data Flow:
+//
+//	[]TargetWorker -> MultiProber.Run(ctx) -> Per-worker goroutine + optional semaphore
+//	-> Pinger.Ping + backoff retries -> stats.Statistics update + serialized stdout log -> PrintSummaryTable
+
 package probers
 
 import (
@@ -14,6 +30,10 @@ import (
 	"github.com/edsilegx/netping/pkg/stats"
 	"github.com/edsilegx/netping/pkg/utils"
 )
+
+// ==================================================
+// Types & Configuration
+// ==================================================
 
 // TargetWorker represents an individual probe task for a specific target endpoint.
 type TargetWorker struct {
@@ -61,6 +81,10 @@ type MultiProber struct {
 	endTime      time.Time
 }
 
+// ==================================================
+// Constructor & Accessors
+// ==================================================
+
 // NewMultiProber constructs a new multi-target probing coordinator.
 func NewMultiProber(workers []TargetWorker, opts MultiProberOptions) *MultiProber {
 	return &MultiProber{
@@ -76,6 +100,11 @@ func (m *MultiProber) Workers() []TargetWorker {
 	return m.workers
 }
 
+// ==================================================
+// Badge Formatting Helpers
+// ==================================================
+
+// formatTargetBadge renders a plain-text bracketed label identifying the worker's host, IP, port, and protocol.
 func formatTargetBadge(worker TargetWorker) string {
 	protoDisplay := strings.ToUpper(string(worker.Protocol))
 	if protoDisplay == "" {
@@ -107,6 +136,7 @@ func formatTargetBadge(worker TargetWorker) string {
 	return fmt.Sprintf("[%s (%s)]", host, protoDisplay)
 }
 
+// formatTargetBadgeColored renders the ANSI-colored equivalent of formatTargetBadge for live TTY output.
 func formatTargetBadgeColored(worker TargetWorker) string {
 	protoDisplay := strings.ToUpper(string(worker.Protocol))
 	if protoDisplay == "" {
@@ -145,10 +175,15 @@ func formatTargetBadgeColored(worker TargetWorker) string {
 		host, protoDisplay)
 }
 
+// ==================================================
+// Concurrent Probe Execution
+// ==================================================
+
 // Run executes parallel probes across all target workers until cancelled or probe count reached.
 func (m *MultiProber) Run(ctx context.Context) {
 	var wg sync.WaitGroup
 
+	// Precompute the widest plain badge so live probe output columns align across targets.
 	maxBadgeLen := 0
 	for _, w := range m.workers {
 		b := formatTargetBadge(w)
@@ -157,6 +192,7 @@ func (m *MultiProber) Run(ctx context.Context) {
 		}
 	}
 
+	// Buffered channel acts as a counting semaphore to cap simultaneous in-flight probes.
 	var sem chan struct{}
 	if m.opts.Concurrency > 0 {
 		sem = make(chan struct{}, m.opts.Concurrency)
@@ -244,6 +280,7 @@ func (m *MultiProber) Run(ctx context.Context) {
 					}
 				}
 
+				// Release semaphore slot before logging and sleeping so other workers can proceed immediately.
 				if sem != nil {
 					<-sem
 				}
@@ -291,6 +328,7 @@ func (m *MultiProber) Run(ctx context.Context) {
 						}
 					}
 
+					// Serialize stdout writes across worker goroutines to prevent interleaved lines.
 					m.printerMutex.Lock()
 					if !isFailure {
 						if !m.opts.ShowFailuresOnly {
@@ -347,6 +385,10 @@ func (m *MultiProber) Run(ctx context.Context) {
 		m.PrintSummaryTable()
 	}
 }
+
+// ==================================================
+// Summary Table & Aggregate Reporting
+// ==================================================
 
 // PrintSummaryTable prints a comparative multi-target latency & packet loss summary table and aggregate recap.
 func (m *MultiProber) PrintSummaryTable() {

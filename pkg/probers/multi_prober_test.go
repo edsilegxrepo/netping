@@ -1,3 +1,10 @@
+// File: pkg/probers/multi_prober_test.go
+//
+// Test Strategy (pkg/probers - MultiProber):
+//  1. Parallel Execution: Spin up ephemeral loopback TCP listeners and verify each TargetWorker completes its full ProbeCount.
+//  2. Cancellation Responsiveness: Cancel the parent context mid-run and assert MultiProber exits well before finishing 1000 probes.
+//  3. Concurrency Throttling: Exercise bounded semaphore concurrency (Concurrency: 2 across 4 workers) and confirm all probes succeed.
+
 package probers
 
 import (
@@ -13,6 +20,11 @@ import (
 	"github.com/stretchr/testify/assert"
 )
 
+// ==================================================
+// Multi-Target Execution & Throttling Tests
+// ==================================================
+
+// TestMultiProber_Execution verifies parallel probing completes the configured probe count for all workers.
 func TestMultiProber_Execution(t *testing.T) {
 	ln1, err := net.Listen("tcp", "127.0.0.1:0")
 	assert.NoError(t, err)
@@ -64,6 +76,7 @@ func TestMultiProber_Execution(t *testing.T) {
 	assert.Equal(t, uint(2), workers[1].Stats.TotalSuccessfulProbes)
 }
 
+// TestMultiProber_ContextCancellation verifies that cancelling the context aborts probing promptly.
 func TestMultiProber_ContextCancellation(t *testing.T) {
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	assert.NoError(t, err)
@@ -108,6 +121,7 @@ func TestMultiProber_ContextCancellation(t *testing.T) {
 	assert.Less(t, workers[0].Stats.TotalSuccessfulProbes, uint(10))
 }
 
+// TestMultiProber_Concurrency_Throttling verifies that all workers finish when concurrency is capped below worker count.
 func TestMultiProber_Concurrency_Throttling(t *testing.T) {
 	var workers []TargetWorker
 

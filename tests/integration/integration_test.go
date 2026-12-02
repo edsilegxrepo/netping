@@ -1,5 +1,45 @@
 //go:build integration
 
+// Package integration provides live network, container-backed, CLI, and Web API
+// end-to-end integration tests for netping, gated behind the `integration` build tag.
+//
+// Objectives:
+//
+//	Verify protocol probers, CLI configuration parsing, multi-target fleet execution,
+//	structured output printers (CSV/TSV/SQLite3/JSON/JSONL/NDJSON), and the live
+//	HTTP/SSE Web Dashboard & REST API against real endpoints and Docker containers.
+//
+// Core Components:
+//   - Live protocol suites: Web/Transport (HTTP/HTTPS/WS/gRPC/TCP/TLS/UDP/ICMP),
+//     DNS (UDP/DoT/DoH), Cloud Storage (S3/Azure/GCS), Enterprise (O365/LDAP/LDAPS),
+//     Mail (SMTP/SMTPS/IMAPS/POP3S), SSH/FTP/FTPS, SSO (OIDC/SAML/OAuth2/Entra),
+//     and KMS/Vault.
+//   - Container-backed E2E suites: PostgreSQL, MySQL, MSSQL, Oracle, SAP HANA,
+//     Kerberos KDC, HashiCorp Vault, Redis, Memcached, and MongoDB managed via
+//     `ensureDockerService`, `ensureDockerDBContainers`, and `waitForPort`.
+//   - CLI & Printer E2E suites: `config.ParseConfig` flag combinations, `ensureTestBinary`
+//     subprocess execution, and `MultiProber` + `printers` structural output verification.
+//   - Live Web & REST API suites: Embedded `web.Server` lifecycle, `/api/v1/*` endpoints,
+//     export path sandboxing, and `--url-prefix` reverse-proxy routing.
+//
+// Functionality & Data Flow:
+//
+//	Tests construct probers directly (`probers.New*` / `probers.BuildPinger`), run
+//	concurrent fleets via `probers.NewMultiProber`, spawn compiled `./cmd` binaries in
+//	isolated `t.TempDir()` workspaces, or boot an ephemeral `web.Server` on `127.0.0.1:0`
+//	and exercise it over `net/http`.
+//
+// Test Strategy:
+//   - Isolation & Fixtures: Uses `t.TempDir()` for binaries, CSV/TSV/JSON/SQLite artifacts,
+//     and `--web-export-dir` sandboxes; boots web servers on `127.0.0.1:0` with cancellable
+//     contexts so concurrent runs never collide.
+//   - External & Container Dependencies: Docker-backed tests auto-start containers (using
+//     `wsl docker` on Windows or `NETPING_IT_DOCKER_HOST`) and call `t.Skipf` gracefully
+//     when container ports are unreachable, ICMP lacks raw-socket privileges, or public
+//     FTP endpoints rate-limit.
+//   - Key Assertions: Validates RTT > 0, protocol-specific diagnostic tokens, SQLite row
+//     counts and column integrity, JSON/CSV stream schemas, HTTP 403 export traversal blocks,
+//     and 301/404 reverse-proxy subpath behavior.
 package integration
 
 import (
@@ -29,15 +69,16 @@ import (
 	"github.com/edsilegx/netping/pkg/consts"
 	"github.com/edsilegx/netping/pkg/probers"
 	"github.com/edsilegx/netping/pkg/stats"
+	"github.com/edsilegx/netping/pkg/utils"
 	"github.com/edsilegx/netping/pkg/web"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	_ "modernc.org/sqlite"
 )
 
-// ==========================================
+// ==================================================
 // 1. Web & API Protocols
-// ==========================================
+// ==================================================
 
 func TestLive_HTTP_Cloudflare(t *testing.T) {
 	opts := probers.HTTPOptions{
@@ -104,9 +145,65 @@ func TestLive_gRPC_GooglePubSub(t *testing.T) {
 	assert.Contains(t, res.Diagnostics, "HTTP/2")
 }
 
-// ==========================================
+func TestLive_TCP_Cloudflare(t *testing.T) {
+	p := probers.BuildPinger(probers.FactoryOptions{
+		Protocol: consts.TCP,
+		Hostname: "1.1.1.1",
+		IP:       netip.MustParseAddr("1.1.1.1"),
+		Port:     443,
+		Timeout:  5 * time.Second,
+	})
+	res := p.Ping(context.Background())
+	require.NoError(t, res.Err)
+	assert.True(t, res.RTT > 0)
+}
+
+func TestLive_TLS_Cloudflare(t *testing.T) {
+	p := probers.BuildPinger(probers.FactoryOptions{
+		Protocol: consts.TLS,
+		Hostname: "one.one.one.one",
+		IP:       netip.MustParseAddr("1.1.1.1"),
+		Port:     443,
+		Timeout:  5 * time.Second,
+	})
+	res := p.Ping(context.Background())
+	require.NoError(t, res.Err)
+	assert.True(t, res.RTT > 0)
+	assert.Contains(t, res.Diagnostics, "TLS")
+	assert.False(t, res.CertExpiry.IsZero())
+}
+
+func TestLive_UDP_GoogleDNS(t *testing.T) {
+	p := probers.BuildPinger(probers.FactoryOptions{
+		Protocol: consts.UDP,
+		Hostname: "8.8.8.8",
+		IP:       netip.MustParseAddr("8.8.8.8"),
+		Port:     53,
+		Timeout:  5 * time.Second,
+	})
+	res := p.Ping(context.Background())
+	require.NoError(t, res.Err)
+	assert.True(t, res.RTT > 0)
+}
+
+func TestLive_ICMP_Cloudflare(t *testing.T) {
+	p := probers.BuildPinger(probers.FactoryOptions{
+		Protocol: consts.ICMP,
+		Hostname: "1.1.1.1",
+		IP:       netip.MustParseAddr("1.1.1.1"),
+		Timeout:  5 * time.Second,
+	})
+	res := p.Ping(context.Background())
+	if res.Err != nil && utils.IsPermissionError(res.Err) {
+		t.Skipf("ICMP socket requires elevated privileges in this environment: %v", res.Err)
+	}
+	require.NoError(t, res.Err)
+	assert.True(t, res.RTT > 0)
+}
+
+// ==================================================
 // 2. DNS Protocols (UDP, DoT, DoH)
-// ==========================================
+// ==================================================
 
 func TestLive_DNS_UDP_Google(t *testing.T) {
 	opts := probers.DNSQueryOptions{
@@ -158,9 +255,9 @@ func TestLive_DNS_DoH_Cloudflare(t *testing.T) {
 	assert.Contains(t, res.Diagnostics, "NOERROR")
 }
 
-// ==========================================
+// ==================================================
 // 3. Cloud Storage Buckets (S3, Azure, GCS)
-// ==========================================
+// ==================================================
 
 func TestLive_Storage_S3(t *testing.T) {
 	s := probers.NewStorageing(probers.StorageOptions{
@@ -201,9 +298,9 @@ func TestLive_Storage_GCS(t *testing.T) {
 	assert.Contains(t, res.Diagnostics, "gcs")
 }
 
-// ==========================================
+// ==================================================
 // 4. Enterprise Services (O365, LDAP, LDAPS)
-// ==========================================
+// ==================================================
 
 func TestLive_O365_Graph(t *testing.T) {
 	opts := probers.O365Options{
@@ -252,9 +349,9 @@ func TestLive_LDAPS_ForumSys(t *testing.T) {
 	}
 }
 
-// ==========================================
+// ==================================================
 // 5. Mail Services (SMTP, SMTPS, IMAPS, POP3S)
-// ==========================================
+// ==================================================
 
 func TestLive_Mail_SMTP_STARTTLS(t *testing.T) {
 	m := probers.NewMailing(probers.MailOptions{
@@ -313,9 +410,9 @@ func TestLive_Mail_POP3S(t *testing.T) {
 	assert.Contains(t, res.Diagnostics, "+OK")
 }
 
-// ==========================================
+// ==================================================
 // 6. Remote Access & File (SSH, FTP)
-// ==========================================
+// ==================================================
 
 func TestLive_SSH_GitHub(t *testing.T) {
 	s := probers.NewSSHing(probers.SSHOptions{
@@ -345,47 +442,113 @@ func TestLive_FTP_Rebex(t *testing.T) {
 	assert.Contains(t, res.Diagnostics, "Features")
 }
 
-// ==========================================
-// 7. Databases (Container Endpoints)
-// ==========================================
+func TestLive_FTPS_Rebex(t *testing.T) {
+	p := probers.BuildPinger(probers.FactoryOptions{
+		Protocol: consts.FTPS,
+		Hostname: "test.rebex.net",
+		Port:     990,
+		Timeout:  5 * time.Second,
+	})
 
+	res := p.Ping(context.Background())
+	if res.Err != nil && strings.Contains(res.Err.Error(), "quota") {
+		t.Skipf("skipping: public test.rebex.net rate limited or quota exceeded: %v", res.Err)
+		return
+	}
+	require.NoError(t, res.Err)
+	assert.Contains(t, res.Diagnostics, "Features")
+	assert.Contains(t, res.Diagnostics, "TLS")
+}
+
+// ==================================================
+// 7. Databases (Container Endpoints)
+// ==================================================
+
+// dockerHost is the default WSL Docker host used on Windows environments when
+// NETPING_IT_DOCKER_HOST is not explicitly set.
 const dockerHost = "cs-main-wsl001.csysinet.com"
 
-func ensureDockerDBContainers(t *testing.T) {
-	t.Helper()
+// getDockerHost resolves the target host for Docker-backed integration services
+// from NETPING_IT_DOCKER_HOST, falling back to dockerHost on Windows or loopback on POSIX.
+func getDockerHost() string {
+	if envHost := strings.TrimSpace(os.Getenv("NETPING_IT_DOCKER_HOST")); envHost != "" {
+		return envHost
+	}
+	if runtime.GOOS == "windows" {
+		return dockerHost
+	}
+	return "127.0.0.1"
+}
+
+// runDockerCmd builds an exec.Cmd for Docker CLI operations, routing through
+// `wsl docker` when running on Windows hosts.
+func runDockerCmd(args ...string) *exec.Cmd {
 	cmdName := "docker"
-	args := []string{"start", "mysqldb", "postgresdb", "postgresqldb", "mssqldb", "oracledb", "hanadb"}
 	if runtime.GOOS == "windows" {
 		cmdName = "wsl"
 		args = append([]string{"docker"}, args...)
 	}
-	if out, err := exec.Command(cmdName, args...).CombinedOutput(); err != nil {
+	return exec.Command(cmdName, args...)
+}
+
+// ensureDockerService ensures the named container is running, starting an existing
+// stopped container or creating a new one from image and runArgs if needed.
+func ensureDockerService(t *testing.T, containerName, image string, runArgs ...string) {
+	t.Helper()
+	out, err := runDockerCmd("inspect", "-f", "{{.State.Running}}", containerName).Output()
+	if err == nil && strings.TrimSpace(string(out)) == "true" {
+		return
+	}
+	// If container exists in stopped/exited state, try starting it first.
+	if err == nil {
+		if startOut, startErr := runDockerCmd("start", containerName).CombinedOutput(); startErr == nil {
+			return
+		} else {
+			t.Logf("docker start %s failed (%v): %s; recreating", containerName, startErr, strings.TrimSpace(string(startOut)))
+			_ = runDockerCmd("rm", "-f", containerName).Run()
+		}
+	}
+	args := append([]string{"run", "-d", "--name", containerName}, runArgs...)
+	args = append(args, image)
+	if runOut, runErr := runDockerCmd(args...).CombinedOutput(); runErr != nil {
+		t.Logf("docker run %s failed (%v): %s", containerName, runErr, strings.TrimSpace(string(runOut)))
+	}
+}
+
+// ensureDockerDBContainers attempts a best-effort start of pre-provisioned enterprise
+// database containers (MySQL, PostgreSQL, MSSQL, Oracle, SAP HANA) before DB tests run.
+func ensureDockerDBContainers(t *testing.T) {
+	t.Helper()
+	args := []string{"start", "mysqldb", "postgresqldb", "mssqldb", "oracledb", "hanadb"}
+	if out, err := runDockerCmd(args...).CombinedOutput(); err != nil {
 		t.Logf("docker start skipped or partial (%v): %s", err, strings.TrimSpace(string(out)))
 	}
 }
 
+// waitForPort polls host:port via TCP until a connection succeeds or timeout expires.
 func waitForPort(host string, port int, timeout time.Duration) bool {
 	deadline := time.Now().Add(timeout)
 	for time.Now().Before(deadline) {
 		conn, err := net.DialTimeout("tcp", net.JoinHostPort(host, strconv.Itoa(port)), 2*time.Second)
 		if err == nil {
-			conn.Close()
+			_ = conn.Close()
 			return true
 		}
-		time.Sleep(2 * time.Second)
+		time.Sleep(1 * time.Second)
 	}
 	return false
 }
 
 func TestLive_DB_PostgreSQL(t *testing.T) {
 	ensureDockerDBContainers(t)
-	if !waitForPort(dockerHost, 5432, 5*time.Second) {
-		t.Skipf("PostgreSQL on %s:5432 is not accessible", dockerHost)
+	host := getDockerHost()
+	if !waitForPort(host, 5432, 10*time.Second) {
+		t.Skipf("PostgreSQL on %s:5432 is not accessible", host)
 	}
 
 	db := probers.NewDBing(probers.DBOptions{
 		Type:     probers.PostgreSQL,
-		Hostname: dockerHost,
+		Hostname: host,
 		Port:     5432,
 		Timeout:  5 * time.Second,
 	})
@@ -397,13 +560,14 @@ func TestLive_DB_PostgreSQL(t *testing.T) {
 
 func TestLive_DB_MySQL(t *testing.T) {
 	ensureDockerDBContainers(t)
-	if !waitForPort(dockerHost, 3306, 5*time.Second) {
-		t.Skipf("MySQL on %s:3306 is not accessible", dockerHost)
+	host := getDockerHost()
+	if !waitForPort(host, 3306, 10*time.Second) {
+		t.Skipf("MySQL on %s:3306 is not accessible", host)
 	}
 
 	db := probers.NewDBing(probers.DBOptions{
 		Type:     probers.MySQL,
-		Hostname: dockerHost,
+		Hostname: host,
 		Port:     3306,
 		Timeout:  5 * time.Second,
 	})
@@ -415,13 +579,14 @@ func TestLive_DB_MySQL(t *testing.T) {
 
 func TestLive_DB_MSSQL(t *testing.T) {
 	ensureDockerDBContainers(t)
-	if !waitForPort(dockerHost, 1433, 5*time.Second) {
-		t.Skipf("MSSQL on %s:1433 is not accessible", dockerHost)
+	host := getDockerHost()
+	if !waitForPort(host, 1433, 10*time.Second) {
+		t.Skipf("MSSQL on %s:1433 is not accessible", host)
 	}
 
 	db := probers.NewDBing(probers.DBOptions{
 		Type:     probers.MSSQL,
-		Hostname: dockerHost,
+		Hostname: host,
 		Port:     1433,
 		Timeout:  5 * time.Second,
 	})
@@ -433,13 +598,14 @@ func TestLive_DB_MSSQL(t *testing.T) {
 
 func TestLive_DB_Oracle(t *testing.T) {
 	ensureDockerDBContainers(t)
-	if !waitForPort(dockerHost, 1521, 5*time.Second) {
-		t.Skipf("Oracle on %s:1521 is not accessible", dockerHost)
+	host := getDockerHost()
+	if !waitForPort(host, 1521, 15*time.Second) {
+		t.Skipf("Oracle on %s:1521 is not accessible", host)
 	}
 
 	db := probers.NewDBing(probers.DBOptions{
 		Type:        probers.Oracle,
-		Hostname:    dockerHost,
+		Hostname:    host,
 		Port:        1521,
 		ServiceName: "FREE",
 		Timeout:     5 * time.Second,
@@ -452,14 +618,15 @@ func TestLive_DB_Oracle(t *testing.T) {
 
 func TestLive_DB_SAPHANA(t *testing.T) {
 	ensureDockerDBContainers(t)
+	host := getDockerHost()
 	port := 39013
-	if !waitForPort(dockerHost, port, 5*time.Second) {
-		t.Skipf("SAP HANA on %s:%d is not accessible", dockerHost, port)
+	if !waitForPort(host, port, 30*time.Second) {
+		t.Skipf("SAP HANA on %s:%d is not accessible", host, port)
 	}
 
 	db := probers.NewDBing(probers.DBOptions{
 		Type:     probers.SAPHANA,
-		Hostname: dockerHost,
+		Hostname: host,
 		Port:     uint16(port),
 		Timeout:  5 * time.Second,
 	})
@@ -467,17 +634,19 @@ func TestLive_DB_SAPHANA(t *testing.T) {
 	res := db.Ping(context.Background())
 	assert.NoError(t, res.Err)
 	assert.Contains(t, res.Diagnostics, "SAP HANA")
+	assert.Contains(t, res.Diagnostics, "SystemDB SQL")
 }
 
 func TestLive_DB_SAPHANA_Port39013(t *testing.T) {
 	ensureDockerDBContainers(t)
-	if !waitForPort(dockerHost, 39013, 5*time.Second) {
-		t.Skipf("SAP HANA on %s:39013 is not accessible", dockerHost)
+	host := getDockerHost()
+	if !waitForPort(host, 39013, 30*time.Second) {
+		t.Skipf("SAP HANA on %s:39013 is not accessible", host)
 	}
 
 	db := probers.NewDBing(probers.DBOptions{
 		Type:     probers.SAPHANA,
-		Hostname: dockerHost,
+		Hostname: host,
 		Port:     39013,
 		Timeout:  5 * time.Second,
 	})
@@ -488,10 +657,12 @@ func TestLive_DB_SAPHANA_Port39013(t *testing.T) {
 	assert.Contains(t, res.Diagnostics, "SystemDB SQL")
 }
 
-// ==========================================
+// ==================================================
 // 8. CLI Flag Combinations End-to-End Tests
-// ==========================================
+// ==================================================
 
+// TestLive_CLI_FlagCombinations_E2E verifies config.ParseConfig across representative
+// reporting, retry/SLA, DNS, HTTP send/expect, web/metrics, DB/mail, and multi-target CLI flags.
 func TestLive_CLI_FlagCombinations_E2E(t *testing.T) {
 	tempDir := t.TempDir()
 	csvPath := filepath.Join(tempDir, "e2e.csv")
@@ -658,6 +829,12 @@ func TestLive_CLI_FlagCombinations_E2E(t *testing.T) {
 	})
 }
 
+// ==================================================
+// 9. Multi-Target Fleet & Output Formats E2E Tests
+// ==================================================
+
+// TestLive_MultiTarget_Parallel_Fleet_E2E probes heterogeneous HTTPS, DNS, and SSH
+// targets concurrently via MultiProber and verifies per-worker success counts.
 func TestLive_MultiTarget_Parallel_Fleet_E2E(t *testing.T) {
 	// Parallel multi-target probe across Public DNS and Web endpoints
 	targets := []struct {
@@ -727,6 +904,8 @@ func TestLive_MultiTarget_Parallel_Fleet_E2E(t *testing.T) {
 	}
 }
 
+// TestLive_DB_All5Protocols_Concurrent_E2E concurrently probes PostgreSQL, MySQL,
+// MSSQL, Oracle, and SAP HANA containers through MultiProber and verifies zero failures.
 func TestLive_DB_All5Protocols_Concurrent_E2E(t *testing.T) {
 	ensureDockerDBContainers(t)
 
@@ -771,19 +950,20 @@ func TestLive_DB_All5Protocols_Concurrent_E2E(t *testing.T) {
 		},
 	}
 
+	host := getDockerHost()
 	var workers []probers.TargetWorker
 	for _, dt := range dbTargets {
 		pinger := probers.NewDBing(probers.DBOptions{
 			Type:        dt.dbType,
-			Hostname:    dockerHost,
+			Hostname:    host,
 			Port:        dt.port,
 			ServiceName: dt.serviceName,
 			Timeout:     5 * time.Second,
 		})
 
 		workers = append(workers, probers.TargetWorker{
-			Target:      fmt.Sprintf("%s:%d", dockerHost, dt.port),
-			Host:        dockerHost,
+			Target:      fmt.Sprintf("%s:%d", host, dt.port),
+			Host:        host,
 			Port:        dt.port,
 			Protocol:    dt.protocol,
 			ServiceName: dt.serviceName,
@@ -813,6 +993,8 @@ func TestLive_DB_All5Protocols_Concurrent_E2E(t *testing.T) {
 	}
 }
 
+// TestLive_MultiTarget_Outputs_AllFormats_E2E validates end-to-end multi-target
+// serialization and structural parsing across CSV, TSV, SQLite3, pretty JSON, JSONL, and NDJSON.
 func TestLive_MultiTarget_Outputs_AllFormats_E2E(t *testing.T) {
 	tempDir := t.TempDir()
 
@@ -1434,10 +1616,13 @@ func TestLive_MultiTarget_Outputs_AllFormats_E2E(t *testing.T) {
 	})
 }
 
-// ==========================================
+// ==================================================
 // 10. Live Web Server & REST API End-to-End Tests
-// ==========================================
+// ==================================================
 
+// TestLive_Web_REST_API_Full_E2E boots an isolated web.Server on loopback and
+// exercises dashboard HTML, health, metrics, targets, pagination, Swagger/OpenAPI,
+// history config, JSON/CSV streaming, sandboxed host exports, and telemetry reset.
 func TestLive_Web_REST_API_Full_E2E(t *testing.T) {
 	st := stats.NewStatistics(stats.Options{
 		Hostname: "api-e2e.example.com",
@@ -1640,6 +1825,9 @@ func TestLive_Web_REST_API_Full_E2E(t *testing.T) {
 	})
 }
 
+// TestLive_Web_ReverseProxy_URLPrefix_E2E verifies subpath routing under --url-prefix
+// (/probe), including trailing-slash 301 redirects, prefixed API/SSE/docs endpoints,
+// and 404 rejection of unprefixed paths.
 func TestLive_Web_ReverseProxy_URLPrefix_E2E(t *testing.T) {
 	st := stats.NewStatistics(stats.Options{
 		Hostname: "subpath-e2e.example.com",
@@ -1769,9 +1957,9 @@ func TestLive_Web_ReverseProxy_URLPrefix_E2E(t *testing.T) {
 	})
 }
 
-// ==========================================
+// ==================================================
 // 14. Kerberos KDC Container E2E Integration
-// ==========================================
+// ==================================================
 
 const (
 	kdcContainerName = "kdc-e2e-server"
@@ -1779,45 +1967,20 @@ const (
 	kdcRealm         = "EXAMPLE.COM"
 )
 
+// getKDCHost resolves the Docker host address serving the Kerberos KDC container.
 func getKDCHost() string {
-	if runtime.GOOS == "windows" {
-		return dockerHost
-	}
-	return "127.0.0.1"
+	return getDockerHost()
 }
 
-func runDockerCmd(args ...string) *exec.Cmd {
-	cmdName := "docker"
-	if runtime.GOOS == "windows" {
-		cmdName = "wsl"
-		args = append([]string{"docker"}, args...)
-	}
-	return exec.Command(cmdName, args...)
-}
-
+// ensureDockerKDCContainer starts or provisions the Kerberos v5 KDC test container.
 func ensureDockerKDCContainer(t *testing.T) {
-	// 1. Check if container is already running
-	out, err := runDockerCmd("inspect", "-f", "{{.State.Running}}", kdcContainerName).Output()
-	if err == nil && strings.TrimSpace(string(out)) == "true" {
-		return
-	}
-
-	// 2. Remove any stopped/stale container
-	_ = runDockerCmd("rm", "-f", kdcContainerName).Run()
-
-	// 3. Start fresh KDC container
-	startCmd := runDockerCmd("run", "-d",
-		"--name", kdcContainerName,
+	ensureDockerService(t, kdcContainerName, kdcImage,
 		"-p", "88:88/tcp",
 		"-p", "88:88/udp",
 		"-e", "KRB5_REALM="+kdcRealm,
 		"-e", "KRB5_KDC=127.0.0.1",
 		"-e", "KRB5_PASS=AdminPassword123!",
-		kdcImage,
 	)
-	if err := startCmd.Run(); err != nil {
-		t.Logf("Docker KDC container launch returned: %v", err)
-	}
 }
 
 func TestLive_Kerberos_TCP_E2E(t *testing.T) {
@@ -1902,6 +2065,9 @@ func TestLive_Kerberos_CLI_Diags_E2E(t *testing.T) {
 	assert.Contains(t, out, "ClockSkew:")
 }
 
+// ==================================================
+// 15. SSO, Cloud Identity, KMS/Vault, Cache/NoSQL & CLI E2E
+// ==================================================
 // ---------------------------------------------------------
 // SSO (OIDC, SAML 2.0, OAuth 2.0) Integration Suite
 // ---------------------------------------------------------
@@ -2026,21 +2192,108 @@ func TestLive_GCPKMS_E2E(t *testing.T) {
 }
 
 func TestLive_HashiCorpVault_E2E(t *testing.T) {
+	ensureDockerService(t, "netping-vault", "hashicorp/vault:latest",
+		"-p", "8200:8200",
+		"-e", "VAULT_DEV_ROOT_TOKEN_ID=myroot",
+	)
+	host := getDockerHost()
+	if !waitForPort(host, 8200, 15*time.Second) {
+		t.Skipf("HashiCorp Vault container not running on %s:8200; skipping live test", host)
+	}
+
 	p := probers.BuildPinger(probers.FactoryOptions{
 		Protocol: consts.VAULT,
-		Hostname: "127.0.0.1",
+		Hostname: host,
 		Port:     8200,
-		Timeout:  3 * time.Second,
+		Timeout:  5 * time.Second,
 	})
 
 	res := p.Ping(context.Background())
-	if res.Err != nil {
-		t.Skip("HashiCorp Vault container not running on 127.0.0.1:8200; skipping live test")
-	}
+	require.NoError(t, res.Err)
 	assert.Equal(t, 200, res.HTTPStatus)
 	assert.True(t, res.RTT > 0)
 	assert.Contains(t, res.Diagnostics, "Vault: HashiCorp Vault")
 	assert.Contains(t, res.Diagnostics, "Role: Active Primary Leader")
+}
+
+func TestLive_Redis_Docker_E2E(t *testing.T) {
+	ensureDockerService(t, "netping-redis", "redis:alpine", "-p", "6379:6379")
+	host := getDockerHost()
+	if !waitForPort(host, 6379, 10*time.Second) {
+		t.Skipf("Redis on %s:6379 is not accessible", host)
+	}
+
+	p := probers.BuildPinger(probers.FactoryOptions{
+		Protocol: consts.REDIS,
+		Hostname: host,
+		Port:     6379,
+		Timeout:  5 * time.Second,
+	})
+	res := p.Ping(context.Background())
+	require.NoError(t, res.Err)
+	assert.True(t, res.RTT > 0)
+	assert.Contains(t, res.Diagnostics, "Version:")
+	assert.Contains(t, res.Diagnostics, "Role:")
+
+	binPath := ensureTestBinary(t)
+	cmd := exec.Command(binPath, "--host", host, "--port", "6379", "--protocol", "redis", "--count", "1", "--diags")
+	out, err := cmd.CombinedOutput()
+	require.NoError(t, err, "output: %s", string(out))
+	assert.Contains(t, string(out), "Reply from")
+	assert.Contains(t, string(out), "Role:")
+}
+
+func TestLive_Memcached_Docker_E2E(t *testing.T) {
+	ensureDockerService(t, "netping-memcached", "memcached:alpine", "-p", "11211:11211")
+	host := getDockerHost()
+	if !waitForPort(host, 11211, 10*time.Second) {
+		t.Skipf("Memcached on %s:11211 is not accessible", host)
+	}
+
+	p := probers.BuildPinger(probers.FactoryOptions{
+		Protocol: consts.MEMCACHED,
+		Hostname: host,
+		Port:     11211,
+		Timeout:  5 * time.Second,
+	})
+	res := p.Ping(context.Background())
+	require.NoError(t, res.Err)
+	assert.True(t, res.RTT > 0)
+	assert.Contains(t, res.Diagnostics, "Version:")
+	assert.Contains(t, res.Diagnostics, "Conns:")
+
+	binPath := ensureTestBinary(t)
+	cmd := exec.Command(binPath, "--host", host, "--port", "11211", "--protocol", "memcached", "--count", "1", "--diags")
+	out, err := cmd.CombinedOutput()
+	require.NoError(t, err, "output: %s", string(out))
+	assert.Contains(t, string(out), "Reply from")
+	assert.Contains(t, string(out), "Conns:")
+}
+
+func TestLive_MongoDB_Direct_Docker_E2E(t *testing.T) {
+	ensureDockerService(t, "netping-mongo", "mongo:8.0", "-p", "27017:27017")
+	host := getDockerHost()
+	if !waitForPort(host, 27017, 15*time.Second) {
+		t.Skipf("MongoDB on %s:27017 is not accessible", host)
+	}
+
+	p := probers.BuildPinger(probers.FactoryOptions{
+		Protocol: consts.MONGODB,
+		Hostname: host,
+		Port:     27017,
+		Timeout:  5 * time.Second,
+	})
+	res := p.Ping(context.Background())
+	require.NoError(t, res.Err)
+	assert.True(t, res.RTT > 0)
+	assert.Contains(t, res.Diagnostics, "MongoDB")
+
+	binPath := ensureTestBinary(t)
+	cmd := exec.Command(binPath, "--host", host, "--port", "27017", "--protocol", "mongodb", "--count", "1", "--diags")
+	out, err := cmd.CombinedOutput()
+	require.NoError(t, err, "output: %s", string(out))
+	assert.Contains(t, string(out), "Reply from")
+	assert.Contains(t, string(out), "MongoDB")
 }
 
 func TestLive_Entra_CLI_Diags_E2E(t *testing.T) {
@@ -2097,6 +2350,8 @@ func TestLive_HTTP_Method_UA_CLI_E2E(t *testing.T) {
 	assert.Contains(t, out, "Status: 200 OK")
 }
 
+// TestLive_MongoDB_SRV_Atlas_E2E verifies both programmatic DNS SRV cluster discovery
+// via config.ResolveMongoSRV and CLI execution against a mongodb+srv:// Atlas URI.
 func TestLive_MongoDB_SRV_Atlas_E2E(t *testing.T) {
 	// Test programmatic SRV lookup for Atlas cluster
 	targets, err := config.ResolveMongoSRV("gfusw-qecm300-gdwxy.gcp.mongodb.net", "", "")

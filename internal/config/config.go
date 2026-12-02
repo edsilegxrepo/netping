@@ -34,6 +34,11 @@ import (
 	"github.com/edsilegx/netping/pkg/utils"
 )
 
+// ==================================================
+// Constants & Configuration Types
+// ==================================================
+
+// minProbeInterval enforces a floor on probe cadence to prevent tight spin-loops.
 const minProbeInterval = 2 * time.Millisecond
 
 // TargetConfig represents an individual resolved probe target.
@@ -121,6 +126,10 @@ type Config struct {
 	WAFMode                    bool
 }
 
+// ==================================================
+// CLI Entry & Configuration Parsing
+// ==================================================
+
 // ProcessUserInput gets and validate user input
 func ProcessUserInput() Config {
 	flag.CommandLine.Usage = usage
@@ -164,6 +173,8 @@ func ParseConfig(fs *flag.FlagSet, args []string) (*Config, error) {
 	return parseConfigFromParsed(fs, opts)
 }
 
+// parseConfigFromParsed validates parsed flag values, resolves target pools and DNS/NIC settings,
+// loads any custom TLS CA bundle, and constructs a normalized Config struct.
 func parseConfigFromParsed(fs *flag.FlagSet, opts flagOptions) (*Config, error) {
 	if *opts.useIPv4 && *opts.useIPv6 {
 		return nil, fmt.Errorf("only one IP version can be specified")
@@ -246,6 +257,7 @@ func parseConfigFromParsed(fs *flag.FlagSet, opts flagOptions) (*Config, error) 
 	}
 	wafMode := *opts.waf
 
+	// In WAF mode, raise the default 1s timeout to 5s unless the user explicitly passed --timeout.
 	timeoutVal := *opts.timeout
 	timeoutFlagProvided := false
 	fs.Visit(func(f *flag.Flag) {
@@ -313,6 +325,7 @@ func parseConfigFromParsed(fs *flag.FlagSet, opts flagOptions) (*Config, error) 
 	format := strings.ToLower(strings.TrimSpace(*opts.outputFormat))
 	filePath := strings.TrimSpace(*opts.outputFile)
 
+	// Auto-detect output format from file extension when --output-format is omitted.
 	if format == "" && filePath != "" {
 		ext := strings.ToLower(filepath.Ext(filePath))
 		switch ext {
@@ -472,6 +485,12 @@ func parseConfigFromParsed(fs *flag.FlagSet, opts flagOptions) (*Config, error) 
 	return cfg, nil
 }
 
+// ==================================================
+// Normalization Helpers
+// ==================================================
+
+// normalizeURLPrefix canonicalizes a reverse-proxy subpath to a leading-slash,
+// no-trailing-slash form (or "" when empty or "/").
 func normalizeURLPrefix(raw string) string {
 	clean := strings.TrimSpace(raw)
 	if clean == "" || clean == "/" {

@@ -1,8 +1,9 @@
 // Test Strategy (pkg/utils):
-//  1. Conversions & Formatting: Validate nanosecond-to-millisecond conversions and human-friendly duration strings.
-//  2. Statistical Percentiles: Test nearest-rank percentile interpolation across odd, even, and edge-case datasets.
-//  3. Error Taxonomy: Validate deterministic categorization of net.OpError, syscall errors, timeouts, and custom errors.
-//  4. Sparkline Visualization: Validate UTF-8 bucket scaling and rendering under varying numeric distributions.
+//  1. Conversions, Formatting & Streaks: Validate nanosecond/second conversions, MaxDuration, human-friendly DurationToString grammar, and SetLongestDuration replacement rules.
+//  2. Statistical Percentiles & Jitter: Test linear-interpolated percentile ranks (including empty/0/100 bounds) and RFC 3550 jitter edge cases.
+//  3. Error Taxonomy: Validate deterministic categorization of nil, refused, unreachable, timeout, and DNS resolution errors.
+//  4. Sparkline & Output Sanitization: Validate UTF-8 sparkline scaling, single-line control/ANSI/DEL stripping, and CWE-1236 CSV formula neutralization.
+//  5. Isolation: Uses pure table-driven inputs and in-memory structs with no network, filesystem, or clock dependencies.
 package utils
 
 import (
@@ -13,6 +14,10 @@ import (
 	"github.com/edsilegx/netping/pkg/stats"
 	"github.com/stretchr/testify/assert"
 )
+
+// ==================================================
+// Time, Duration & Streak Helpers
+// ==================================================
 
 func TestNanoToMillisecond(t *testing.T) {
 	tests := []struct {
@@ -85,6 +90,10 @@ func TestSetLongestDuration(t *testing.T) {
 	assert.Equal(t, 10*time.Second, longest.Duration)
 }
 
+// ==================================================
+// Percentiles & Jitter
+// ==================================================
+
 func TestCalculatePercentile(t *testing.T) {
 	samples := []float32{10, 20, 30, 40, 50, 60, 70, 80, 90, 100}
 
@@ -110,6 +119,10 @@ func TestCalculateJitter(t *testing.T) {
 	assert.Equal(t, float32(0), CalculateJitter(nil))
 }
 
+// ==================================================
+// Error Classification
+// ==================================================
+
 func TestClassifyError(t *testing.T) {
 	assert.Equal(t, "Connection Refused", ClassifyError(errors.New("dial tcp 127.0.0.1:80: connectex: No connection could be made because the target machine actively refused it.")))
 	assert.Equal(t, "Host Unreachable", ClassifyError(errors.New("dial tcp: host unreachable")))
@@ -117,6 +130,10 @@ func TestClassifyError(t *testing.T) {
 	assert.Equal(t, "DNS Resolution Failed", ClassifyError(errors.New("lookup example.com: no such host")))
 	assert.Equal(t, "", ClassifyError(nil))
 }
+
+// ==================================================
+// Sparklines & Output Sanitization
+// ==================================================
 
 func TestGenerateSparkline(t *testing.T) {
 	samples := []float32{10, 20, 50, 80, 100}

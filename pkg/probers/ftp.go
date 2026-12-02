@@ -1,3 +1,20 @@
+// File: pkg/probers/ftp.go
+//
+// Objectives:
+//   - Implement FTP and FTPS (implicit TLS 990 and explicit AUTH TLS on port 21)
+//     probing with banner validation and RFC 2389 FEAT extension harvesting.
+//
+// Core Components:
+//   - FTPOptions: Host/IP, port, implicit/explicit TLS flags, and dialer config.
+//   - FTPing: Pinger implementation driving the FTP control channel handshake.
+//   - readFTPResponse: Multi-line RFC 959 FTP control-reply reader.
+//
+// Functionality & Data Flow:
+//   - NewFTPing defaults port 990 for implicit FTPS or 21 otherwise.
+//   - Ping dials TCP or implicit TLS, validates the 220 welcome banner,
+//     optionally negotiates AUTH TLS (234) and re-wraps the buffered reader over
+//     the upgraded TLS connection, queries FEAT (211), and sends QUIT.
+
 package probers
 
 import (
@@ -11,6 +28,10 @@ import (
 	"strings"
 	"time"
 )
+
+// ============================================================================
+// Types & Constructors
+// ============================================================================
 
 // FTPOptions holds configuration for the FTP/FTPS prober.
 type FTPOptions struct {
@@ -67,6 +88,10 @@ func NewFTPing(opts FTPOptions) *FTPing {
 	}
 }
 
+// ============================================================================
+// Helpers
+// ============================================================================
+
 // readFTPResponse reads a standard FTP single-line or multi-line response (e.g. "220-..." followed by "220 ...").
 func readFTPResponse(reader *bufio.Reader) (string, []string, error) {
 	var lines []string
@@ -81,6 +106,7 @@ func readFTPResponse(reader *bufio.Reader) (string, []string, error) {
 		lines = append(lines, trimmed)
 		lastLine = trimmed
 
+		// RFC 959 terminates a reply when the 3-digit status code is followed by a space (or EOL).
 		if len(trimmed) >= 4 && trimmed[3] == ' ' && (trimmed[0] >= '1' && trimmed[0] <= '5') {
 			break
 		}
@@ -91,6 +117,10 @@ func readFTPResponse(reader *bufio.Reader) (string, []string, error) {
 
 	return lastLine, lines, nil
 }
+
+// ============================================================================
+// Core Probing Logic
+// ============================================================================
 
 // Ping connects to the FTP server, harvests the 220 banner, negotiates TLS/STARTTLS, queries FEAT capabilities, and measures RTT.
 func (f *FTPing) Ping(ctx context.Context) ProbeResult {
@@ -192,11 +222,13 @@ func (f *FTPing) Ping(ctx context.Context) ProbeResult {
 		cipherName := tls.CipherSuiteName(tlsState.CipherSuite)
 		diagParts = append(diagParts, fmt.Sprintf("AUTH TLS: %s (%s)", tlsName, cipherName))
 
+		// Replace reader/conn with the TLS-wrapped control channel so FEAT/QUIT run encrypted.
 		reader = bufio.NewReader(tlsConn)
 		conn = tlsConn
 	}
 
 	// Send FEAT command to harvest server feature extensions (RFC 2389)
+	// Use half the probe timeout so an unsupported/stalled FEAT does not fail the whole probe.
 	_ = conn.SetDeadline(time.Now().Add(f.timeout / 2))
 	if _, err := conn.Write([]byte("FEAT\r\n")); err == nil {
 		lastFeat, featLines, err := readFTPResponse(reader)

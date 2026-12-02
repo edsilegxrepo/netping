@@ -1,3 +1,23 @@
+// File: pkg/probers/o365.go
+//
+// Objectives:
+//   - Implement Microsoft 365 / Exchange Online / Microsoft Graph / Entra ID
+//     Front Door health probing over HTTPS with httptrace phase timings.
+//
+// Core Components:
+//   - O365Options: Target endpoint, TLS, timeout, and dialer configuration.
+//   - O365ing: Pinger implementation selecting service-specific unauthenticated
+//     metadata/autodiscover paths and harvesting Exchange/Graph headers.
+//
+// Functionality & Data Flow:
+//   - NewO365ing defaults to outlook.office365.com:443, chooses the appropriate
+//     unauthenticated probe path (/v1.0/$metadata for Graph, OIDC discovery for
+//     login.microsoftonline.com, or Autodiscover JSON otherwise), and disables
+//     keep-alives and redirects.
+//   - Ping traces DNS/TCP/TLS timings via HTTPTraceCollector, discards up to
+//     4 KiB of response body, and extracts TLS, Server, X-FEServer,
+//     X-CalculatedBETarget, request-id, and certificate expiry diagnostics.
+
 package probers
 
 import (
@@ -15,6 +35,11 @@ import (
 	"github.com/edsilegx/netping/pkg/consts"
 )
 
+// ============================================================================
+// Types & Constructors
+// ============================================================================
+
+// O365Options configures a Microsoft 365 service endpoint prober instance.
 type O365Options struct {
 	Hostname   string
 	IP         netip.Addr
@@ -88,6 +113,10 @@ func NewO365ing(opts O365Options) *O365ing {
 		httpClient: client,
 	}
 }
+
+// ============================================================================
+// Core Probing Logic
+// ============================================================================
 
 // Ping executes an unauthenticated HTTP GET request against Microsoft 365 Front Door and measures timing breakdown.
 func (o *O365ing) Ping(ctx context.Context) ProbeResult {

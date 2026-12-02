@@ -1,3 +1,26 @@
+// File: pkg/probers/winrm.go
+//
+// Objectives:
+//   - Probe Windows Remote Management (WinRM / WS-Management) HTTP and HTTPS endpoints
+//     on standard ports 5985 (HTTP) and 5986 (HTTPS).
+//   - Send an unauthenticated WS-Management `Identify` SOAP 1.2 envelope and classify both
+//     200 OK XML metadata and 401 `WWW-Authenticate` challenges as live service indicators.
+//
+// Core Components:
+//   - wsmanIdentifyRequest: Standard DMTF WS-Management Identify SOAP request payload.
+//   - WinRMOptions / WinRMing / WSManIdentifyResponse: Prober options, Pinger, and XML schema.
+//   - Ping / buildTargetURL: Traced SOAP POST execution and `/wsman` endpoint resolution.
+//   - parseDiagnostics / containsString: XML identity extraction, AuthScheme deduplication,
+//     Server header reporting, and TLS telemetry formatting.
+//
+// Functionality & Data Flow:
+//   1. `NewWinRMing` defaults ports (5986 if `UseTLS`, else 5985), timeout (5s), and a
+//      non-keepalive HTTP client capped at 3 redirects with optional IP-pinned dialing.
+//   2. `Ping` POSTs `wsmanIdentifyRequest` (`application/soap+xml;charset=UTF-8`) to `/wsman`
+//      and accepts HTTP 200 or 401 (auth challenge) as operational responses.
+//   3. `parseDiagnostics` extracts vendor/OS/protocol versions, `SecurityProfiles`, unique
+//      `WWW-Authenticate` schemes, `Server` banner, and TLS details.
+
 // Package probers implements network and application-layer diagnostic probers for netping.
 package probers
 
@@ -18,6 +41,10 @@ import (
 
 	"github.com/edsilegx/netping/pkg/consts"
 )
+
+// ==================================================
+// Protocol Constants, Options & Schemas
+// ==================================================
 
 // Standard WS-Management Identify SOAP request envelope
 const wsmanIdentifyRequest = `<?xml version="1.0" encoding="UTF-8"?>
@@ -65,6 +92,10 @@ type WSManIdentifyResponse struct {
 	ProductVersion   string   `xml:"Body>IdentifyResponse>ProductVersion"`
 	SecurityProfiles []string `xml:"Body>IdentifyResponse>SecurityProfiles>SecurityProfileName"`
 }
+
+// ==================================================
+// Constructor & Probe Execution
+// ==================================================
 
 // NewWinRMing constructs an initialized WinRMing prober.
 func NewWinRMing(opts WinRMOptions) *WinRMing {
@@ -230,6 +261,10 @@ func (w *WinRMing) buildTargetURL() (*url.URL, error) {
 	return parsed, nil
 }
 
+// ==================================================
+// Diagnostics & Helpers
+// ==================================================
+
 // parseDiagnostics parses WS-Management XML and HTTP headers into structured diagnostic lines.
 func (w *WinRMing) parseDiagnostics(resp *http.Response, body []byte, tlsState *tls.ConnectionState) string {
 	var lines []string
@@ -282,6 +317,7 @@ func (w *WinRMing) parseDiagnostics(resp *http.Response, body []byte, tlsState *
 	return strings.Join(lines, " | ")
 }
 
+// containsString performs a case-insensitive membership check for val in slice.
 func containsString(slice []string, val string) bool {
 	for _, s := range slice {
 		if strings.EqualFold(s, val) {

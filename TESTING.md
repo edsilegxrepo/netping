@@ -12,8 +12,8 @@ This document outlines the testing architecture, suite structure, positive/negat
 1. **Deterministic Execution**: Zero flaky tests. Timeouts, backoffs, and retries use controllable monotonic clocks and explicit context deadlines.
 2. **Isolation & Ephemeral Artifacts**: All filesystem outputs (CSV, TSV, SQLite3, Keystores) write strictly to temporary directories created via `t.TempDir()`.
 3. **Zero Data Races**: Every package must execute cleanly under Go's race detector (`go test -race`).
-4. **Wire-Level Mock Protocol Handshakes**: All 51 Layer 3 to Layer 7 probers are validated against in-memory TCP/TLS/HTTP/DNS mock servers simulating real-world server responses, handshake errors, and latency breakdowns.
-5. **Memory Sanitization Validation**: Cryptographic buffers containing raw API keys are validated for zero-byte memory overwriting (`auth.ZeroBytes`).
+4. **Wire-Level Mock Protocol Handshakes**: All 60 Layer 3 to Layer 7 protocol identifiers are validated against in-memory TCP/TLS/UDP/HTTP/DNS mock servers simulating real-world server responses, handshake errors, and latency breakdowns.
+5. **Session & Boundary Validation**: Bearer token files (`0o400`), constant-time SHA-256 checks, 100-entry LRU session expiration, sliding-window rate limits, export directory sandboxing, and Playwright browser DOM XSS escaping are verified end-to-end.
 
 ```mermaid
 graph TB
@@ -21,22 +21,23 @@ graph TB
         UnitTestRunner["Go Unit Test Engine (go test ./...)"]
         RaceDetector["Race Detector (-race)"]
         IntegrationHarness["Integration Suite (-tags=integration)"]
+        PlaywrightUI["Playwright Browser Suite (make test-ui)"]
     end
 
-    subgraph MockServices ["In-Memory Wire Mock Servers"]
+    subgraph MockServices ["In-Memory Wire Mock & Docker Fixtures"]
         TCPMock["TCP/TLS Listener Fixtures"]
         HTTPMock["httptest.Server (HTTP/1.1 & HTTP/2)"]
-        DBMock["Database Protocol Mock (PG/MySQL/MSSQL/Mongo/HANA)"]
-        QueueMock["Broker Mock (Kafka ApiVersions / AMQP Start)"]
+        DBMock["Docker DBs & Wire Mocks (PG/MySQL/MSSQL/Oracle/HANA/Mongo)"]
+        QueueMock["Docker Cache/Vault/KDC & Broker Mocks"]
         DNSMock["In-Memory DNS Resolver"]
     end
 
     subgraph TargetModules ["Tested System Modules"]
-        Probers["pkg/probers (49 L3-L7 Handshakes)"]
+        Probers["pkg/probers (60 L3-L7 Protocol IDs)"]
         Engine["pkg/engine (Dynamic Triggers & Semaphores)"]
-        Auth["pkg/auth (Argon2id Keystore & Fast Cache)"]
+        Auth["pkg/auth (Tokens, LRU Sessions & Rate Limiter)"]
         Stats["pkg/stats (RFC 3550 Jitter & Streaks)"]
-        Web["pkg/web (SSE Stream & REST API)"]
+        Web["pkg/web (SSE Stream, REST API & Dashboard UI)"]
         Printers["internal/printers (TUI, SQLite3, CSV, JSON)"]
         Config["internal/config (Flag Permutation & Targets)"]
     end
@@ -44,6 +45,7 @@ graph TB
     UnitTestRunner --> TargetModules
     RaceDetector --> TargetModules
     IntegrationHarness --> MockServices
+    PlaywrightUI --> Web
     MockServices --> TargetModules
 ```
 
@@ -52,27 +54,36 @@ graph TB
 ```
 netping/
 ├── cmd/
-│   └── netping_test.go          # Full 8-stage lifecycle, 49-protocol coverage, and payload limits.
+│   ├── netping_test.go          # Full 8-stage lifecycle, multi-protocol dispatch, and payload bounds.
+│   └── signal_unix_test.go      # Unix SIGINT/SIGTERM handling and exit-code propagation.
 ├── internal/
 │   ├── app/app_test.go          # Signal context trapping & cancellation lifecycle.
 │   ├── config/config_test.go    # CLI flags, argument permutation, and target matrix.
 │   ├── config/helpers_test.go   # URI schemas, host:port parsing, and version comparator.
 │   ├── dns/dns_test.go          # Custom nameservers, dual-stack filtering, and retry backoff.
 │   ├── nic/nic_test.go          # Outbound network interface binding & dialer construction.
-│   └── printers/*_test.go       # Plain, JSON, NDJSON, CSV, TSV, SQLite3, and TUI models.
+│   └── printers/*_test.go       # Plain, CSV, SQLite3, Export (incl. Benchmarks), Printer, and Dashboard TUI.
 ├── pkg/
-│   ├── auth/auth_test.go        # Argon2id token generation, keystores, and fast-path cache.
-│   ├── consts/protocols_test.go # Protocol aliases, default IANA ports, and enums.
+│   ├── auth/auth_test.go        # CSPRNG bearer tokens, 0o400 files, 100-entry LRU sessions, rate limiter.
+│   ├── consts/*_test.go         # Protocol aliases, default IANA ports, coded exit errors, enums.
 │   ├── engine/engine_test.go    # Dynamic trigger execution, worker semaphores, and SLA alarms.
-│   ├── metrics/prometheus_test.go # OpenMetrics formatting, scrape endpoints, and histograms.
+│   ├── metrics/prometheus_test.go # OpenMetrics formatting, scrape endpoints, and TLS exporter.
 │   ├── probers/factory_test.go  # Centralized prober builder pattern validation across 60 protocol identifiers.
 │   ├── probers/kerberos_test.go # RFC 4120 Kerberos v5 mock TCP/UDP KDC server, clock skew, and ASN.1 dissection.
-│   ├── probers/probers_test.go  # Wire-level mock servers for databases, queues, mail, HTTP method dispatch, and web.
+│   ├── probers/sso_test.go      # OIDC discovery/JWKS, SAML 2.0 XML cert audit, and OAuth 2.0 PKCE mocks.
+│   ├── probers/entra_test.go    # Microsoft Entra ID tenant/cloud discovery & JWKS expiration tests.
+│   ├── probers/kms_test.go      # HashiCorp Vault, Azure Key Vault, CyberArk, AWS/GCP KMS mocks.
+│   ├── probers/winrm_test.go    # WinRM/WinRMS WS-Management Identify SOAP & 401 challenge mocks.
+│   ├── probers/traceroute_test.go # Localhost Layer-4 hop discovery & onHop streaming callback test.
+│   ├── probers/multi_prober_test.go # Multi-target concurrent fleet throttling and cancellation tests.
+│   ├── probers/phase*_test.go   # Phase 0-2 security bounds, timeouts, and regression suites.
+│   ├── probers/probers_test.go  # Wire-level mock servers for databases, queues, mail, HTTP, SMB, Rsync.
 │   ├── stats/stats_test.go      # RFC 3550 jitter calculation, streak tracking, and snapshots.
-│   ├── utils/utils_test.go      # Percentile ranks, error taxonomy classifiers, and sparklines.
-│   └── web/server_test.go       # Embedded Web dashboard, SSE broadcaster, and REST endpoints.
+│   ├── utils/*_test.go          # Percentile ranks, backoff jitter, OS error classifiers, sparklines.
+│   └── web/server_test.go       # Embedded Web dashboard, SSE broadcaster, auth middleware, REST API.
 └── tests/
-    └── integration/             # End-to-end multi-target probing, fleet monitoring, and stress tests.
+    ├── e2e/playwright/          # Browser E2E tests (auth/session/TLS, dashboard UX/canvas, XSS/CSP/export).
+    └── integration/             # Live endpoint & Docker container E2E suite (-tags=integration).
 ```
 
 ---
@@ -116,10 +127,11 @@ sequenceDiagram
 ## 3. Technical Requirements and Setup
 
 ### 3.1. Environment Requirements
-- **Go Runtime**: Go 1.22 or higher.
-- **Operating System**: Windows (PowerShell) or Linux (Bash/POSIX).
+- **Go Runtime**: Go 1.26.3 (`go.mod`).
+- **Node.js & Playwright**: Node.js + `@playwright/test` (`tests/e2e/playwright/`) with Chromium for UI E2E verification (`make test-ui`).
+- **Docker (Windows WSL2 or Linux)**: Required only for container-backed live E2E suites (`make test-e2e`).
 - **Environment Variables**:
-  - `CGO_ENABLED=0` (Supported; entire test suite runs without native C compiler).
+  - `CGO_ENABLED=0` (Supported for unit/coverage tests via `make test-cover` / `make test-short`; `CGO_ENABLED=1` is required for `-race` runs).
   - `PAGER=cat` (Ensures non-paging execution in automated CI runners).
 
 ### 3.2. Constraints & Policies
@@ -134,10 +146,10 @@ sequenceDiagram
 
 | Logical Group | Test Name | Technical Purpose / Description | Success Criteria (PASS/FAIL) |
 | :--- | :--- | :--- | :--- |
-| **Authentication** | `TestGenerateAPIKey_Entropy` | Generates 32-byte CSPRNG token with `np_live_` prefix and Argon2id hash. | PASS if prefix matches, key length = 56, and Argon2id hash validates. |
-| **Authentication** | `TestVerifyKey_CacheAcceleration` | Asserts in-memory cache accelerates repeated token verification ($<1\mu\text{s}$). | PASS if cache hit matches verified key and cache clear forces re-hash. |
-| **Authentication** | `TestKeystore_HotReload` | Writes new key to store file and verifies automatic reload on next lookup. | PASS if new key resolves without restarting service. |
-| **Authentication** | `TestZeroBytes_Scrubbing` | Verifies cryptographic buffer zeroing in RAM after hashing operations. | PASS if memory slice contains strictly `0x00` bytes post-scrub. |
+| **Authentication** | `TestGenerateAuthTokenAndCompare` | Generates `>=64`-char base62 CSPRNG tokens and validates constant-time SHA-256 comparison. | PASS if tokens match `MinAuthTokenLength`, stay unique, and reject mismatches/empty strings. |
+| **Authentication** | `TestSecureTokenFileLifecycle` | Persists and rotates token files with owner-only `0o400` permissions in `0o700` dirs. | PASS if short tokens are rejected, `0o400` rewrite succeeds, and cleanup removes file. |
+| **Authentication** | `TestSessionStore_LifecycleLRUAndTTL` | Exercises 100-entry LRU session cap, idle TTL expiration, revocation, and validation. | PASS if oldest entry evicts above 100, idle sessions expire, and revoked IDs fail. |
+| **Authentication** | `TestLoginRateLimiter` | Tests per-IP sliding-window brute-force throttling, success reset, and bounded map pruning. | PASS if >5 attempts within window block, other IPs stay allowed, and map stays bounded. |
 | **CLI & Dispatch** | `TestDiagnosticExitCodes` | Verifies exit code mapping constants for usage, storage, and timeout errors. | PASS if ExitGeneralError=1, ExitUsageError=2, ExitStorageError=7. |
 | **CLI & Security** | `TestTrigger_OversizedPayload_MaxBytesProtection` | Posts 2MB payload to `/api/v1/trigger` enforcing 1MB boundary limit. | PASS if server returns HTTP 400/413 Bad Request without memory bloat. |
 | **Configuration** | `TestFlagsRequiringValue` | Validates value-requiring flag set against command-line registrations. | PASS if all non-boolean flags expect trailing value arguments. |
@@ -202,7 +214,10 @@ sequenceDiagram
 | **Web & SSE** | `TestBroadcaster_Concurrent` | Streams high-volume events across 50 concurrent SSE subscriber goroutines. | PASS if zero deadlocks, zero dropped events, and zero race conditions occur. |
 | **Web & Dashboard** | `TestLatencyComparison_BreakdownDeliveryAndDashboard` | Validates stage breakdown serialization, SSE streaming, REST history, dashboard modes (Curves, Bars, Stacked %), fleet mode restrictions, and compact tooltip diagnostics. | PASS if all latency stages stream accurately and dashboard components render cleanly. |
 | **Web Server** | `TestWebServer_REST_Endpoints` | Tests `/api/v1/health`, `/api/v1/targets`, `/api/v1/metrics`, `/api/v1/probes`. | PASS if all endpoints return valid JSON and HTTP 200. |
-| **Web Server** | `TestWebServer_TriggerAPI` | Posts probe trigger to `/api/v1/trigger` with Bearer auth. | PASS if probe executes and broadcasts to SSE stream. |
+| **Probers (Entra ID)** | `TestEntra_*` | Probes sovereign cloud defaults, JWKS `x5c` key expiry warnings, and invalid responses. | PASS if tenant metadata, cipher/TLS telemetry, and expiry alerts parse accurately. |
+| **Probers (KMS/Vault)**| `TestKMS_*` | Simulates HashiCorp Vault (unsealed/standby/sealed 503), Azure KV, CyberArk, AWS/GCP KMS. | PASS if provider auto-detection, seal alerts, and request IDs match expected values. |
+| **Probers (WinRM/S)** | `TestWinRM_*` | Simulates WS-Management `Identify` SOAP 200 XML and 401 `WWW-Authenticate` challenges. | PASS if vendor/OS versions, auth schemes, and TLS details parse cleanly. |
+| **Web Server** | `TestWebServer_Phase0SecurityAndSessionFlow` | Validates auth login/logout, Zero-Leak query ban, CSP/CORS, export sandbox, POST-only reset. | PASS if invalid tokens, query tokens, traversal paths, and unauthorized resets are blocked. |
 | **Printers & Export** | `TestExportSingleTarget_Formats` | Exports historical telemetry into CSV, TSV, JSON, and SQLite3 files. | PASS if generated files are non-empty and ANSI box characters are stripped. |
 | **Utilities** | `TestSanitizeSingleLine` | Strips newlines, carriage returns, tabs, unprintable control bytes $<32$, and collapses spaces. | PASS if control characters are stripped and ANSI color escapes are preserved. |
 | **Utilities** | `TestCalculatePercentile` | Calculates P50, P90, P95, and P99 SLAs using linear interpolation. | PASS if percentile values match exact mathematical interpolation. |
@@ -216,9 +231,13 @@ All integration and E2E tests are executed with `-tags=integration` and probe ag
 
 | Category | Test Function Name | Target Service / Wire Protocol | Verification Scope & Success Criteria |
 | :--- | :--- | :--- | :--- |
-| **L7 Web Protocols** | `TestLive_HTTP_Cloudflare` | `one.one.one.one:80` (HTTP) | PASS if HTTP status, TTFB, and server headers are parsed. |
-| **L7 Web Protocols** | `TestLive_HTTPS_Cloudflare` | `one.one.one.one:443` (HTTPS) | PASS if TLS 1.3 certificate expiration and cipher suite are extracted. |
-| **L7 Web Protocols** | `TestLive_WebSocket_Echo` | `echo.websocket.events:443` (WSS) | PASS if WebSocket 101 Switching Protocols handshake completes. |
+| **L4 / Transport** | `TestLive_TCP_Cloudflare` | `1.1.1.1:443` (TCP) | PASS if raw TCP SYN-ACK completes with RTT > 0. |
+| **L4 / Transport** | `TestLive_TLS_Cloudflare` | `one.one.one.one:443` (TLS) | PASS if TLS handshake succeeds with non-zero cert expiry and TLS diags. |
+| **L4 / Transport** | `TestLive_UDP_GoogleDNS` | `8.8.8.8:53` (UDP) | PASS if UDP root query completes with RTT > 0. |
+| **L3 / Network** | `TestLive_ICMP_Cloudflare` | `1.1.1.1` (ICMP) | PASS if ICMP echo completes cleanly (or skips gracefully if sockets restricted). |
+| **L7 Web Protocols** | `TestLive_HTTP_Cloudflare` | `1.1.1.1:80` (HTTP) | PASS if HTTP status, TTFB, and server headers are parsed. |
+| **L7 Web Protocols** | `TestLive_HTTPS_Cloudflare` | `1.1.1.1:443` (HTTPS) | PASS if TLS 1.3 certificate expiration and cipher suite are extracted. |
+| **L7 Web Protocols** | `TestLive_WebSocket_Echo` | `echo.websocket.org:443` (WSS) | PASS if WebSocket 101 Switching Protocols handshake completes. |
 | **L7 Web Protocols** | `TestLive_gRPC_GooglePubSub` | `pubsub.googleapis.com:443` (gRPC) | PASS if HTTP/2 frame and ALPN `h2` negotiation complete. |
 | **DNS Resolution** | `TestLive_DNS_UDP_Google` | `8.8.8.8:53` (DNS UDP) | PASS if standard DNS query resolves with NOERROR RCODE. |
 | **DNS Resolution** | `TestLive_DNS_DoT_Cloudflare` | `1.1.1.1:853` (DNS over TLS) | PASS if TLS wrapped DNS query negotiates successfully. |
@@ -233,18 +252,27 @@ All integration and E2E tests are executed with `-tags=integration` and probe ag
 | **Mail & Transport**| `TestLive_Mail_SMTPS` | `smtp.gmail.com:465` (SMTPS) | PASS if implicit SMTPS TLS handshake completes. |
 | **Mail & Transport**| `TestLive_Mail_IMAPS` | `imap.gmail.com:993` (IMAPS) | PASS if IMAP over TLS greeting is decoded. |
 | **Mail & Transport**| `TestLive_Mail_POP3S` | `pop.gmail.com:995` (POP3S) | PASS if POP3 over TLS `+OK` greeting is decoded. |
-| **Remote Access** | `TestLive_SSH_GitHub` | `github.com:22` (SSH) | PASS if SSH-2.0 banner (`SSH-2.0-babeld-...`) is extracted into Diags. |
-| **File Transfer** | `TestLive_FTP_Rebex` | `test.rebex.net:21` (FTP) | PASS if FTP 220 greeting banner is captured. |
-| **Databases** | `TestLive_DB_PostgreSQL` | Local PG Mock (`:5432`) | PASS if SSLRequest and StartupMessage exchanges succeed. |
-| **Databases** | `TestLive_DB_MySQL` | Local MySQL Mock (`:3306`) | PASS if HandshakeV10 greeting frame decodes server version. |
-| **Databases** | `TestLive_DB_MSSQL` | Local MSSQL Mock (`:1433`) | PASS if TDS 7.x/8.0 PRELOGIN token frame exchanges. |
-| **Databases** | `TestLive_DB_Oracle` | Local Oracle Mock (`:1521`) | PASS if TNS connect request handshake completes. |
-| **Databases** | `TestLive_DB_SAPHANA` | Local SAP HANA Mock (`:30015`) | PASS if SAP HANA SQL segment connection acknowledges. |
-| **Databases** | `TestLive_DB_SAPHANA_Port39013`| Local SAP HANA Mock (`:39013`)| PASS if SAP HANA secondary instance port connects cleanly. |
+| **Remote Access** | `TestLive_SSH_GitHub` | `github.com:22` (SSH) | PASS if SSH-2.0 banner (`SSH-2.0-...`) is extracted into Diags. |
+| **File Transfer** | `TestLive_FTP_Rebex` | `test.rebex.net:21` (FTP) | PASS if FTP 220 greeting banner and `FEAT` capabilities are captured. |
+| **File Transfer** | `TestLive_FTPS_Rebex` | `test.rebex.net:990` (FTPS) | PASS if implicit FTPS TLS handshake and `FEAT` capabilities succeed. |
+| **Databases** | `TestLive_DB_PostgreSQL` | Docker `postgresqldb` (`:5432`) | PASS if SSLRequest / StartupMessage exchanges succeed (`PostgreSQL`). |
+| **Databases** | `TestLive_DB_MySQL` | Docker `mysqldb` (`:3306`) | PASS if HandshakeV10 greeting frame decodes server version. |
+| **Databases** | `TestLive_DB_MSSQL` | Docker `mssqldb` (`:1433`) | PASS if TDS PRELOGIN token frame exchanges (`SQL Server`). |
+| **Databases** | `TestLive_DB_Oracle` | Docker `oracledb` (`:1521`) | PASS if TNS connect request handshake completes (`TNS`). |
+| **Databases** | `TestLive_DB_SAPHANA` | Docker `hanadb` (`:39013`) | PASS if SAP HANA SQL segment connection acknowledges within 30s readiness window. |
+| **Databases** | `TestLive_DB_SAPHANA_Port39013`| Docker `hanadb` (`:39013`) | PASS if explicit port `39013` connects cleanly. |
+| **Databases & Cache** | `TestLive_Redis_Docker_E2E` | Docker `netping-redis` (`:6379`) | PASS on prober + CLI subprocess (`redis`) with `Version:` and `Role:` diags. |
+| **Databases & Cache** | `TestLive_Memcached_Docker_E2E` | Docker `netping-memcached` (`:11211`) | PASS on prober + CLI subprocess (`memcached`) with `Version:` and `Conns:` diags. |
+| **Databases & Cache** | `TestLive_MongoDB_Direct_Docker_E2E` | Docker `netping-mongo` (`:27017`) | PASS on prober + CLI subprocess (`mongodb`) with `MongoDB` diags. |
+| **Databases & Cache** | `TestLive_MongoDB_SRV_Atlas_E2E` | Atlas / CLI (`mongodb+srv`) | PASS if SRV shard auto-discovery resolves replica members end-to-end. |
 | **Database Fleet** | `TestLive_DB_All5Protocols_Concurrent_E2E` | 5 Databases Concurrent | PASS if PG, MySQL, MSSQL, Oracle, and HANA probe concurrently without errors. |
-| **CLI E2E** | `TestLive_CLI_FlagCombinations_E2E` | Full CLI Flag Permutations | PASS across 15+ sub-tests: `--diags`, `--json`, `--db`, `--fast-close`, `--retry`. |
-| **Fleet E2E** | `TestLive_MultiTarget_Parallel_Fleet_E2E`| Multi-Target Fleet Probing | PASS if workers probe in parallel and aggregate into MultiTargetSummary. |
-| **Export E2E** | `TestLive_MultiTarget_Outputs_AllFormats_E2E` | CSV, TSV, SQLite3, JSON, NDJSON | PASS across all 5 sub-tests: all files parse structurally without data loss. |
+| **CLI & Web E2E** | `TestLive_CLI_FlagCombinations_E2E` | Full CLI Flag Permutations | PASS across all flag matrix sub-tests (`--diags`, `--json`, `--send`, `--expect`, `--fast-close`). |
+| **CLI & Web E2E** | `TestLive_WAF_CLI_Diags_E2E` / `TestLive_HTTP_Method_UA_CLI_E2E` | Live CLI (`--waf`, `--method`, `--user-agent`) | PASS if CLI returns HTTP 200 and expected diagnostics. |
+| **Fleet E2E** | `TestLive_MultiTarget_Parallel_Fleet_E2E`| Multi-Target Fleet Probing | PASS if workers probe in parallel and aggregate into `MultiTargetSummary`. |
+| **Export E2E** | `TestLive_MultiTarget_Outputs_AllFormats_E2E` | CSV, TSV, SQLite3, JSON, JSONL, NDJSON | PASS across all 6 sub-tests: all generated files parse cleanly. |
+| **Entra & KMS** | `TestLive_Entra_E2E` / `_CLI_Diags_E2E` | `login.microsoftonline.com` (`entra`) | PASS if Entra discovery + JWKS metadata are printed by prober & CLI. |
+| **Entra & KMS** | `TestLive_AWSKMS_E2E` / `TestLive_GCPKMS_E2E` / `TestLive_KMS_CLI_Diags_E2E` | AWS KMS / GCP KMS | PASS if cloud KMS headers and request IDs are verified. |
+| **Vault Docker E2E** | `TestLive_HashiCorpVault_E2E` | Docker `netping-vault` (`:8200`) | Auto-starts `hashicorp/vault:latest`; PASS on HTTP 200 unsealed leader status. |
 | **Kerberos KDC** | `TestLive_Kerberos_TCP_E2E` | MIT KDC Container (`:88` TCP) | PASS if TCP 4-byte framing connects, receives `KRB-ERROR`/`AS-REP`, and parses realm. |
 | **Kerberos KDC** | `TestLive_Kerberos_UDP_E2E` | MIT KDC Container (`:88` UDP) | PASS if UDP datagram exchanges with KDC container and extracts diagnostics. |
 | **Kerberos KDC** | `TestLive_Kerberos_CLI_Diags_E2E`| CLI Subprocess with `--diags` | PASS if CLI output contains `[DIAG]`, `Kerberos v5`, `ClockSkew:`, and Realm. |
@@ -252,7 +280,8 @@ All integration and E2E tests are executed with `-tags=integration` and probe ag
 | **SSO / SAML**   | `TestLive_SSO_SAML_Microsoft_E2E` | Live SAML (`login.microsoftonline.com`) | PASS if HTTP 200, EntityID, SSO Bindings, and Signing Certificate are extracted. |
 | **SSO / OAuth2** | `TestLive_SSO_OAuth2_Microsoft_E2E` | Live OAuth 2.0 (`login.microsoftonline.com`) | PASS if HTTP 200, RFC 8414 TokenEndpoint, and AuthMethods are parsed. |
 | **SSO / CLI**    | `TestLive_SSO_CLI_Diags_E2E` | CLI Subprocess (`--protocol oidc --diags`) | PASS if CLI output contains `[DIAG]`, `Protocol: OIDC`, `Issuer:`, and `JWKS:`. |
-| **Web REST E2E** | `TestLive_Web_REST_API_Full_E2E` | Live Embedded Web & REST API | PASS across all 10 sub-tests: Dashboard, Health, Metrics, Targets, Probes, SSE, Export, Reset. |
+| **Web REST E2E** | `TestLive_Web_REST_API_Full_E2E` | Live Embedded Web & REST API | PASS across all 10 sub-tests: Dashboard, Health, Metrics, Targets, Probes, Swagger, Config, Export, Reset. |
+| **Web Reverse Proxy** | `TestLive_Web_ReverseProxy_URLPrefix_E2E` | `--url-prefix /probe` | PASS across 7 sub-tests: slash redirect, prefixed assets/APIs/SSE, unprefixed 404. |
 
 ---
 
@@ -302,42 +331,48 @@ go test -tags=integration -v ./tests/integration -run "TestLive_SSO"
 
 ---
 
+### 4.5. Playwright Browser Web UI E2E Suite (`tests/e2e/playwright/`)
+
+Runs a compiled `netping` binary headless with Chromium against live embedded dashboards, reverse-proxy prefixes, TLS listeners, and simulated SSE attack streams (`make test-ui` — `9` specs):
+- **`auth.spec.ts` (4 specs)**: `#authModal` gating, `HttpOnly` cookie session unlock & logout, `429` login rate limiting, `?token=`/`?auth=` query rejection + accelerated `--session-timeout` auto-lock, and HTTPS TLS (`--web-tls-cert`/`--web-tls-key`) `Secure` cookie verification.
+- **`dashboard.spec.ts` (2 specs)**: KPI cards, fleet table row transitions, log stream filtering, Curves/Bars/Stacked % latency modes, zoom controls, exports, SSE disconnect badge, and `--url-prefix /probe` reverse-proxy routing + OpenAPI `/docs` modal.
+- **`xss-security.spec.ts` (3 specs)**: DOM/tooltip/legend XSS neutralization (`escapeHTML`), `/docs` zero-external-network isolation & security headers (`nosniff`, `X-Frame-Options`, CSP), and `#exportModal` path-traversal rejection + `POST`-only reset enforcement.
+
+---
+
 ## 5. Code Coverage Report
 
-`netping` enforces a minimum code coverage threshold of **80%** across all production packages.
+### 5.1. Measured Statement Coverage (`make test-cover`)
 
-### 5.1. Current Coverage Statistics (100% Passing)
-
-| Package Path | Component Responsibilities | Coverage % | Status ($ \ge 80\% $) |
-| :--- | :--- | :---: | :---: |
-| `internal/app` | Signal trapping & process lifecycle management | **100.0%** | PASS |
-| `internal/config` | Flag parsing, argument permutation & target expansion | **75.5%** | PASS |
-| `internal/dns` | Custom DNS nameserver resolution & retry backoff | **85.7%** | PASS |
-| `internal/nic` | Network interface binding & socket dialer construction | **88.1%** | PASS |
-| `internal/printers` | TUI dashboard, SQLite3, CSV, TSV, JSON formatters | **81.0%** | PASS |
-| `pkg/auth` | Argon2id key generation, keystores & LRU cache | **89.2%** | PASS |
-| `pkg/consts` | Protocol constants, port mapping & exit codes | **100.0%** | PASS |
-| `pkg/engine` | Dynamic trigger orchestration & worker semaphores | **80.5%** | PASS |
-| `pkg/metrics` | Embedded Prometheus/OpenMetrics exporter | **100.0%** | PASS |
-| `pkg/probers` | 55 L3–L7 protocol handshakes & wire parsers | **85.5%** | PASS |
-| `pkg/stats` | RFC 3550 jitter, streak tracking & snapshots | **98.3%** | PASS |
-| `pkg/utils` | Percentile ranks, error taxonomy & sparklines | **84.1%** | PASS |
-| `pkg/web` | Embedded web server, SSE broadcaster & REST API | **84.8%** | PASS |
+| Package Path | Component Responsibilities | Coverage % |
+| :--- | :--- | :---: |
+| `internal/app` | Signal trapping & process lifecycle management | **100.0%** |
+| `internal/config` | Flag parsing, argument permutation & target expansion | **69.3%** |
+| `internal/dns` | Custom DNS nameserver resolution & retry backoff | **80.2%** |
+| `internal/nic` | Network interface binding & socket dialer construction | **80.4%** |
+| `internal/printers` | TUI dashboard, SQLite3, CSV, TSV, JSON formatters | **73.5%** |
+| `pkg/auth` | CSPRNG tokens, `0o400` storage, LRU sessions & rate limiting | **81.8%** |
+| `pkg/consts` | Protocol constants, port mapping & coded exit errors | **74.3%** |
+| `pkg/engine` | Dynamic trigger orchestration & worker semaphores | **77.1%** |
+| `pkg/metrics` | Embedded Prometheus/OpenMetrics HTTP & TLS exporter | **93.1%** |
+| `pkg/probers` | 60 L3–L7 protocol IDs, wire parsers & multi-prober | **79.5%** |
+| `pkg/stats` | RFC 3550 jitter, streak tracking & snapshots | **50.3%** |
+| `pkg/utils` | Percentile ranks, error taxonomy, backoff & sparklines | **86.8%** |
+| `pkg/web` | Embedded web/HTTPS server, auth middleware, SSE & REST API | **74.0%** |
+| `cmd` | CLI entrypoint (unit lifecycle tests; full binary also covered via `tests/integration` & Playwright) | **4.5%** |
 
 ### 5.2. How to Generate and Refresh Coverage Stats
 
-#### Generate Coverage Profile:
+Via `Makefile` (recommended):
+```bash
+make test-cover      # Delegates to build_go.sh --testsuite (go test -v -cover ./...)
+make test-coverage   # Generates coverage.out summary and coverage.html report
+```
+
+Direct `go test` equivalents:
 ```bash
 go test -coverprofile=coverage.out ./...
-```
-
-#### Display Package Summary:
-```bash
 go test -cover ./...
-```
-
-#### Interactive HTML Visual Report:
-```bash
 go tool cover -html=coverage.out -o coverage.html
 ```
 
@@ -354,28 +389,32 @@ Integration tests simulate real-world production network traffic using live loca
 
 ## 7. How to Run the Tests
 
-### 7.1. In PowerShell (Windows)
-```powershell
-# Run all unit tests with race detector
-go test -count=1 -race ./...
+### 7.1. Via `Makefile` (Windows & Linux/WSL)
+```bash
+make test            # Alias for test-unit (all unit + offline E2E suites with -race)
+make test-short      # Fast unit tests with -short (CGO_ENABLED=0)
+make test-cover      # Coverage run via build_go.sh --testsuite (go test -v -cover ./...)
+make test-coverage   # Generate coverage.out and coverage.html
+make test-bench      # Run Go benchmarks with -benchmem
+make test-e2e        # Live endpoint & Docker integration tests (-tags=integration -race)
+make test-ui         # Playwright Web UI E2E suite (9 Chromium specs)
+make test-all        # Run lint, test-unit, test-ui, and test-e2e
 
-# Run integration test suite
-go test -tags=integration ./tests/integration/...
-
-# Run package-specific tests with verbose output
-go test -v -race ./pkg/auth ./pkg/engine ./pkg/web
+# Target / filter overrides:
+make test-unit TEST_PKGS="./pkg/auth ./pkg/web" TEST_FLAGS=-v
+make test-e2e TEST_RUN="TestLive_Kerberos" TEST_FLAGS=-v
 ```
 
-### 7.2. In Bash (Linux / macOS / WSL)
+### 7.2. Direct Go Commands (PowerShell / Bash)
 ```bash
 # Run all unit tests with race detector
-go test -count=1 -race ./...
+CGO_ENABLED=1 go test -count=1 -race ./...
 
 # Run integration test suite
-go test -tags=integration ./tests/integration/...
+CGO_ENABLED=1 go test -tags=integration -v -count=1 -race ./tests/integration/...
 
-# Run with coverage report
-go test -cover ./...
+# Run package-specific tests with verbose output
+CGO_ENABLED=1 go test -v -race ./pkg/auth ./pkg/engine ./pkg/web
 ```
 
 ---
@@ -384,7 +423,7 @@ go test -cover ./...
 
 ### 8.1. Resolving Data Race Failures
 If `go test -race` detects an unsynchronized memory access:
-1. Identify the shared state pointer (e.g. `Statistics`, `Broadcaster`, `Keystore`).
+1. Identify the shared state pointer (e.g. `Statistics`, `Broadcaster`, `SessionStore`).
 2. Verify that all mutation sites acquire `.Lock()` and read paths acquire `.RLock()`.
 3. Use immutable snapshot value copies (`stats.Snapshot`) when transmitting data across goroutine boundaries.
 

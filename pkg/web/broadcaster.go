@@ -1,3 +1,17 @@
+// File: pkg/web/broadcaster.go
+//
+// Objectives:
+//   - Distribute real-time probe telemetry events to connected SSE clients without blocking prober loops.
+//   - Maintain a bounded, thread-safe in-memory history buffer for REST queries and exports.
+//
+// Core Components:
+//   - ProbeEvent: Canonical SSE and REST probe measurement payload with latency breakdown and summary stats.
+//   - Broadcaster: RWMutex-protected fan-out hub and ring-like history buffer.
+//
+// Functionality & Data Flow:
+//   Prober -> Broadcaster.Broadcast() -> Append/trim history + non-blocking fan-out to subscriber channels.
+//   REST/SSE Handlers -> Subscribe() / GetProbes() / GetHistory() -> JSON or text/event-stream responses.
+
 package web
 
 import (
@@ -7,6 +21,12 @@ import (
 	"github.com/edsilegx/netping/pkg/utils"
 )
 
+// ==================================================
+// Event Payload Types
+// ==================================================
+
+// ProbeEvent represents a single probe measurement and cumulative target statistics
+// streamed over SSE and retained in Broadcaster history.
 type ProbeEvent struct {
 	RawTime        time.Time `json:"-"`
 	Timestamp      string    `json:"timestamp"`
@@ -38,6 +58,10 @@ type ProbeEvent struct {
 	UptimeDuration string    `json:"uptime_duration"`
 }
 
+// ==================================================
+// Broadcaster Lifecycle & History Capacity
+// ==================================================
+
 // Broadcaster manages real-time Server-Sent Events subscriber channels and probe history.
 type Broadcaster struct {
 	mu          sync.RWMutex
@@ -55,12 +79,15 @@ func NewBroadcaster() *Broadcaster {
 	}
 }
 
+// trimProbeHistory keeps at most the newest limit events and zeroes the discarded slice backing array
+// so old string fields can be garbage-collected promptly.
 func trimProbeHistory(h []ProbeEvent, limit int) []ProbeEvent {
 	if limit <= 0 || len(h) <= limit {
 		return h
 	}
 	trimmed := make([]ProbeEvent, limit)
 	copy(trimmed, h[len(h)-limit:])
+	// Zero original backing array to release references to Diagnostics/Error strings.
 	clear(h)
 	return trimmed
 }
@@ -96,11 +123,16 @@ func (b *Broadcaster) GetHistoryCount() int {
 	return len(b.history)
 }
 
+// ==================================================
+// Subscriber Management
+// ==================================================
+
 // Subscribe registers a new subscriber channel.
 func (b *Broadcaster) Subscribe() chan ProbeEvent {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 
+	// Buffered channel absorbs transient client read stalls without dropping immediately.
 	ch := make(chan ProbeEvent, 32)
 	b.subscribers[ch] = struct{}{}
 	return ch
@@ -116,6 +148,10 @@ func (b *Broadcaster) Unsubscribe(ch chan ProbeEvent) {
 		close(ch)
 	}
 }
+
+// ==================================================
+// History Querying & Reset
+// ==================================================
 
 // GetHistory returns a copy of all accumulated probe events.
 func (b *Broadcaster) GetHistory() []ProbeEvent {
@@ -142,6 +178,7 @@ func (b *Broadcaster) GetProbes(target, status string, limit, offset int) ([]Pro
 	filtered := make([]ProbeEvent, 0, min(limit, len(b.history)))
 	totalMatching := 0
 
+	// Walk backwards to return matching events in reverse-chronological (newest-first) order.
 	for i := len(b.history) - 1; i >= 0; i-- {
 		ev := b.history[i]
 		if target != "" && ev.Target != target && ev.Hostname != target && ev.IP != target {
@@ -162,6 +199,10 @@ func (b *Broadcaster) GetProbes(target, status string, limit, offset int) ([]Pro
 	return filtered, totalMatching
 }
 
+// ==================================================
+// Event Dispatch
+// ==================================================
+
 // Broadcast sends a ProbeEvent to all active subscribers and stores it in history.
 func (b *Broadcaster) Broadcast(event ProbeEvent) {
 	b.mu.Lock()
@@ -174,6 +215,7 @@ func (b *Broadcaster) Broadcast(event ProbeEvent) {
 		event.Timestamp = event.RawTime.Format("15:04:05.000")
 	}
 
+	// Normalize untrusted remote banners/errors to single-line text before storage and SSE emission.
 	event.Diagnostics = utils.SanitizeSingleLine(event.Diagnostics)
 	event.Error = utils.SanitizeSingleLine(event.Error)
 

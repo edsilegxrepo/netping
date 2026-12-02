@@ -14,6 +14,11 @@
 //	CLI / REST API -> Protocol Normalization -> Prober Factory -> Network Dial -> Exit Code Determination.
 package consts
 
+// ==================================================
+// Supported Protocol Identifiers
+// ==================================================
+
+// Protocol identifies a canonical L3-L7 network diagnostic protocol supported by netping.
 type Protocol string
 
 const (
@@ -78,6 +83,10 @@ const (
 	KMS         Protocol = "KMS"
 	VAULT       Protocol = "VAULT"
 )
+
+// ==================================================
+// Diagnostic Exit Codes
+// ==================================================
 
 // Diagnostic Exit Codes
 const (

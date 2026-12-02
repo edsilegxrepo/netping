@@ -1,10 +1,24 @@
 <!DOCTYPE html>
+<!--
+  File: pkg/web/dashboard.html
+
+  Objectives:
+    - Provide a zero-dependency, self-contained HTML5/Canvas 2D telemetry dashboard embedded into netping.
+    - Visualize single-target KPIs, multi-target fleet summaries, latency phase breakdowns, and live SSE logs.
+    - Enforce ctop-aligned bearer-token unlock, idle session expiry, and XSS-safe DOM construction.
+
+  Core Components:
+    - Sticky Header & Action Menu: Viewport switches, latency breakdown modes, zoom/PNG/report exports, and session lock.
+    - Canvas 2D Waveform Engine: Continuous curves, discrete bars, 100% stacked phase breakdown, drag/wheel zoom, and tooltips.
+    - Auth & SSE Client: Session check (/api/v1/auth/status), REST hydration (/api/v1/metrics), and EventSource (/api/v1/stream).
+-->
 <html lang="en">
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>netping Enterprise Dashboard</title>
   <style>
+    /* === Theme Variables & Base Document Layout === */
     :root {
       --bg-main: #0B0F19;
       --bg-card: rgba(17, 24, 39, 0.85);
@@ -34,6 +48,7 @@
       background-image: radial-gradient(circle at 50% 0%, rgba(56, 189, 248, 0.05) 0%, transparent 75%);
     }
 
+    /* === Sticky Header, Badges & Fleet Aggregate Bar === */
     /* Sticky Header Wrapper with Solid Opaque Background */
     .header-wrapper {
       position: sticky;
@@ -152,6 +167,7 @@
       50% { transform: scale(1.3); opacity: 0.6; }
     }
 
+    /* === Single-Target KPI Cards & Fleet Summary Table === */
     /* Single-Target Metric Cards Grid */
     .kpi-grid {
       display: grid;
@@ -254,6 +270,7 @@
       display: inline-block;
     }
 
+    /* === Waveform Canvas & Hover Tooltip === */
     /* Chart Section */
     .chart-container {
       background: var(--bg-card);
@@ -332,6 +349,7 @@
       line-height: 1.45;
     }
 
+    /* === Live Probe Event Stream Table & Filter === */
     /* Table Section */
     .table-container {
       background: var(--bg-card);
@@ -465,6 +483,7 @@
       font-size: 0.7rem;
     }
 
+    /* === Action Buttons & Enterprise Dropdown Menu === */
     .btn {
       background: rgba(255, 255, 255, 0.08);
       border: 1px solid rgba(255, 255, 255, 0.12);
@@ -630,6 +649,7 @@
       margin: 0.35rem 0;
     }
 
+    /* === Modals, Export Format Grid, Toast & Auth Guard === */
     /* Export Modal Styles */
     .modal-backdrop {
       position: fixed;
@@ -860,6 +880,9 @@
 </head>
 <body>
 
+  <!-- ================================================== -->
+  <!-- Header Bar, Fleet Aggregate & Controls Menu        -->
+  <!-- ================================================== -->
   <!-- Top Sticky Title Bar Wrapper -->
   <div class="header-wrapper">
     <header>
@@ -974,6 +997,9 @@
     </header>
   </div>
 
+  <!-- ================================================== -->
+  <!-- Single-Target KPIs & Multi-Target Fleet Table      -->
+  <!-- ================================================== -->
   <!-- SINGLE TARGET KPI CARDS (Auto-visible when 1 target) -->
   <div id="singleKpiGrid" class="kpi-grid">
     <div class="kpi-card">
@@ -1028,6 +1054,9 @@
     </table>
   </div>
 
+  <!-- ================================================== -->
+  <!-- Real-Time Latency Waveform & Breakdown Canvas      -->
+  <!-- ================================================== -->
   <!-- Real-Time Waveform Chart with Dynamic Legend & Zoom Controls -->
   <div class="chart-container">
     <div class="chart-header">
@@ -1053,6 +1082,9 @@
     </div>
   </div>
 
+  <!-- ================================================== -->
+  <!-- Live Probe Event Stream & Client-Side Filter       -->
+  <!-- ================================================== -->
   <!-- Interleaved Live Probe Event Stream -->
   <div class="table-container">
     <div class="table-header">
@@ -1087,6 +1119,9 @@
     </div>
   </div>
 
+  <!-- ================================================== -->
+  <!-- Modals: OpenAPI Specs, Report Export & Auth Guard  -->
+  <!-- ================================================== -->
   <!-- Interactive API Specs Popup Modal -->
   <div id="apiSpecsModal" class="modal-backdrop" style="display: none;" onclick="closeApiSpecsModal()">
     <div class="modal-card" style="max-width: 1200px; width: 92vw; height: 86vh; display: flex; flex-direction: column;" onclick="event.stopPropagation()">
@@ -1199,6 +1234,10 @@
   <div id="toast" class="toast-banner"></div>
 
   <script>
+    // ==================================================
+    // DOM Safety, Reverse-Proxy Routing & Core State
+    // ==================================================
+
     // Safe DOM construction helper to eliminate XSS via template interpolation.
     const makeEl = (tag, opts = {}) => {
       const el = document.createElement(tag);
@@ -1255,6 +1294,10 @@
       document.getElementById('kpiUptime').innerText = timeStr;
       document.getElementById('aggFleetUptime').innerText = timeStr;
     }, 1000);
+
+    // ==================================================
+    // Viewport Layout & Multi-Target Fleet Rendering
+    // ==================================================
 
     function applyViewportLayout() {
       const chartSection = document.querySelector('.chart-container');
@@ -1428,6 +1471,10 @@
         fleetTableBody.appendChild(tr);
       }
     }
+
+    // ==================================================
+    // Chart Modes, Phase Breakdown & Canvas Renderer
+    // ==================================================
 
     // Hover, Zoom & View State Tracking
     let hoverState = null; // { x, y, colIdx }
@@ -2161,6 +2208,10 @@
       }
     }
 
+    // ==================================================
+    // Canvas Hover, Drag-Zoom, Wheel-Zoom & Stream Filter
+    // ==================================================
+
     // Canvas Interactive Event Listeners (Hover, Zoom, Pan)
     canvas.addEventListener('mousemove', (e) => {
       const rect = canvas.getBoundingClientRect();
@@ -2358,6 +2409,10 @@
       }
       showToast('✔ Dashboard chart & probe data reset');
     }
+
+    // ==================================================
+    // Report Export, PNG Snapshot & Keyboard Shortcuts
+    // ==================================================
 
     // Modal and Export Functions
     function getDefaultFilename(fmt) {
@@ -3006,6 +3061,10 @@
       const inp = document.getElementById('authTokenInput');
       if (inp) inp.type = inp.type === 'password' ? 'text' : 'password';
     });
+
+    // ==================================================
+    // REST Hydration, Live SSE Stream & Bootstrapping
+    // ==================================================
 
     // Load initial metrics snapshot via REST API
     async function loadInitialMetrics() {

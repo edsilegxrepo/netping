@@ -1,3 +1,16 @@
+// File: internal/printers/csv.go
+//
+// Objectives:
+//   - Stream RFC 4180 CSV and tab-delimited TSV probe records and summary statistics to disk.
+//
+// Core Components:
+//   - CSVPrinter: Thread-safe dual-file writer managing separate probe-event and stats CSV/TSV files.
+//   - NewCSVPrinter / NewTSVPrinter: Constructors configuring comma or tab delimiters and 0600 file permissions.
+//
+// Functionality & Data Flow:
+//   - PrintStart writes column headers once; PrintProbeSuccess/Failure append sanitized, flushed rows
+//     to ProbeWriter; PrintStatistics writes normalized summary rows to StatsWriter; Done flushes and closes both.
+//
 // csv.go outputs data in CSV format
 package printers
 
@@ -15,6 +28,10 @@ import (
 	"github.com/edsilegx/netping/pkg/utils"
 )
 
+// ==================================================
+// CSV Schema & File Constants
+// ==================================================
+
 const (
 	colTimestamp     string = "Timestamp"
 	colStatus        string = "Status"
@@ -30,6 +47,10 @@ const (
 	filePermission os.FileMode = 0o600
 	fileFlag       int         = os.O_CREATE | os.O_WRONLY | os.O_TRUNC
 )
+
+// ==================================================
+// CSV Printer & Error Tracking
+// ==================================================
 
 // CSVPrinter is responsible for writing probe results and statistics to CSV files.
 type CSVPrinter struct {
@@ -51,11 +72,16 @@ func (p *CSVPrinter) Err() error {
 	return consts.WithExitCode(consts.ExitStorageError, p.lastErr)
 }
 
+// recordErrLocked latches the first non-nil storage error while p.mu is held.
 func (p *CSVPrinter) recordErrLocked(err error) {
 	if err != nil && p.lastErr == nil {
 		p.lastErr = err
 	}
 }
+
+// ==================================================
+// Constructors & Path Helpers
+// ==================================================
 
 // NewCSVPrinter initializes a CSVPrinter instance with the given filename and settings.
 func NewCSVPrinter(filePath string) (*CSVPrinter, error) {
@@ -120,6 +146,8 @@ func NewTSVPrinter(filePath string) (*CSVPrinter, error) {
 	return p, nil
 }
 
+// addExtension normalizes filename to use ext (or _stats + ext when withStatsExt is true),
+// stripping any existing .csv or .tsv suffix first to avoid double extensions.
 func addExtension(filename, ext string, withStatsExt bool) string {
 	base := filename
 	lower := strings.ToLower(base)
@@ -138,6 +166,10 @@ func addExtension(filename, ext string, withStatsExt bool) string {
 
 	return base + ext
 }
+
+// ==================================================
+// Lifecycle & Header Writers
+// ==================================================
 
 // Done flushes the buffer of writers and closes the probe and stats file
 func (p *CSVPrinter) Done() {
@@ -176,6 +208,7 @@ func (p *CSVPrinter) Shutdown(s *stats.Statistics) {
 	p.Done()
 }
 
+// writeProbeHeader writes the column header row for the probe CSV/TSV file and flushes it.
 func (p *CSVPrinter) writeProbeHeader(v stats.ViewSnapshot) error {
 	headers := []string{}
 
@@ -200,6 +233,7 @@ func (p *CSVPrinter) writeProbeHeader(v stats.ViewSnapshot) error {
 	return p.ProbeWriter.Error()
 }
 
+// writeStatsHeader writes the Metric/Value header row for the statistics CSV/TSV file and flushes it.
 func (p *CSVPrinter) writeStatsHeader() error {
 	headers := []string{
 		"Metric",
@@ -214,6 +248,10 @@ func (p *CSVPrinter) writeStatsHeader() error {
 
 	return p.StatsWriter.Error()
 }
+
+// ==================================================
+// Probe & Statistics Output
+// ==================================================
 
 // PrintStart logs the beginning of a netping session.
 func (p *CSVPrinter) PrintStart(s *stats.Statistics) {

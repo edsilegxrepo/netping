@@ -1,3 +1,13 @@
+// File: pkg/probers/winrm_test.go
+//
+// Test Strategy:
+//   - Exercises WinRM / WS-Management probing through `BuildPinger` (`consts.WINRM`,
+//     `consts.WINRMS`) and `NewWinRMing` against ephemeral HTTP and TLS `httptest` servers.
+//   - Verifies SOAP POST method/headers, 200 OK `IdentifyResponse` XML parsing, 401
+//     multi-scheme `WWW-Authenticate` extraction, and TLS diagnostic attachment.
+//   - Covers `/wsman` URL resolution variations, empty/malformed XML edge cases, HTTP 500
+//     status failures, and unbound-port dial errors.
+
 package probers
 
 import (
@@ -15,6 +25,10 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+// ==================================================
+// Test Fixtures
+// ==================================================
+
 const mockWSManIdentifyResponse = `<?xml version="1.0" encoding="UTF-8"?>
 <s:Envelope xmlns:s="http://www.w3.org/2003/05/soap-envelope" xmlns:wsmid="http://schemas.dmtf.org/wbem/wsman/identity/1/wsmanidentity.xsd">
   <s:Header/>
@@ -31,6 +45,10 @@ const mockWSManIdentifyResponse = `<?xml version="1.0" encoding="UTF-8"?>
     </wsmid:IdentifyResponse>
   </s:Body>
 </s:Envelope>`
+
+// ==================================================
+// End-to-End HTTP & HTTPS Probe Tests
+// ==================================================
 
 func TestWinRM_PingSuccessIdentifyXML(t *testing.T) {
 	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -143,6 +161,10 @@ func TestWinRM_PingServerError(t *testing.T) {
 	assert.Error(t, res.Err)
 	assert.True(t, strings.Contains(res.Err.Error(), "500"))
 }
+
+// ==================================================
+// URL Resolution, Edge Cases & Dial Errors
+// ==================================================
 
 func TestWinRM_BuildTargetURL_Variations(t *testing.T) {
 	// 1. Missing target

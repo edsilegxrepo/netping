@@ -4,6 +4,7 @@
 //  3. Concurrency Semaphore Throttling: Test concurrent trigger bursts ensuring worker limits are strictly respected.
 //  4. SLA Latency Assertions: Validate SLA breach detection when RTT exceeds configured max_latency_ms thresholds.
 //  5. Registry Lifecycle: Verify thread-safe target registration, statistics accumulation, and dynamic target removal.
+//  6. Enterprise Protocols & Cancellation: Validate Kerberos, OIDC/SAML/OAuth2, WinRM/Entra/KMS triggers and prompt context cancellation.
 package engine
 
 import (
@@ -23,6 +24,10 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
+
+// ==================================================
+// Core Execution & Registry Tests
+// ==================================================
 
 func TestDynamicEngineTCPExecution(t *testing.T) {
 	// Start a local dummy TCP listener
@@ -127,6 +132,10 @@ func TestDynamicTargetRegistry(t *testing.T) {
 	assert.Equal(t, 1, registry.TargetCount())
 }
 
+// ==================================================
+// Target Resolution & Protocol Normalization Tests
+// ==================================================
+
 func TestResolveTriggerTarget_Variations(t *testing.T) {
 	// 1. Host and Port
 	h, p, proto, svc, err := resolveTriggerTarget(TriggerRequest{
@@ -203,6 +212,10 @@ func TestResolveProtocolAndDefaultPort_All(t *testing.T) {
 	}
 }
 
+// ==================================================
+// Concurrency, Traceroute & Multi-Probe Tests
+// ==================================================
+
 func TestDynamicEngine_ConcurrencyLimit(t *testing.T) {
 	broadcaster := web.NewBroadcaster()
 	registry := NewDynamicTargetRegistry()
@@ -268,6 +281,10 @@ func TestDynamicEngine_MultipleProbes(t *testing.T) {
 	assert.True(t, resp.Success)
 	assert.Len(t, resp.Probes, 3)
 }
+
+// ==================================================
+// Enterprise & Identity Protocol Execution Tests
+// ==================================================
 
 func TestDynamicEngine_KerberosExecution(t *testing.T) {
 	// Start mock TCP Kerberos listener
@@ -513,6 +530,10 @@ func TestDynamicEngine_WinRM_Entra_KMS_Trigger(t *testing.T) {
 	assert.Contains(t, respKMS.Diagnostics, "Vault: HashiCorp Vault")
 	assert.Contains(t, respKMS.Diagnostics, "Version: v1.16.2")
 }
+
+// ==================================================
+// Registry LRU Eviction & Context Cancellation Tests
+// ==================================================
 
 func TestDynamicTargetRegistry_LRUEviction(t *testing.T) {
 	registry := NewDynamicTargetRegistry()

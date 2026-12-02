@@ -1,8 +1,25 @@
+// File: pkg/web/types.go
+//
+// Objectives:
+//   - Define request/response DTOs for on-demand dynamic probe triggering via HTTP/JSON.
+//   - Decouple the web server from concrete probe-engine and fleet-management implementations via interfaces.
+//
+// Core Components:
+//   - TriggerRequest / TriggerResponse / SingleProbeItem / HopItem: Wire-format payloads for POST /api/v1/trigger.
+//   - DynamicExecutor / DynamicFleetManager: Dependency-inversion interfaces injected into Server.
+//
+// Functionality & Data Flow:
+//   HTTP JSON -> TriggerRequest -> DynamicExecutor.Execute() -> TriggerResponse -> HTTP JSON.
+
 package web
 
 import (
 	"context"
 )
+
+// ==================================================
+// Trigger API Wire Payloads
+// ==================================================
 
 // TriggerRequest defines the JSON payload received by POST /api/v1/trigger.
 type TriggerRequest struct {
@@ -93,6 +110,10 @@ type TriggerResponse struct {
 	Probes       []SingleProbeItem `json:"probes,omitempty"`
 	Hops         []HopItem         `json:"hops,omitempty"`
 }
+
+// ==================================================
+// Dynamic Execution & Fleet Interfaces
+// ==================================================
 
 // DynamicExecutor abstracts dynamic on-demand probe execution.
 type DynamicExecutor interface {

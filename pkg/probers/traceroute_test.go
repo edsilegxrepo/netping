@@ -1,3 +1,9 @@
+// File: pkg/probers/traceroute_test.go
+//
+// Test Strategy (pkg/probers - Traceroute):
+//  1. Localhost Route Discovery: Start an ephemeral loopback TCP listener and execute RunTraceroute with bounded MaxHops and single probe per hop.
+//  2. Streaming Callback & Result Consistency: Verify RunTraceroute succeeds and populates both the returned TraceHop slice and the onHop callback slice.
+
 package probers
 
 import (
@@ -13,6 +19,11 @@ import (
 	"github.com/stretchr/testify/assert"
 )
 
+// ==================================================
+// Traceroute Discovery Tests
+// ==================================================
+
+// TestTraceroute_Localhost verifies RunTraceroute reaches a local TCP listener and invokes onHop.
 func TestTraceroute_Localhost(t *testing.T) {
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	assert.NoError(t, err)

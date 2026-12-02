@@ -1,3 +1,21 @@
+// File: pkg/probers/grpc.go
+//
+// Objectives:
+//   - Implement lightweight gRPC Health Checking Protocol (grpc.health.v1.Health/Check)
+//     probing over HTTP/2 without requiring generated protobuf stubs.
+//
+// Core Components:
+//   - GRPCOptions: Endpoint, TLS, timeout, and dialer configuration.
+//   - GRPCing: Pinger implementation executing unary gRPC health checks.
+//   - grpcStatusName: Maps numeric grpc-status codes to canonical status names.
+//
+// Functionality & Data Flow:
+//   - NewGRPCing sets default ports (443 TLS / 50051 plaintext), pins dialing
+//     to opts.IP when provided, and configures an HTTP/2-capable http.Client.
+//   - Ping posts an empty 5-byte gRPC frame to /grpc.health.v1.Health/Check,
+//     drains the body so net/http populates HTTP/2 trailers, extracts grpc-status
+//     and grpc-message headers/trailers, and flags UNAVAILABLE (14) as an error.
+
 package probers
 
 import (
@@ -14,6 +32,11 @@ import (
 	"time"
 )
 
+// ============================================================================
+// Types & Constructors
+// ============================================================================
+
+// GRPCOptions configures a gRPC health-check prober instance.
 type GRPCOptions struct {
 	Hostname   string
 	IP         netip.Addr
@@ -60,6 +83,7 @@ func NewGRPCing(opts GRPCOptions) *GRPCing {
 	if baseDialer == nil {
 		baseDialer = &net.Dialer{Timeout: opts.Timeout}
 	}
+	// Pin TCP connection to pre-resolved IP while keeping Host/SNI targeting opts.Hostname.
 	dialContext := func(ctx context.Context, network, addr string) (net.Conn, error) {
 		if opts.IP.IsValid() {
 			addr = net.JoinHostPort(opts.IP.String(), strconv.Itoa(int(port)))
@@ -103,6 +127,10 @@ func NewGRPCing(opts GRPCOptions) *GRPCing {
 		timeout: opts.Timeout,
 	}
 }
+
+// ============================================================================
+// Core Probing Logic
+// ============================================================================
 
 // Ping sends a gRPC Health/Check request and measures latency.
 func (g *GRPCing) Ping(ctx context.Context) ProbeResult {
@@ -171,6 +199,11 @@ func (g *GRPCing) Ping(ctx context.Context) ProbeResult {
 	}
 }
 
+// ============================================================================
+// Helpers
+// ============================================================================
+
+// grpcStatusName maps a decimal gRPC status code string to its canonical enum name.
 func grpcStatusName(code string) string {
 	switch code {
 	case "0":

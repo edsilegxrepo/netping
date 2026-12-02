@@ -45,6 +45,10 @@ import (
 //go:embed dashboard.html
 var dashboardHTML []byte
 
+// ==================================================
+// Server Types & Constructor
+// ==================================================
+
 // Server exposes the embedded dashboard, REST APIs, SSE stream, and optional trigger endpoint.
 type Server struct {
 	mu                   sync.RWMutex
@@ -153,6 +157,10 @@ func NewServer(addr string, st *stats.Statistics, broadcaster *Broadcaster) *Ser
 	return s
 }
 
+// ==================================================
+// Server Configuration & Lifecycle
+// ==================================================
+
 // Handler returns the underlying secured http.Handler for testing and embedding.
 func (s *Server) Handler() http.Handler {
 	return s
@@ -189,6 +197,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	s.handler.ServeHTTP(w, r)
 }
 
+// serveWithPrefix strips an optional reverse-proxy subpath prefix before dispatching to s.mux.
 func (s *Server) serveWithPrefix(w http.ResponseWriter, r *http.Request) {
 	prefix := s.URLPrefix()
 
@@ -198,6 +207,7 @@ func (s *Server) serveWithPrefix(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if strings.HasPrefix(r.URL.Path, prefix+"/") {
+			// Shallow-clone the request and URL so stripping the prefix does not mutate caller state.
 			r2 := new(http.Request)
 			*r2 = *r
 			r2.URL = new(url.URL)
@@ -400,6 +410,11 @@ func (s *Server) Start(ctx context.Context) error {
 	return nil
 }
 
+// ==================================================
+// Dashboard & Telemetry REST Handlers
+// ==================================================
+
+// handleIndex serves the embedded single-page HTML5 dashboard at the root path.
 func (s *Server) handleIndex(w http.ResponseWriter, r *http.Request) {
 	if r.URL.Path != "/" {
 		http.NotFound(w, r)
@@ -411,6 +426,7 @@ func (s *Server) handleIndex(w http.ResponseWriter, r *http.Request) {
 	_, _ = w.Write(dashboardHTML)
 }
 
+// handleHealth returns daemon uptime, active target count, and event history capacity metadata.
 func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 	targetCount := 1
 	if s.targetsSupplier != nil {
@@ -434,6 +450,7 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+// handleMetrics aggregates point-in-time fleet or single-target statistics in O(targets) time.
 func (s *Server) handleMetrics(w http.ResponseWriter, r *http.Request) {
 	if s.targetsSupplier != nil {
 		targets := s.targetsSupplier()
@@ -517,6 +534,7 @@ func (s *Server) handleMetrics(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+// handleTargets lists snapshots for all monitored targets (fleet or single-target mode).
 func (s *Server) handleTargets(w http.ResponseWriter, r *http.Request) {
 	if s.targetsSupplier != nil {
 		targets := s.targetsSupplier()
@@ -546,6 +564,7 @@ func (s *Server) handleTargets(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+// handleTargetDetail returns the latest snapshot for a target matched by name, hostname, or IP.
 func (s *Server) handleTargetDetail(w http.ResponseWriter, r *http.Request) {
 	targetID := strings.TrimPrefix(r.URL.Path, "/api/v1/targets/")
 	if targetID == "" {
@@ -584,6 +603,7 @@ func (s *Server) handleTargetDetail(w http.ResponseWriter, r *http.Request) {
 	http.Error(w, fmt.Sprintf("Target not found: %s", targetID), http.StatusNotFound)
 }
 
+// handleProbes returns a paginated, optionally filtered list of historical ProbeEvents.
 func (s *Server) handleProbes(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
 	target := q.Get("target")
@@ -610,6 +630,7 @@ func (s *Server) handleProbes(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+// handleStats serves the legacy /api/stats endpoint, falling back to fleet metrics when single stats is nil.
 func (s *Server) handleStats(w http.ResponseWriter, r *http.Request) {
 	if s.stats != nil {
 		writeJSON(w, http.StatusOK, s.stats.Snapshot())
@@ -618,6 +639,7 @@ func (s *Server) handleStats(w http.ResponseWriter, r *http.Request) {
 	s.handleMetrics(w, r)
 }
 
+// handleStream upgrades the HTTP response to a Server-Sent Events (SSE) stream of live ProbeEvents.
 func (s *Server) handleStream(w http.ResponseWriter, r *http.Request) {
 	flusher, ok := w.(http.Flusher)
 	if !ok {
@@ -629,6 +651,7 @@ func (s *Server) handleStream(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-cache")
 	w.Header().Set("Connection", "keep-alive")
 	w.Header().Set("X-Accel-Buffering", "no")
+	// Flush headers immediately so EventSource fires onopen before the first probe arrives.
 	flusher.Flush()
 
 	ch := s.broadcaster.Subscribe()
@@ -653,6 +676,11 @@ func (s *Server) handleStream(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
+// ==================================================
+// Export Format Parsing & Trigger / Reset Handlers
+// ==================================================
+
+// parseExportFormat maps numeric or textual export format identifiers to printers.ExportFormat.
 func parseExportFormat(fmtStr string) printers.ExportFormat {
 	switch strings.ToLower(strings.TrimSpace(fmtStr)) {
 	case "0", "1", "json":
@@ -672,6 +700,7 @@ func parseExportFormat(fmtStr string) printers.ExportFormat {
 	}
 }
 
+// handleTrigger executes an on-demand synchronous probe via the registered DynamicExecutor.
 func (s *Server) handleTrigger(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		w.Header().Set("Allow", "POST")
@@ -709,6 +738,7 @@ func (s *Server) handleTrigger(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, resp)
 }
 
+// handleTriggerStatus reports readiness, auth state, and active fleet capacity for trigger mode.
 func (s *Server) handleTriggerStatus(w http.ResponseWriter, r *http.Request) {
 	s.mu.RLock()
 	targetsFn := s.targetsSupplier
@@ -739,6 +769,7 @@ func (s *Server) handleTriggerStatus(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+// handleReset clears accumulated probe history and resets target statistics counters.
 func (s *Server) handleReset(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost && r.Method != http.MethodDelete {
 		w.Header().Set("Allow", "POST, DELETE")
@@ -772,6 +803,7 @@ func (s *Server) handleReset(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+// handleHistoryConfig gets or updates the broadcaster's bounded event history capacity (100 to 5,000,000).
 func (s *Server) handleHistoryConfig(w http.ResponseWriter, r *http.Request) {
 	if s.broadcaster == nil {
 		http.Error(w, "Broadcaster unavailable", http.StatusServiceUnavailable)
@@ -819,6 +851,12 @@ func (s *Server) handleHistoryConfig(w http.ResponseWriter, r *http.Request) {
 	http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
 }
 
+// ==================================================
+// Report Export & JSON Helpers
+// ==================================================
+
+// handleExport exports probe history and target stats either to a sandboxed host file (POST)
+// or as a streamed browser file download (GET).
 func (s *Server) handleExport(w http.ResponseWriter, r *http.Request) {
 	rawEvents := s.broadcaster.GetHistory()
 	history := make([]printers.SingleProbeExportRecord, len(rawEvents))
@@ -990,12 +1028,19 @@ func (s *Server) handleExport(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
+// writeJSON writes an HTTP status code and JSON-encoded payload.
 func writeJSON(w http.ResponseWriter, status int, data interface{}) {
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(status)
 	_ = json.NewEncoder(w).Encode(data)
 }
 
+// ==================================================
+// OpenAPI 3.0 Documentation & Specification
+// ==================================================
+
+// handleAPIDocs serves a self-contained, air-gapped HTML viewer for the OpenAPI 3.0.3 spec
+// (or JSON directly when requested via Accept header or ?format=json).
 func (s *Server) handleAPIDocs(w http.ResponseWriter, r *http.Request) {
 	if strings.Contains(r.Header.Get("Accept"), "application/json") || r.URL.Query().Get("format") == "json" {
 		s.handleOpenAPISpec(w, r)
@@ -1090,6 +1135,7 @@ func (s *Server) handleAPIDocs(w http.ResponseWriter, r *http.Request) {
 </html>`))
 }
 
+// handleOpenAPISpec returns the OpenAPI 3.0.3 JSON specification describing netping's REST endpoints.
 func (s *Server) handleOpenAPISpec(w http.ResponseWriter, r *http.Request) {
 	spec := map[string]interface{}{
 		"openapi": "3.0.3",

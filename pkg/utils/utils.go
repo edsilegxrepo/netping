@@ -1,16 +1,22 @@
 // Package utils provides mathematical helpers, network error taxonomy classifiers,
-// percentile rank interpolators, duration formatters, and terminal sparkline generators.
+// percentile rank interpolators, duration formatters, output sanitizers, and terminal sparkline generators.
 //
 // Objectives:
 //   - Classify low-level socket and OS errors into actionable network diagnostic categories.
-//   - Compute percentile ranks (p50, p75, p90, p95, p99) via nearest-rank interpolation.
-//   - Generate UTF-8 sparklines for compact terminal telemetry visualization.
+//   - Compute percentile ranks (p50, p75, p90, p95, p99) via linear interpolation and RFC 3550 jitter.
+//   - Generate UTF-8 sparklines for compact terminal telemetry visualization and sanitize untrusted outputs.
 //
 // Core Components:
-//   - FormatDuration / DurationPrecision: Human-friendly duration string formatting.
-//   - CalculatePercentile: Computes exact latency percentiles across historical probe samples.
-//   - ClassifyError: Identifies DNS, timeout, connection refused, reset, and network unreachable errors.
+//   - NanoToMillisecond / SecondsToDuration / MaxDuration / DurationToString: Unit conversion and human-friendly duration formatting.
+//   - SetLongestDuration: Tracks longest uptime/downtime streak intervals.
+//   - CalculatePercentile / CalculatePercentileSorted / CalculatePercentilesSorted / CalculateJitter: Latency distribution and jitter calculations.
+//   - ClassifyError: Identifies DNS, timeout, connection refused, permission denied, and host unreachable errors.
 //   - GenerateSparkline: Renders Unicode sparkline characters ( ▂▃▄▅▆▇█) from numeric slices.
+//   - SanitizeSingleLine / SanitizeCSVField: Control-character stripping and CSV formula-injection neutralization (CWE-1236).
+//
+// Functionality & Data Flow:
+//
+//	Raw Probe Timings / Errors -> utils Helpers (Convert, Percentile/Jitter, ClassifyError, Sparkline/Sanitize) -> TUI / Exporters / API.
 package utils
 
 import (
@@ -25,6 +31,10 @@ import (
 	"github.com/edsilegx/netping/pkg/stats"
 )
 
+// ==================================================
+// Time & Duration Helpers
+// ==================================================
+
 // NanoToMillisecond returns an amount of milliseconds from nanoseconds.
 func NanoToMillisecond(nano int64) float32 {
 	return float32(nano) / float32(time.Millisecond)
@@ -32,6 +42,7 @@ func NanoToMillisecond(nano int64) float32 {
 
 // SecondsToDuration returns the corresponding duration from seconds expressed with a float.
 func SecondsToDuration(seconds float64) time.Duration {
+	// Guard against non-positive, NaN, or infinite inputs that would overflow or produce negative durations.
 	if seconds <= 0 || math.IsNaN(seconds) || math.IsInf(seconds, 0) {
 		return 0
 	}
@@ -95,11 +106,16 @@ func SetLongestDuration(start time.Time, duration time.Duration, longest *stats.
 	}
 }
 
+// ==================================================
+// Statistical Calculations (Percentiles & Jitter)
+// ==================================================
+
 // CalculatePercentile computes the p-th percentile (0 <= p <= 100) of the samples.
 func CalculatePercentile(samples []float32, percentile float64) float32 {
 	if len(samples) == 0 {
 		return 0
 	}
+	// Clone before sorting so callers retain their original chronological sample ordering.
 	sorted := slices.Clone(samples)
 	slices.Sort(sorted)
 	return CalculatePercentileSorted(sorted, percentile)
@@ -117,6 +133,7 @@ func CalculatePercentileSorted(sorted []float32, percentile float64) float32 {
 		return sorted[len(sorted)-1]
 	}
 
+	// Linearly interpolate between adjacent ranks when the fractional index falls between samples.
 	rank := (percentile / 100.0) * float64(len(sorted)-1)
 	lowerIndex := int(math.Floor(rank))
 	upperIndex := int(math.Ceil(rank))
@@ -151,12 +168,17 @@ func CalculateJitter(samples []float32) float32 {
 	return float32(jitter)
 }
 
+// ==================================================
+// Error Classification
+// ==================================================
+
 // ClassifyError returns a standardized, user-friendly taxonomy classification for connection errors.
 func ClassifyError(err error) string {
 	if err == nil {
 		return ""
 	}
 
+	// Prefer deterministic OS-level errno inspection before falling back to net.Error or string matching.
 	if label, ok := classifyPlatformErrno(err); ok {
 		return label
 	}
@@ -183,11 +205,16 @@ func ClassifyError(err error) string {
 	}
 }
 
+// ==================================================
+// Visualization & Output Sanitization
+// ==================================================
+
 // GenerateSparkline creates a Unicode sparkline string for a slice of RTT samples.
 func GenerateSparkline(samples []float32, maxBlocks int) string {
 	if len(samples) == 0 {
 		return ""
 	}
+	// Keep only the trailing maxBlocks samples so the sparkline fits fixed-width terminal columns.
 	if maxBlocks > 0 && len(samples) > maxBlocks {
 		samples = samples[len(samples)-maxBlocks:]
 	}
@@ -196,6 +223,7 @@ func GenerateSparkline(samples []float32, maxBlocks int) string {
 	minVal := slices.Min(samples)
 	maxVal := slices.Max(samples)
 
+	// Avoid division by zero on constant series by rendering uniform mid-height blocks.
 	if minVal == maxVal {
 		return strings.Repeat("▄", len(samples))
 	}

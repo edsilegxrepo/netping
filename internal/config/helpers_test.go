@@ -1,7 +1,10 @@
 // Test Strategy (internal/config - Helpers & Resolution):
-//  1. Host & Port Extraction: Validate positional arguments, colon notation (host:port), and bracketed IPv6 literals.
-//  2. URI Schema Parsing: Validate scheme://host:port, path stripping, and protocol-specific default ports.
-//  3. Version Comparator: Test semantic version comparisons (older, newer, identical) and release update checks.
+//  1. Host & Port Extraction: Validate colon notation (host:port), missing/invalid port fallbacks, and port range bounds (1..65535).
+//  2. Target Pool & URI Schema Parsing: Validate single/multi-host/multi-port/multi-protocol sweeps, Cartesian expansion,
+//     scheme://host:port URIs, protocol default ports, and MongoDB SRV error handling.
+//  3. Version Comparator & Update Checker: Test semantic version comparisons and CheckForUpdatesURL against mocked httptest.Server
+//     responses (newer, older, identical releases).
+//  4. CLI Usage, Version & Env Fallback: Verify PrintUsage sections, PrintVersion output, and NETPING_URL_PREFIX normalization via t.Setenv.
 package config
 
 import (
@@ -14,6 +17,10 @@ import (
 	"github.com/edsilegx/netping/pkg/consts"
 	"github.com/stretchr/testify/assert"
 )
+
+// ==================================================
+// Version Comparison & Port Parsing Tests
+// ==================================================
 
 func TestCompareVersions(t *testing.T) {
 	tests := []struct {
@@ -157,6 +164,10 @@ func TestConvertAndValidatePort(t *testing.T) {
 	}
 }
 
+// ==================================================
+// Target Pool & Protocol Resolution Tests
+// ==================================================
+
 func TestResolveTargetPool(t *testing.T) {
 	// 1. Single target (host + port)
 	t1, err := ResolveTargetPool("1.1.1.1", "443", "", "tcp", "")
@@ -285,6 +296,10 @@ func TestResolveProtocolAndPort_Comprehensive(t *testing.T) {
 		})
 	}
 }
+
+// ==================================================
+// Usage, Version, Update Check & URL Prefix Tests
+// ==================================================
 
 func TestPrintUsage(t *testing.T) {
 	var buf strings.Builder

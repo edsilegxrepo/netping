@@ -1,3 +1,21 @@
+// File: pkg/probers/smb.go
+//
+// Objectives:
+//   Provide active SMB2/SMB3 protocol probing over Direct TCP (port 445) using
+//   an RFC-compliant SMB 3.1.1 Negotiate Request with negotiate contexts.
+//
+// Core Components:
+//   - SMBOptions & SMBing: Configuration and Pinger implementation.
+//   - buildSMB311NegotiatePacket: Constructs SMB2/3 negotiate frame with SHA-512
+//     preauth integrity and AES-GCM encryption capability contexts.
+//   - parseSMBNegotiateResponse: Decodes dialect, signing, cipher, capabilities,
+//     server GUID, and clock skew from the server's Negotiate Response.
+//
+// Functionality & Data Flow:
+//   1. Ping dials TCP and writes the 4-byte Direct TCP framed SMB 3.1.1 request.
+//   2. It reads the 4-byte length header and bounded payload, delegating to
+//      parseSMBNegotiateResponse to handle SMBv1 fallback or SMB2/3 metadata.
+
 package probers
 
 import (
@@ -12,6 +30,10 @@ import (
 	"strings"
 	"time"
 )
+
+// ==================================================
+// Types & Configuration
+// ==================================================
 
 // SMBOptions holds configuration for the SMB prober.
 type SMBOptions struct {
@@ -30,6 +52,10 @@ type SMBing struct {
 	timeout  time.Duration
 	dialer   *net.Dialer
 }
+
+// ==================================================
+// Constructor
+// ==================================================
 
 // NewSMBing creates a new SMB prober.
 func NewSMBing(opts SMBOptions) *SMBing {
@@ -51,6 +77,10 @@ func NewSMBing(opts SMBOptions) *SMBing {
 		dialer:   d,
 	}
 }
+
+// ==================================================
+// SMB2/SMB3 Wire Protocol Builders & Parsers
+// ==================================================
 
 // buildSMB311NegotiatePacket constructs a full RFC-compliant SMB 3.1.1 Negotiate Request
 // with 8-byte aligned Pre-Authentication Integrity (SHA-512) and Encryption (AES-GCM/CCM) contexts.
@@ -297,6 +327,10 @@ func parseSMBNegotiateResponse(resp []byte) (string, error) {
 
 	return strings.Join(parts, ", "), nil
 }
+
+// ==================================================
+// Probe Execution
+// ==================================================
 
 // Ping connects to the target SMB server, negotiates SMB 3.1.1 (falling back to multi-protocol if needed), and parses the response.
 func (s *SMBing) Ping(ctx context.Context) ProbeResult {

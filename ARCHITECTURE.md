@@ -22,13 +22,17 @@ flowchart TD
             
             subgraph TriggerDaemon ["Dynamic REST Trigger Daemon"]
                 direction TB
-                Engine["pkg/engine<br/>(DynamicEngine Semaphore)"] <--> Auth["pkg/auth<br/>(Argon2id Keystore)"]
+                Engine["pkg/engine<br/>(DynamicEngine Semaphore)"]
+                Auth["pkg/auth<br/>(Bearer Tokens & LRU Sessions)"]
             end
         end
 
         CLI --> Config
         CLI --> App
         CLI --> Engine
+        CLI --> Auth
+        Auth -.->|Protects| WebUI
+        Engine -.->|Broadcasts SSE| WebUI
     end
 
     %% TIER 2: ORCHESTRATION & FACTORY
@@ -131,7 +135,7 @@ flowchart TD
 
 | Edge Case | Failure Mode | Mitigation Strategy | Reference |
 | :--- | :--- | :--- | :--- |
-| **High-Frequency Socket Exhaustion** | Probing at sub-millisecond intervals (`--interval 0.002`) exhausts ephemeral ports, filling OS socket table with `TIME_WAIT`. | Added `--fast-close` (`SO_LINGER=0`), forcing immediate `TCP RST` packets on socket teardown to bypass `TIME_WAIT`. | [`pkg/probers/tcp.go`](pkg/probers/tcp.go) |
+| **High-Frequency Socket Exhaustion** | Probing at sub-millisecond intervals (`--interval 0.002`) exhausts ephemeral ports, filling OS socket table with `TIME_WAIT`. | Added `--fast-close` (`SO_LINGER=0`), forcing immediate `TCP RST` packets on socket teardown to bypass `TIME_WAIT`. | [`pkg/probers/tcp.go`](pkg/probers/tcp.go), [`pkg/probers/sockopt_linux.go`](pkg/probers/sockopt_linux.go) |
 | **Anycast / CDN DNS Flapping** | Target IP rotates dynamically under Anycast routing or multi-record DNS configurations. | Added `--resolve-every-probe` to re-query upstream DNS on each cycle and track hostname-to-IP transitions. | [`pkg/probers/probers.go`](pkg/probers/probers.go) |
 | **Transient Network Drops** | Brief packet loss or gateway flaps cause false-positive alert cascades. | Exponential backoff engine with randomized full jitter (`--retry`, `--retry-backoff`, `--retry-jitter`) to absorb network burps. | [`pkg/utils/backoff.go`](pkg/utils/backoff.go) |
 | **Terminal Width Misalignment** | ANSI escape codes disrupt character counts in variable-width terminal emulators. | Built ANSI-safe width calculation (`padRightVisible`) with automatic ellipsis truncation (`…\033[0m`) guaranteeing strict 120-column table alignment. | [`internal/printers/dashboard.go`](internal/printers/dashboard.go) |
@@ -140,7 +144,7 @@ flowchart TD
 ### 1.4. Performance & Efficiency
 
 - **Zero Allocations in Hot Dial Paths**: Connection buffers and byte arrays for protocol handshakes are preallocated or reused.
-- **Bounded Telemetry History**: Historical latency arrays in the TUI dashboard and Web SSE broadcaster are capped (106 samples in terminal, 120 in browser) to prevent memory growth during long-running sessions.
+- **Bounded Telemetry History**: Historical latency samples in the TUI dashboard are capped at 106 points, while the Web SSE broadcaster enforces a configurable ring-buffer limit (`--history-limit`, default `1,000,000`, max `5,000,000`) to prevent unbounded memory growth during long-running sessions.
 - **SSE Non-Blocking Push**: SSE channels drop slow client connections rather than blocking the real-time probe engine.
 
 ---
@@ -261,13 +265,17 @@ graph TD
 
     web --> stats
     web --> utils
+    web --> auth
+    web --> consts
+    web --> printers
+
+    metrics --> stats
 
     engine --> probers
     engine --> stats
     engine --> web
     engine --> consts
 
-    auth --> consts
     dns --> consts
     nic --> consts
     stats --> consts
@@ -284,19 +292,19 @@ graph TD
 | Package | Purpose | Dependencies |
 | :--- | :--- | :--- |
 | **`cmd/`** | Main entrypoint and composition orchestrator. | `internal/*`, `pkg/*` |
-| **`internal/config`** | Pure CLI argument parser and flag validator. | `pkg/consts` |
+| **`internal/config`** | Pure CLI argument parser and flag validator. | `internal/dns`, `internal/nic`, `internal/printers`, `pkg/consts`, `pkg/utils` |
 | **`internal/app`** | OS signal interception (`SIGINT`/`SIGTERM`) and graceful context shutdown. | Standard Library only |
-| **`internal/dns`** | Custom upstream DNS client and resolver caching bypass. | `pkg/consts` |
-| **`internal/nic`** | Network interface selector and local IP binding dialer. | `pkg/consts` |
-| **`internal/printers`** | Terminal formatting (Color, Plain, JSON, NDJSON, CSV, TSV, SQLite3, Dashboard). | `pkg/stats`, `pkg/utils`, `pkg/consts`, `modernc.org/sqlite` |
-| **`pkg/probers`** | Layer 3 to Layer 7 prober drivers, traceroute, centralized factory (`BuildPinger`), and multi-target orchestrator. | `pkg/stats`, `pkg/utils`, `pkg/consts`, `golang.org/x/net` |
-| **`pkg/stats`** | Thread-safe metric accumulators, SLA calculations, and snapshot generator. | `pkg/consts` |
-| **`pkg/metrics`** | Zero-dependency Prometheus/OpenMetrics HTTP exporter. | Standard Library only |
-| **`pkg/web`** | Zero-dependency embedded web server, SSE broadcaster, and Canvas 2D UI. | `pkg/stats`, `pkg/utils`, `internal/printers` |
-| **`pkg/auth`** | Argon2id token generation, keystore persistence, fast-path verification cache, and memory zeroing (`ZeroBytes`). | `golang.org/x/crypto/argon2`, `pkg/consts` |
+| **`internal/dns`** | Custom upstream DNS client and resolver caching bypass. | Standard Library only |
+| **`internal/nic`** | Network interface selector and local IP binding dialer. | Standard Library only |
+| **`internal/printers`** | Terminal formatting (Color, Plain, JSON, NDJSON, CSV, TSV, SQLite3, Dashboard). | `pkg/stats`, `pkg/utils`, `pkg/consts`, `bubbletea`, `lipgloss`, `modernc.org/sqlite` |
+| **`pkg/probers`** | Layer 3 to Layer 7 prober drivers, traceroute, centralized factory (`BuildPinger`), and multi-target orchestrator. | `pkg/stats`, `pkg/utils`, `pkg/consts`, `golang.org/x/sys` |
+| **`pkg/stats`** | Thread-safe metric accumulators, SLA calculations, and snapshot generator. | `pkg/utils` |
+| **`pkg/metrics`** | Zero-dependency Prometheus/OpenMetrics HTTP/TLS exporter (`tcping_*` / `netping_*`). | `pkg/stats` |
+| **`pkg/web`** | Zero-dependency embedded web/HTTPS server, auth middleware, SSE broadcaster, and Canvas 2D UI. | `pkg/auth`, `pkg/consts`, `pkg/stats`, `pkg/utils`, `internal/printers` |
+| **`pkg/auth`** | CSPRNG bearer tokens (`>=64` chars, `0o400` persistence), SHA-256 constant-time check, 100-entry LRU sessions, per-IP rate limiter. | Standard Library only |
 | **`pkg/engine`** | Dynamic on-demand trigger orchestration, concurrency limiting, and fleet registry. | `pkg/probers`, `pkg/stats`, `pkg/web`, `pkg/consts` |
-| **`pkg/utils`** | Mathematical jitter, percentiles, sparklines, and backoff helpers. | `pkg/consts` |
-| **`pkg/consts`** | Immutable protocol constants, canonical protocol matrix, ANSI escape definitions, and exit codes. | Standard Library only |
+| **`pkg/utils`** | Mathematical jitter, percentiles, sparklines, sanitization, error classification, and backoff helpers. | Standard Library only |
+| **`pkg/consts`** | Immutable protocol constants, canonical protocol matrix, coded exit errors, and exit codes (`0`–`9`, `130`). | Standard Library only |
 
 ---
 
@@ -315,11 +323,11 @@ flowchart TD
             RawSocketDrop["Unprivileged ICMP Fallback<br/>(Drop CAP_NET_RAW)"]
         end
 
-        subgraph AuthSecurity ["Authentication & Memory Security"]
+        subgraph AuthSecurity ["Authentication & Session Security"]
             direction TB
-            ArgonHash["Argon2id Hashed Keystores<br/>(OWASP m=65536, t=3, p=4)"]
-            ArgonHash --> MemScrub["RAM Scrubbing on API Tokens<br/>(auth.ZeroBytes)"]
-            ArgonHash --> TimeConstant["Constant-Time Token Comparison<br/>(subtle.ConstantTimeCompare)"]
+            BearerAuth["CSPRNG Bearer Tokens (0o400)<br/>(crypto/rand base62 >=64 chars)"]
+            BearerAuth --> LRUSession["100-Entry LRU Sessions & Rate Limit<br/>(HttpOnly, SameSite=Strict, 5/min/IP)"]
+            BearerAuth --> TimeConstant["SHA-256 Constant-Time Comparison<br/>(subtle.ConstantTimeCompare)"]
         end
     end
 
@@ -328,7 +336,7 @@ flowchart TD
         
         subgraph NetworkSurface ["Network Exposure Surface"]
             direction TB
-            LoopbackOnly["Web Dashboard Defaults to 127.0.0.1<br/>(Localhost Only)"] --> ReadHeaders["Safe Header Parsing & 1MB Body Limit<br/>(Prevents DoS)"]
+            LoopbackOnly["Web/Metrics Default to 127.0.0.1<br/>(Fail-Closed Remote Trigger Guard)"] --> ReadHeaders["CSP/Headers, CORS Allowlist & 1MB Cap<br/>(Zero-Leak Query Token Ban)"]
             NoAuthData["Zero Ingestion of Sensitive Passwords/Payloads"]
         end
 
@@ -344,11 +352,11 @@ flowchart TD
 
 ### 5.1. Authentication & Protocol Security Layers
 
-- **Argon2id REST API Key Verification**:
-  - Validates API tokens using RFC 9106 Argon2id cryptographic parameters (`memory=64MB`, `iterations=3`, `parallelism=4`).
-  - Sensitive plaintext byte buffers are overwritten in RAM using [`auth.ZeroBytes`](pkg/auth/keygen.go) immediately after hashing.
-  - Constant-time verification comparisons prevent side-channel timing attacks.
-  - Accelerated by a thread-safe 30-second TTL in-memory LRU cache.
+- **Web & Trigger REST API Authentication**:
+  - Uses zero-dependency CSPRNG base62 bearer tokens (`>=64` chars) persisted with owner-only `0o400` permissions in a `0o700` directory via [`pkg/auth/token.go`](pkg/auth/token.go) (or injected via `NETPING_WEB_AUTH_TOKEN`).
+  - Compares tokens using fixed-size SHA-256 digests + `subtle.ConstantTimeCompare` (`ConstantTimeCompare`) to eliminate timing side-channels.
+  - Issues `HttpOnly`, `SameSite=Strict` (`Secure` over HTTPS) browser session cookies backed by a 100-entry LRU [`SessionStore`](pkg/auth/session.go) (default 30m idle TTL via `--session-timeout`), protected against brute-force logins by a sliding-window per-IP [`LoginRateLimiter`](pkg/auth/ratelimit.go).
+  - Enforces Zero-Leak URL query-token rejection (`?token=`/`?auth=` returns `401`), remote-TLS gating for authenticated non-loopback requests (`403`), path-traversal blocking (`..`/`\`), CSP / `X-Frame-Options` / `nosniff` headers, strict CORS origin allowlisting (`--web-cors-origin`), and symlink-canonicalized `--web-export-dir` sandboxing on `POST /api/v1/export`.
 - **HTTP/HTTPS Prober Method Routing**:
   - Defaults to RFC 7231 `HEAD` method for zero body download overhead and minimal resource consumption.
   - Automatically switches to `POST` when custom `--send` payload is provided.
@@ -367,8 +375,9 @@ flowchart TD
 - **Privilege Separation**:
   - `netping` runs entirely as an **unprivileged user**.
   - For Layer 3 ICMP pinging, it utilizes Linux unprivileged ping sockets (`IPPROTO_ICMP`) or unprivileged UDP sockets, eliminating the need for `setuid root` or `sudo`.
-- **Localhost-Bound Telemetry Servers**:
-  - The embedded web dashboard (`--web`) defaults strictly to `127.0.0.1:3000` (loopback only) to prevent unauthorized external network access unless explicitly bound to `--web-addr 0.0.0.0:<port>`.
+- **Localhost-Bound Telemetry Servers & Fail-Closed Trigger Guard**:
+  - The embedded web dashboard (`--web`) and Prometheus exporter (`--metrics-addr`) default bare addresses strictly to `127.0.0.1` (loopback only) unless explicitly bound to `--listen 0.0.0.0:<port>`.
+  - Non-loopback `--trigger-mode` listeners refuse startup (`ExitAuthError`, exit code `8`) unless `--web-auth-token` / `NETPING_WEB_AUTH_TOKEN` is configured or `--allow-insecure-trigger` is explicitly passed.
 - **SQL Injection Prevention**:
   - SQLite database table names derived from target hostnames are strictly validated against an alphanumeric allowlist regex `^[a-zA-Z0-9_]+$` before execution in DDL statements. Parameterized queries are used for all probe record insertions.
 
@@ -382,6 +391,6 @@ For deep protocol wire mechanics, deployment blueprints, and specialized subsyst
 - **[Single Sign-On (SSO) & Identity Federation](docs/SSO.md)** (`docs/SSO.md`): Protocol specifications for OpenID Connect (OIDC 1.0) discovery + JWKS `x5c` cert expiry parsing, SAML 2.0 XML `EntityDescriptor` + X.509 verification, and OAuth 2.0 (RFC 8414) PKCE AS metadata audits.
 - **[Kerberos v5 Probing & KDC Diagnostics](docs/KERBEROS.md)** (`docs/KERBEROS.md`): Wire framing specifications for dual-transport TCP and UDP RFC 4120 `AS-REQ` DER generation, microsecond clock skew tracking, and diagnostic error codes.
 - **[Reverse Proxy & Subpath Mounting](docs/REVERSE_PROXY.md)** (`docs/REVERSE_PROXY.md`): Production deployment architectures for Nginx, Apache, Caddy, HAProxy, and Traefik with `--url-prefix` dynamic base-path resolution and SSE buffer controls.
-- **[Dynamic REST Trigger API & Daemon](docs/API_TRIGGER.md)** (`docs/API_TRIGGER.md`): Full REST API endpoint contracts, Argon2id authentication mechanics, and keystore management.
+- **[Dynamic REST Trigger API & Daemon](docs/API_TRIGGER.md)** (`docs/API_TRIGGER.md`): Full REST API endpoint contracts, bearer-token authentication mechanics, and trigger orchestration.
 - **[Parallel Multi-Target & Concurrency Architecture](docs/CONCURRENCY.md)** (`docs/CONCURRENCY.md`): Worker goroutine isolation, target expansion matrix, and single-writer telemetry synchronization.
 - **[Modernization & Protocol Engine Architecture](docs/MODERNIZATION.md)** (`docs/MODERNIZATION.md`): Complete multi-protocol prober design rationale, performance metrics, and zero-allocation hot paths.

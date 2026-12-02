@@ -1,3 +1,12 @@
+// File: internal/printers/printer_test.go
+//
+// Test Strategy:
+//   - Verifies printer factory selection and invalid flag rejection (--pretty without -j).
+//   - Validates RTT aggregation (min, avg, max, empty/single/multi-sample edge cases).
+//   - Asserts JSONPrinter emits valid line-delimited JSON across all lifecycle events.
+//   - Confirms PlainPrinter and ColorPrinter execute all hooks without panicking.
+//   - Exercises concurrent stats updates alongside JSONPrinter reads to detect data races.
+
 package printers
 
 import (
@@ -12,6 +21,10 @@ import (
 	"github.com/edsilegx/netping/pkg/stats"
 	"github.com/stretchr/testify/assert"
 )
+
+// ==================================================
+// Factory & Configuration Tests
+// ==================================================
 
 func TestNewPrinter(t *testing.T) {
 	tempCSV := filepath.Join(t.TempDir(), "test_new_printer.csv")
@@ -71,6 +84,10 @@ func TestNewPrinter(t *testing.T) {
 	}
 }
 
+// ==================================================
+// RTT Aggregation & Export Path Tests
+// ==================================================
+
 func TestCalcMinAvgMaxRttTime(t *testing.T) {
 	t.Run("empty array", func(t *testing.T) {
 		res := CalcMinAvgMaxRttTime(nil)
@@ -96,6 +113,10 @@ func TestCalcMinAvgMaxRttTime(t *testing.T) {
 		assert.Equal(t, float32(30.0), res.Max)
 	})
 }
+
+// ==================================================
+// Formatter Output & Safety Tests
+// ==================================================
 
 func TestJSONPrinterOutput(t *testing.T) {
 	var buf bytes.Buffer
@@ -191,6 +212,10 @@ func TestGenerateDefaultExportPath(t *testing.T) {
 	assert.Contains(t, p2, "fleet")
 	assert.Contains(t, p2, ".json")
 }
+
+// ==================================================
+// Concurrency & Race Safety Tests
+// ==================================================
 
 func TestPrinters_ConcurrentStatsRace(t *testing.T) {
 	s := stats.NewStatistics(stats.Options{

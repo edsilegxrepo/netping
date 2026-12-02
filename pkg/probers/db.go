@@ -1,3 +1,26 @@
+// File: pkg/probers/db.go
+//
+// Objectives:
+//   Provide active, unauthenticated wire-protocol handshake probing across seven
+//   enterprise database engines (PostgreSQL, MySQL, MSSQL, Oracle, MongoDB,
+//   Cassandra, and SAP HANA) with version, encryption, and authentication telemetry.
+//
+// Core Components:
+//   - DBType & DBOptions: Target engine selector, TLS flags, and dialer config.
+//   - DBing: Implements Pinger, dispatching TCP/TLS dials to engine-specific probes.
+//   - Protocol Probes: probePostgres, probeMySQL, probeMSSQL, probeOracle,
+//     probeMongoDB, probeCassandra, and probeSAPHANA.
+//   - Wire Parsers: BSON element extractors, Oracle VSN/TNS decoders, and SAP HANA
+//     version parsers.
+//
+// Functionality & Data Flow:
+//   1. Ping establishes a TCP (or upfront TLS for engines without in-band upgrade)
+//      connection to the target database port (defaulting via defaultDBPort).
+//   2. It dispatches to the engine-specific probe method, which transmits the
+//      minimal protocol greeting/startup packet and decodes the server response.
+//   3. Extracted metadata (server version, TLS/SSL status, auth mechanisms,
+//      cluster/role info) is returned as comma-separated Diagnostics alongside RTT.
+
 package probers
 
 import (
@@ -15,6 +38,11 @@ import (
 	"time"
 )
 
+// ==================================================
+// Types & Constants
+// ==================================================
+
+// DBType identifies the database wire protocol to probe.
 type DBType string
 
 const (
@@ -27,6 +55,7 @@ const (
 	SAPHANA    DBType = "saphana"
 )
 
+// DBOptions configures a DBing prober instance for a target database endpoint.
 type DBOptions struct {
 	Type        DBType
 	Hostname    string
@@ -44,6 +73,10 @@ type DBOptions struct {
 type DBing struct {
 	DBOptions
 }
+
+// ==================================================
+// Constructor, Connection Lifecycle & Dispatch
+// ==================================================
 
 // defaultDBPort returns the canonical IANA port for a given database type.
 func defaultDBPort(dbType DBType, useTLS bool) uint16 {
@@ -170,6 +203,10 @@ func (d *DBing) Ping(ctx context.Context) ProbeResult {
 	}
 }
 
+// ==================================================
+// Engine-Specific Wire Protocol Probes
+// ==================================================
+
 // probePostgres executes PostgreSQL SSLRequest and Frontend StartupMessage handshakes.
 func (d *DBing) probePostgres(ctx context.Context, conn net.Conn, targetHost string) ([]string, error) {
 	var diags []string
@@ -219,11 +256,13 @@ func (d *DBing) probePostgres(ctx context.Context, conn net.Conn, targetHost str
 
 	if _, err := activeConn.Write(fullSM); err == nil {
 		buf := make([]byte, 4096)
+		// Short read deadline avoids stalling if a server closes silently or awaits client auth.
 		_ = activeConn.SetDeadline(time.Now().Add(500 * time.Millisecond))
 		if n, err := activeConn.Read(buf); err == nil && n >= 5 {
 			data := buf[:n]
 			offset := 0
 			var pgVersion, pgAuth, pgStatus string
+			// Walk concatenated PostgreSQL backend messages: [1-byte type][4-byte length incl. self][payload].
 			for offset+5 <= len(data) {
 				respType := data[offset]
 				msgLen := int(binary.BigEndian.Uint32(data[offset+1 : offset+5]))
@@ -327,6 +366,7 @@ func (d *DBing) probeMySQL(conn net.Conn) ([]string, error) {
 		return nil, fmt.Errorf("mysql initial handshake packet header read failed: %w", err)
 	}
 
+	// MySQL packet framing: 3-byte little-endian payload length + 1-byte sequence ID.
 	pktLen := int(uint32(header[0]) | uint32(header[1])<<8 | uint32(header[2])<<16)
 	if pktLen < 1 || pktLen > 16384 {
 		return nil, fmt.Errorf("invalid mysql handshake packet length: %d", pktLen)
@@ -338,7 +378,7 @@ func (d *DBing) probeMySQL(conn net.Conn) ([]string, error) {
 	}
 
 	protoVersion := payload[0]
-	if protoVersion == 0xff {
+	if protoVersion == 0xff { // ERR_Packet before greeting (e.g. host blocked or max_connections)
 		errCode := uint16(0)
 		if len(payload) >= 3 {
 			errCode = binary.LittleEndian.Uint16(payload[1:3])
@@ -582,7 +622,7 @@ func (d *DBing) probeOracle(conn net.Conn) ([]string, error) {
 		_, _ = io.ReadFull(conn, restData)
 	}
 
-	if pktType == 0x0b { // TNS RESEND
+	if pktType == 0x0b { // TNS RESEND: listener requests retransmission of CONNECT descriptor
 		if _, err := conn.Write(tnsConnect); err == nil {
 			resp2 := make([]byte, 8)
 			if _, err := io.ReadFull(conn, resp2); err == nil {
@@ -903,6 +943,7 @@ func (d *DBing) probeSAPHANA(conn net.Conn) ([]string, error) {
 	pData.Write(userBytes)                // Field data: "SYSTEM"
 
 	payloadBytes := pData.Bytes()
+	// HANA SQL Command Network Protocol requires part payloads padded to 8-byte boundaries.
 	padLen := (8 - (len(payloadBytes) % 8)) % 8
 	for i := 0; i < padLen; i++ {
 		payloadBytes = append(payloadBytes, 0x00)
@@ -997,12 +1038,18 @@ func (d *DBing) probeSAPHANA(conn net.Conn) ([]string, error) {
 	return diags, nil
 }
 
+// ==================================================
+// Version & Binary Parsing Helpers
+// ==================================================
+
 var hanaVerRegex = regexp.MustCompile(`[12]\.00\.\d{3}\.\d{2}(?:\.\d+)?`)
 
+// findHanaVersions extracts SAP HANA version strings matching [12].00.NNN.NN from response text.
 func findHanaVersions(s string) []string {
 	return hanaVerRegex.FindAllString(s, -1)
 }
 
+// decodeHanaVersion formats a raw SAP HANA build string (e.g. "2.00.073.00") into SPS and patch level.
 func decodeHanaVersion(rawVer string) string {
 	parts := strings.Split(rawVer, ".")
 	if len(parts) < 3 {
@@ -1031,6 +1078,7 @@ func findBSONElement(data []byte, typeByte byte, key string) []byte {
 	return data[idx+len(prefix):]
 }
 
+// extractBSONString reads a BSON UTF-8 string element (type 0x02) for the given key.
 func extractBSONString(data []byte, key string) string {
 	payload := findBSONElement(data, 0x02, key)
 	if len(payload) < 4 {
@@ -1043,6 +1091,7 @@ func extractBSONString(data []byte, key string) string {
 	return strings.TrimRight(string(payload[4:4+strLen-1]), "\x00")
 }
 
+// extractBSONInt32 reads a BSON 32-bit integer element (type 0x10), returning -1 if absent.
 func extractBSONInt32(data []byte, key string) int32 {
 	payload := findBSONElement(data, 0x10, key)
 	if len(payload) < 4 {
@@ -1052,6 +1101,7 @@ func extractBSONInt32(data []byte, key string) int32 {
 	return int32(binary.LittleEndian.Uint32(payload[0:4]))
 }
 
+// extractBSONInt64 reads a BSON 64-bit integer element (type 0x12), returning -1 if absent.
 func extractBSONInt64(data []byte, key string) int64 {
 	payload := findBSONElement(data, 0x12, key)
 	if len(payload) < 8 {
@@ -1061,6 +1111,7 @@ func extractBSONInt64(data []byte, key string) int64 {
 	return int64(binary.LittleEndian.Uint64(payload[0:8]))
 }
 
+// extractBSONBool reads a BSON boolean element (type 0x08), returning false if absent.
 func extractBSONBool(data []byte, key string) bool {
 	payload := findBSONElement(data, 0x08, key)
 	if len(payload) < 1 {

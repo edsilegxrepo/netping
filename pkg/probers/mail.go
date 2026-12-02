@@ -1,3 +1,23 @@
+// File: pkg/probers/mail.go
+//
+// Objectives:
+//   - Implement application-layer probing for SMTP, IMAP, and POP3 mail
+//     services over plaintext, implicit TLS, or opportunistic STARTTLS.
+//
+// Core Components:
+//   - MailProtocol / MailOptions: Protocol selector (smtp/imap/pop3), TLS/STARTTLS
+//     flags, and connection configuration.
+//   - Mailing: Pinger implementation handling banner validation, capability
+//     harvesting, and optional STARTTLS upgrade.
+//   - formatBytesSize: Formats SMTP SIZE extension limits for diagnostics.
+//
+// Functionality & Data Flow:
+//   - NewMailing assigns standard ports per protocol and TLS mode (25/465/587
+//     for SMTP, 143/993 for IMAP, 110/995 for POP3).
+//   - Ping dials TCP or TLS, reads the server greeting, sends protocol-native
+//     capability queries (EHLO, A001 CAPABILITY, or CAPA), optionally upgrades
+//     SMTP via STARTTLS, and returns RTT plus banner/TLS/capability diagnostics.
+
 package probers
 
 import (
@@ -12,14 +32,23 @@ import (
 	"time"
 )
 
+// ============================================================================
+// Types, Constants & Constructors
+// ============================================================================
+
+// MailProtocol identifies the mail application protocol probed by Mailing.
 type MailProtocol string
 
 const (
+	// MailSMTP selects SMTP / ESMTP probing (ports 25, 465, or 587).
 	MailSMTP MailProtocol = "smtp"
+	// MailIMAP selects IMAP4 probing (ports 143 or 993).
 	MailIMAP MailProtocol = "imap"
+	// MailPOP3 selects POP3 probing (ports 110 or 995).
 	MailPOP3 MailProtocol = "pop3"
 )
 
+// MailOptions configures an SMTP, IMAP, or POP3 prober instance.
 type MailOptions struct {
 	Protocol   MailProtocol
 	Hostname   string
@@ -96,6 +125,10 @@ func NewMailing(opts MailOptions) *Mailing {
 	}
 }
 
+// ============================================================================
+// Helpers
+// ============================================================================
+
 // formatBytesSize formats byte size into human readable string (e.g. 52428800 -> 50MB)
 func formatBytesSize(sizeStr string) string {
 	bytes, err := strconv.ParseInt(sizeStr, 10, 64)
@@ -113,6 +146,10 @@ func formatBytesSize(sizeStr string) string {
 	}
 	return fmt.Sprintf("%dB", bytes)
 }
+
+// ============================================================================
+// Core Probing Logic
+// ============================================================================
 
 // Ping connects to the mail server, completes the handshake, harvests capabilities, and measures RTT.
 func (m *Mailing) Ping(ctx context.Context) ProbeResult {

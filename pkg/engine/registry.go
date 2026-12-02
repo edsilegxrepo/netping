@@ -1,3 +1,18 @@
+// File: pkg/engine/registry.go
+//
+// Objectives:
+//   - Maintain a thread-safe inventory of active background targets and ad-hoc probe statistics.
+//   - Bound memory consumption for ephemeral Trigger Mode targets using TTL and LRU eviction.
+//
+// Core Components:
+//   - DynamicTarget: Metadata, cancellation handle, and Statistics pointer for a background worker.
+//   - DynamicTargetRegistry: RWMutex-protected registry unifying background fleet targets and ad-hoc stats.
+//
+// Functionality & Data Flow:
+//
+//	Ad-Hoc Probe -> GetOrCreateStats -> evictLocked (TTL + LRU on non-background keys) -> Statistics
+//	Fleet Worker -> RegisterTarget -> GetFleetTargets (merges targets + ad-hoc stats) -> RemoveTarget (cancel + delete)
+
 package engine
 
 import (
@@ -11,6 +26,10 @@ import (
 	"github.com/edsilegx/netping/pkg/consts"
 	"github.com/edsilegx/netping/pkg/stats"
 )
+
+// ==================================================
+// Types & Constants
+// ==================================================
 
 // DynamicTarget represents an active background-monitored target in Trigger Mode.
 type DynamicTarget struct {
@@ -42,6 +61,10 @@ type DynamicTargetRegistry struct {
 	statsTTL time.Duration
 }
 
+// ==================================================
+// Constructor & Capacity Configuration
+// ==================================================
+
 // NewDynamicTargetRegistry constructs a new target registry.
 func NewDynamicTargetRegistry() *DynamicTargetRegistry {
 	return &DynamicTargetRegistry{
@@ -66,10 +89,16 @@ func (r *DynamicTargetRegistry) SetStatsLimits(maxEntries int, ttl time.Duration
 	r.evictLocked(time.Now())
 }
 
+// ==================================================
+// Eviction & Target Registration Helpers
+// ==================================================
+
+// evictLocked purges expired or least-recently-used ad-hoc stats while sparing active background targets.
 func (r *DynamicTargetRegistry) evictLocked(now time.Time) {
 	if r.statsTTL > 0 {
 		cutoff := now.Add(-r.statsTTL)
 		for k, ts := range r.lastSeen {
+			// Active background targets remain pinned until explicitly removed.
 			if _, active := r.targets[k]; active {
 				continue
 			}
@@ -126,6 +155,7 @@ func (r *DynamicTargetRegistry) GetOrCreateStats(targetKey, host string, ip neti
 
 	r.stats[targetKey] = st
 	r.lastSeen[targetKey] = now
+	// Re-check capacity in case insertion pushed len(r.stats) over maxStats; stop if only pinned targets remain.
 	for len(r.stats) > r.maxStats {
 		prevLen := len(r.stats)
 		r.evictLocked(now)
@@ -156,6 +186,7 @@ func (r *DynamicTargetRegistry) RemoveTarget(targetID string) bool {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 
+	// Match across map key, display target, hostname, or UUID so callers can deregister by any identifier.
 	for k, t := range r.targets {
 		if k == targetID || t.Target == targetID || t.Host == targetID || t.ID == targetID {
 			if t.cancel != nil {
@@ -170,6 +201,10 @@ func (r *DynamicTargetRegistry) RemoveTarget(targetID string) bool {
 
 	return false
 }
+
+// ==================================================
+// Fleet Snapshot & Lifecycle Queries
+// ==================================================
 
 // GetFleetTargets returns a slice of FleetTarget snapshots for web metrics and API queries.
 func (r *DynamicTargetRegistry) GetFleetTargets() []printers.FleetTarget {

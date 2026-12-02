@@ -1,3 +1,23 @@
+// File: pkg/probers/storage.go
+//
+// Objectives:
+//   - Implement Cloud Object Storage health probing for AWS S3, Azure Blob/ADLS,
+//     and Google Cloud Storage over HTTPS with phase-level httptrace timing.
+//
+// Core Components:
+//   - StorageType / StorageOptions: Provider enum (s3, azureblob, gcs) and
+//     target/TLS/dialer configuration.
+//   - Storageing: Pinger implementation sending unauthenticated GET probes and
+//     extracting provider request IDs and region headers.
+//
+// Functionality & Data Flow:
+//   - NewStorageing resolves provider default endpoints when no host/IP is given,
+//     appends "/?comp=list" for Azure Blob endpoints, disables keep-alives and
+//     redirects, and configures TLS with SNI targeting opts.Hostname.
+//   - Ping traces DNS/TCP/TLS timings via HTTPTraceCollector, sends GET (adding
+//     x-ms-version for Azure Blob), drains up to 4 KiB, and captures provider
+//     request IDs (x-amz-request-id, x-ms-request-id, x-goog-request-id).
+
 package probers
 
 import (
@@ -15,14 +35,23 @@ import (
 	"github.com/edsilegx/netping/pkg/consts"
 )
 
+// ============================================================================
+// Types, Constants & Constructors
+// ============================================================================
+
+// StorageType identifies the cloud object storage provider probed by Storageing.
 type StorageType string
 
 const (
-	StorageS3        StorageType = "s3"
+	// StorageS3 targets Amazon S3 or S3-compatible HTTPS endpoints.
+	StorageS3 StorageType = "s3"
+	// StorageAzureBlob targets Azure Blob Storage or ADLS Gen2 endpoints.
 	StorageAzureBlob StorageType = "azureblob"
-	StorageGCS       StorageType = "gcs"
+	// StorageGCS targets Google Cloud Storage HTTPS endpoints.
+	StorageGCS StorageType = "gcs"
 )
 
+// StorageOptions configures a Cloud Storage prober instance.
 type StorageOptions struct {
 	Type       StorageType
 	Hostname   string
@@ -105,6 +134,10 @@ func NewStorageing(opts StorageOptions) *Storageing {
 		httpClient:  client,
 	}
 }
+
+// ============================================================================
+// Core Probing Logic
+// ============================================================================
 
 // Ping executes an unauthenticated request to the Cloud Storage endpoint and measures end-to-end timing.
 func (s *Storageing) Ping(ctx context.Context) ProbeResult {

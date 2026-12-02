@@ -1,5 +1,14 @@
 //go:build windows
 
+// File: internal/printers/vt_windows.go
+//
+// Objectives: Provide the Windows-specific virtual terminal (ANSI/VT100) console mode
+// enabler for package printers.
+// Core Components: EnableVirtualTerminalProcessing.
+// Functionality & Data Flow: Reads the current console mode for os.Stdout via
+// windows.GetConsoleMode and enables windows.ENABLE_VIRTUAL_TERMINAL_PROCESSING via
+// windows.SetConsoleMode, returning false when stdout is redirected or unsupported.
+
 package printers
 
 import (

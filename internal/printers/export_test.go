@@ -1,3 +1,12 @@
+// File: internal/printers/export_test.go
+//
+// Test Strategy:
+//   - Validates sanitizeExportField fast-path and ANSI/glyph stripping plus allocation benchmarks.
+//   - Verifies plain-text fleet table alignment, timestamps, and loss percentage formatting.
+//   - Tests end-to-end single-target and fleet exports across all 6 ExportFormat variants.
+//   - Verifies TTFB and phase timing (DNS/TCP/TLS) persistence in CSV, TSV, JSON, TXT, and SQLite3.
+//   - Confirms SaveFileAsync atomic writes leave no lingering temp files and CSV exports escape formula prefixes.
+
 package printers
 
 import (
@@ -13,6 +22,10 @@ import (
 	"github.com/stretchr/testify/require"
 	_ "modernc.org/sqlite"
 )
+
+// ==================================================
+// Sanitization Unit Tests & Benchmarks
+// ==================================================
 
 func TestSanitizeExportField(t *testing.T) {
 	// Clean strings (fast path)
@@ -45,6 +58,10 @@ func BenchmarkSanitizeExportField_Dirty(b *testing.B) {
 		_ = sanitizeExportField(str)
 	}
 }
+
+// ==================================================
+// Formatting, Alignment & Multi-Format Export Tests
+// ==================================================
 
 func TestExportMultiTarget_TableAlignment(t *testing.T) {
 	tmpDir := t.TempDir()
@@ -155,6 +172,10 @@ func TestExportFormats_Single_And_Multi(t *testing.T) {
 	}
 }
 
+// ==================================================
+// Phase Timing & TTFB Persistence Tests
+// ==================================================
+
 func TestExportFormats_TTFBVerification(t *testing.T) {
 	tmpDir := t.TempDir()
 	st := &stats.Statistics{
@@ -260,6 +281,10 @@ func TestExportFormats_TTFBVerification(t *testing.T) {
 	require.NoError(t, err)
 	assert.InDelta(t, 5.10, fleetTTFB, 0.01)
 }
+
+// ==================================================
+// Atomic Persistence & Security Tests
+// ==================================================
 
 func TestSaveFileAsync_AtomicAndFormulaSanitization(t *testing.T) {
 	tmpDir := t.TempDir()

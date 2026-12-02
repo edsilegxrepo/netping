@@ -1,3 +1,22 @@
+// File: pkg/probers/phase0_security_test.go
+//
+// Objectives:
+//   Verify security hardening and resource-exhaustion bounds introduced in
+//   Phase 0 across WebSocket, Redis, SSH, Memcached, and Rsync probers.
+//
+// Test Strategy:
+//   - What is tested: CRLF header injection prevention and random per-frame
+//     masking in WSing; oversized RESP bulk string rejection in Redising;
+//     pre-banner comment line capping in SSHing; bounded STAT line ingestion in
+//     Memcacheding; and bounded `#list` line/module parsing in Rsyncing.
+//   - Isolation & Fixtures: Each test spins up an ephemeral `127.0.0.1:0` TCP
+//     listener acting as a malicious or noisy server fixture with strict
+//     deadlines so tests remain self-contained and deterministic.
+//   - Key Assertions & Edge Cases: Confirms zero bytes are transmitted on
+//     CRLF-tainted hostnames, distinct 4-byte WebSocket masks across pings,
+//     no OOM/hang on 10 MiB RESP bulk lengths or 3000+ line floods, and clean
+//     errors when SSH pre-banner noise exceeds 64 lines.
+
 package probers
 
 import (
@@ -16,6 +35,12 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+// ==================================================
+// WebSocket Header Injection & Frame Masking Security
+// ==================================================
+
+// TestWSing_CRLFInjectionAndRandomMask verifies that CRLF-tainted hostnames fail
+// before writing to the socket and that consecutive ping frames use fresh random masks.
 func TestWSing_CRLFInjectionAndRandomMask(t *testing.T) {
 	// 1. CRLF injection in hostname rejected before sending upgrade headers.
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
@@ -99,6 +124,12 @@ func TestWSing_CRLFInjectionAndRandomMask(t *testing.T) {
 	assert.NotEqual(t, mk1, mk2, "websocket masking key must be randomly generated per ping frame")
 }
 
+// ==================================================
+// Bounded Response & Resource-Exhaustion Guards
+// ==================================================
+
+// TestRedising_OversizedBulkStringRejected verifies that an oversized RESP INFO
+// bulk length is safely capped without OOM or blocking after a successful PING.
 func TestRedising_OversizedBulkStringRejected(t *testing.T) {
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	require.NoError(t, err)
@@ -136,6 +167,8 @@ func TestRedising_OversizedBulkStringRejected(t *testing.T) {
 	assert.Contains(t, res.Diagnostics, "+PONG")
 }
 
+// TestSSHint_CommentLinesBounded verifies that SSH banner reading aborts after
+// 64 pre-banner noise lines instead of reading unboundedly.
 func TestSSHint_CommentLinesBounded(t *testing.T) {
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	require.NoError(t, err)
@@ -166,6 +199,8 @@ func TestSSHint_CommentLinesBounded(t *testing.T) {
 	assert.Contains(t, res.Err.Error(), "within 64 lines")
 }
 
+// TestMemcached_StatLinesBounded verifies that Memcached STATS parsing handles
+// servers emitting more lines than the internal cap cleanly.
 func TestMemcached_StatLinesBounded(t *testing.T) {
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	require.NoError(t, err)
@@ -200,6 +235,8 @@ func TestMemcached_StatLinesBounded(t *testing.T) {
 	assert.Contains(t, res.Diagnostics, "Version: 1.6.22")
 }
 
+// TestRsync_LinesAndModulesBounded verifies that Rsync module enumeration stops
+// safely when a daemon returns more lines/modules than configured caps allow.
 func TestRsync_LinesAndModulesBounded(t *testing.T) {
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	require.NoError(t, err)

@@ -1,4 +1,21 @@
+// File: pkg/consts/version.go
+//
+// Objectives:
+//   - Provide build-time injectable version metadata and standardized HTTP/probe User-Agent strings.
+//
+// Core Components:
+//   - Version: Package variable injected at link time via -ldflags.
+//   - DefaultUserAgent: Formatter returning "netping/<version>" or "netping-<component>/<version>".
+//
+// Functionality & Data Flow:
+//
+//	Build -ldflags -> Version -> DefaultUserAgent(component) -> HTTP/TLS/WebSocket prober headers
+
 package consts
+
+// ==================================================
+// Version & User-Agent Metadata
+// ==================================================
 
 // Version holds the application build version string, overridable via:
 // -ldflags "-X github.com/edsilegx/netping/pkg/consts.Version=vX.Y.Z"

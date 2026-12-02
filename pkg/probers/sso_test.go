@@ -1,3 +1,13 @@
+// File: pkg/probers/sso_test.go
+//
+// Test Strategy:
+//   - Exercises OIDC Discovery, SAML 2.0 XML Metadata, OAuth 2.0 (RFC 8414), and SSO
+//     auto-detection end-to-end using ephemeral `httptest.NewServer` IdP & JWKS mocks.
+//   - Generates in-memory RSA X.509 certificates (`generateTestCertificate`) with controlled
+//     validity windows to verify active, <30-day warning, and expired certificate alerts.
+//   - Covers PKCE S256 checks, factory routing (`BuildPinger`), HTTP 500/missing-host errors,
+//     and `validateJWKSURL` SSRF guards against loopback/link-local/disallowed URI schemes.
+
 package probers
 
 import (
@@ -22,6 +32,10 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
+
+// ==================================================
+// Test Helpers & Fixtures
+// ==================================================
 
 // generateTestCertificate generates a base64 encoded DER X.509 certificate with given validity window.
 func generateTestCertificate(cn string, notBefore, notAfter time.Time) string {
@@ -49,6 +63,10 @@ func generateTestCertificate(cn string, notBefore, notAfter time.Time) string {
 
 	return base64.StdEncoding.EncodeToString(derBytes)
 }
+
+// ==================================================
+// OIDC & JWKS Discovery Tests
+// ==================================================
 
 func TestSSO_OIDC_Discovery_And_JWKS(t *testing.T) {
 	// Generate valid cert expiring in 120 days
@@ -194,6 +212,10 @@ func TestSSO_OIDC_Expired_And_Warning_JWKS(t *testing.T) {
 	assert.Contains(t, resWarn.Diagnostics, "[WARNING: Nearest Cert Expires in")
 }
 
+// ==================================================
+// SAML 2.0 Metadata Tests
+// ==================================================
+
 func TestSSO_SAML2_Metadata_ValidCert(t *testing.T) {
 	validCertB64 := generateTestCertificate("sso.corp.example.com", time.Now().Add(-24*time.Hour), time.Now().Add(365*24*time.Hour))
 
@@ -317,6 +339,10 @@ func TestSSO_SAML2_Metadata_ExpiringSoon_And_Expired(t *testing.T) {
 	assert.Contains(t, resExp.Diagnostics, "[CRITICAL: EXPIRED on")
 }
 
+// ==================================================
+// OAuth 2.0 Metadata Tests
+// ==================================================
+
 func TestSSO_OAuth2_AuthorizationServer(t *testing.T) {
 	oauthServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
@@ -381,6 +407,10 @@ func TestSSO_OAuth2_Missing_S256(t *testing.T) {
 	assert.NoError(t, res.Err)
 	assert.Contains(t, res.Diagnostics, "PKCE: [plain only - S256 missing]")
 }
+
+// ==================================================
+// Routing, Error Handling, Factory & Security Tests
+// ==================================================
 
 func TestSSO_AutoDetection(t *testing.T) {
 	// Auto detect SAML via path

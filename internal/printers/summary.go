@@ -1,3 +1,17 @@
+// File: internal/printers/summary.go
+//
+// Objectives:
+//   - Normalize session statistics into consistent human-readable strings shared across
+//     CSV/TSV and SQLite3 printers.
+//
+// Core Components:
+//   - calcPacketLossPercent: Safe packet-loss percentage calculation guarding against zero-packet division.
+//   - summaryFields: Normalized string representation of session summary metrics.
+//   - buildSummaryFields: Extracts and formats metrics from a stats.ViewSnapshot.
+//
+// Functionality & Data Flow:
+//   - stats.ViewSnapshot -> buildSummaryFields() -> summaryFields -> CSVPrinter / DatabasePrinter.
+
 package printers
 
 import (
@@ -9,6 +23,10 @@ import (
 	"github.com/edsilegx/netping/pkg/stats"
 	"github.com/edsilegx/netping/pkg/utils"
 )
+
+// ==================================================
+// Packet Loss Calculation
+// ==================================================
 
 // calcPacketLossPercent returns packet loss percentage in [0, 100], returning 0 when no packets were sent.
 func calcPacketLossPercent(successful, unsuccessful uint) float32 {
@@ -23,28 +41,35 @@ func calcPacketLossPercent(successful, unsuccessful uint) float32 {
 	return loss
 }
 
+// ==================================================
+// Summary Field Extraction
+// ==================================================
+
+// summaryFields holds pre-formatted summary metric strings shared by structured file printers.
 type summaryFields struct {
-	totalPackets         uint
-	packetLoss           float32
-	totalDurationSec     string
-	totalUptime          string
-	totalDowntime        string
-	longestUp            string
-	longestUpStart       string
-	longestUpEnd         string
-	longestDown          string
-	longestDownStart     string
-	longestDownEnd       string
-	lastSuccessfulProbe  string
+	totalPackets          uint
+	packetLoss            float32
+	totalDurationSec      string
+	totalUptime           string
+	totalDowntime         string
+	longestUp             string
+	longestUpStart        string
+	longestUpEnd          string
+	longestDown           string
+	longestDownStart      string
+	longestDownEnd        string
+	lastSuccessfulProbe   string
 	lastUnsuccessfulProbe string
-	latencyMin           string
-	latencyAvg           string
-	latencyMax           string
-	startTimestamp       string
-	endTimestamp         string
-	hostnameChanges      string
+	latencyMin            string
+	latencyAvg            string
+	latencyMax            string
+	startTimestamp        string
+	endTimestamp          string
+	hostnameChanges       string
 }
 
+// buildSummaryFields converts a stats.ViewSnapshot into normalized strings with explicit sentinel
+// values (e.g., "Never", "N/A", "In progress") when optional session metrics have not yet occurred.
 func buildSummaryFields(v stats.ViewSnapshot) summaryFields {
 	totalPackets := v.TotalSuccessfulProbes + v.TotalUnsuccessfulProbes
 	totalDuration := v.TotalDowntime + v.TotalUptime
@@ -101,6 +126,7 @@ func buildSummaryFields(v stats.ViewSnapshot) summaryFields {
 		sf.endTimestamp = v.EndTime.Format(time.DateTime)
 	}
 
+	// Render consecutive resolved IP transitions when DNS resolution changed across probes.
 	if len(v.HostnameChanges) > 1 {
 		var changes []string
 		for i := 0; i < len(v.HostnameChanges)-1; i++ {

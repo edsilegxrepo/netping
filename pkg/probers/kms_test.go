@@ -1,3 +1,13 @@
+// File: pkg/probers/kms_test.go
+//
+// Test Strategy:
+//   - Exercises HashiCorp Vault (unsealed, standby, sealed 503, clock skew), Azure Key Vault
+//     (401 Bearer challenge), CyberArk PVWA, AWS KMS, and GCP KMS via ephemeral `httptest.NewServer`
+//     mocks and `BuildPinger` factory integration.
+//   - Unit-tests `buildTargetURL` heuristics for `KMSTypeAuto` provider classification, port-8200
+//     HTTP defaults, schemeless URIs, and malformed URL rejection.
+//   - Verifies failure handling for HTTP 500 responses and refused TCP dial targets.
+
 package probers
 
 import (
@@ -14,6 +24,10 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
+
+// ==================================================
+// Provider Integration Tests
+// ==================================================
 
 func TestKMS_HashiCorpVaultUnsealed(t *testing.T) {
 	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -209,6 +223,10 @@ func TestKMS_GCPKMS(t *testing.T) {
 	assert.Contains(t, res.Diagnostics, "Vault: Google Cloud Key Management Service (GCP KMS)")
 	assert.Contains(t, res.Diagnostics, "GCPReqID: gcp-req-123456")
 }
+
+// ==================================================
+// URL Resolution, Diagnostics & Error Handling
+// ==================================================
 
 func TestKMS_BuildTargetURL_ProviderAutoDetection(t *testing.T) {
 	// 1. Invalid / malformed URL

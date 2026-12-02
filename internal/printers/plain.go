@@ -1,3 +1,16 @@
+// File: internal/printers/plain.go
+//
+// Objectives:
+//   - Render uncolored, human-readable terminal output when color is disabled or unsupported.
+//
+// Core Components:
+//   - PlainPrinter: Stateless Printer implementation writing plain-text probe lines and summaries.
+//   - NewPlainPrinter: Constructor for PlainPrinter.
+//
+// Functionality & Data Flow:
+//   - Reads an immutable stats.ViewSnapshot on each printer hook and builds plain-text lines
+//     for ICMP (Port == 0) or TCP/application probes, diagnostics, errors, and session summaries.
+
 package printers
 
 import (
@@ -7,6 +20,10 @@ import (
 	"github.com/edsilegx/netping/pkg/stats"
 	"github.com/edsilegx/netping/pkg/utils"
 )
+
+// ==================================================
+// Plain Printer Type & Lifecycle
+// ==================================================
 
 // PlainPrinter is a printer that prints messages without color.
 type PlainPrinter struct{}
@@ -21,6 +38,10 @@ func (p *PlainPrinter) Shutdown(s *stats.Statistics) {
 	s.SetEndTime(time.Now())
 	PrintStats(p, s)
 }
+
+// ==================================================
+// Probe & Event Output
+// ==================================================
 
 // PrintStart prints the start message for a netping session.
 func (p *PlainPrinter) PrintStart(s *stats.Statistics) {
@@ -47,6 +68,7 @@ func (p *PlainPrinter) PrintProbeSuccess(s *stats.Statistics) {
 		hostnameAndIP = fmt.Sprintf("%s (%s)", v.Hostname, v.IP)
 	}
 
+	// Port == 0 selects ICMP output conventions (no port number, seq= counter).
 	if v.Port == 0 {
 		msg += hostnameAndIP
 	} else {
@@ -114,6 +136,10 @@ func (p *PlainPrinter) PrintRetryingToResolve(hostname string) {
 func (p *PlainPrinter) PrintError(format string, args ...any) {
 	fmt.Printf(format+"\n", args...)
 }
+
+// ==================================================
+// Session Statistics
+// ==================================================
 
 // PrintStatistics prints detailed statistics about the netping session.
 func (p *PlainPrinter) PrintStatistics(s *stats.Statistics) {

@@ -1,3 +1,17 @@
+// File: internal/printers/color.go
+//
+// Objectives:
+//   - Render ANSI 256-color terminal output for single-target probe streams and session summaries.
+//
+// Core Components:
+//   - ColorPrinter: Stateless Printer implementation emitting VT/ANSI-formatted stdout lines.
+//   - NewColorPrinter: Constructor for ColorPrinter.
+//
+// Functionality & Data Flow:
+//   - Reads an immutable stats.ViewSnapshot on each callback and formats ICMP (Port == 0) or
+//     TCP/application probe events, optional timestamps, source addresses, diagnostics, and
+//     threshold-colored summary statistics directly to stdout.
+
 package printers
 
 import (
@@ -7,6 +21,10 @@ import (
 	"github.com/edsilegx/netping/pkg/stats"
 	"github.com/edsilegx/netping/pkg/utils"
 )
+
+// ==================================================
+// Color Printer Type & Lifecycle
+// ==================================================
 
 // ColorPrinter provides functionality for printing messages with color support.
 type ColorPrinter struct{}
@@ -21,6 +39,10 @@ func (p *ColorPrinter) Shutdown(s *stats.Statistics) {
 	s.SetEndTime(time.Now())
 	PrintStats(p, s)
 }
+
+// ==================================================
+// Probe & Event Output
+// ==================================================
 
 // PrintStart prints a message indicating the start of a TCP ping attempt.
 func (p *ColorPrinter) PrintStart(s *stats.Statistics) {
@@ -50,6 +72,7 @@ func (p *ColorPrinter) PrintProbeSuccess(s *stats.Statistics) {
 		src = fmt.Sprintf(" \033[38;5;244mvia\033[0m %s", v.SourceAddr)
 	}
 
+	// Port == 0 indicates ICMP mode, which omits the port suffix and uses seq= instead of TCP_conn=.
 	portInfo := fmt.Sprintf(" on port \033[38;5;75m%d\033[0m", v.Port)
 	connLabel := fmt.Sprintf("TCP_conn=\033[38;5;248m%d\033[0m", v.OngoingSuccessfulProbes)
 	if v.Port == 0 {
@@ -110,6 +133,10 @@ func (p *ColorPrinter) PrintError(format string, args ...any) {
 	fmt.Printf("\033[38;5;167mError: "+format+"\033[0m\n", args...)
 }
 
+// ==================================================
+// Session Statistics
+// ==================================================
+
 // PrintStatistics prints a summary of TCP ping statistics.
 func (p *ColorPrinter) PrintStatistics(s *stats.Statistics) {
 	v := s.View()
@@ -123,6 +150,7 @@ func (p *ColorPrinter) PrintStatistics(s *stats.Statistics) {
 
 	totalPackets := v.TotalSuccessfulProbes + v.TotalUnsuccessfulProbes
 
+	// Color-code packet loss by severity: green (0%), yellow (<=30%), red (>30%).
 	lossStr := "\033[38;5;71m0.00%\033[0m"
 	packetLoss := calcPacketLossPercent(v.TotalSuccessfulProbes, v.TotalUnsuccessfulProbes)
 	if packetLoss > 0 && packetLoss <= 30 {
@@ -204,6 +232,7 @@ func (p *ColorPrinter) PrintStatistics(s *stats.Statistics) {
 		fmt.Printf("\033[38;5;244mnetping ended at:\033[0m     \033[38;5;250m%v\033[0m\n", v.EndTime.Format(time.DateTime))
 	}
 
+	// Format cumulative active time as HH:MM:SS by adding total uptime and downtime to the zero time.
 	durationTime := time.Time{}.Add(v.TotalDowntime + v.TotalUptime)
 	fmt.Printf("\033[38;5;244mduration (HH:MM:SS):\033[0m \033[1;37m%v\033[0m\n\n", durationTime.Format(time.TimeOnly))
 }

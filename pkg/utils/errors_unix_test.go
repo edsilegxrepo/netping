@@ -1,5 +1,10 @@
 //go:build unix
 
+// Test Strategy (pkg/utils - Unix Error Classification):
+//  1. Errno Taxonomy: Verify ClassifyError maps wrapped *os.SyscallError values for ECONNREFUSED, EHOSTUNREACH, ENETUNREACH, ETIMEDOUT, EACCES, and EPERM.
+//  2. Predicate Helpers: Validate IsConnectionRefused and IsPermissionError return true for matching Unix errnos and false for unrelated errors.
+//  3. Isolation: Uses synthetic unix.Errno constants and os.SyscallError wrappers with no live socket operations.
+
 package utils
 
 import (
@@ -10,6 +15,10 @@ import (
 	"github.com/stretchr/testify/assert"
 	"golang.org/x/sys/unix"
 )
+
+// ==================================================
+// Unix Errno Tests
+// ==================================================
 
 func TestClassifyError_UnixErrnos(t *testing.T) {
 	assert.Equal(t, "Connection Refused", ClassifyError(&os.SyscallError{Syscall: "connect", Err: unix.ECONNREFUSED}))

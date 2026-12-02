@@ -1,3 +1,25 @@
+// File: pkg/probers/dns_query.go
+//
+// Objectives:
+//   - Implement wire-format DNS probing over UDP (port 53), DNS-over-TLS
+//     (DoT, RFC 7858, port 853), and DNS-over-HTTPS (DoH, RFC 8484, port 443)
+//     with deep response dissection.
+//
+// Core Components:
+//   - DNSQueryOptions: Resolver target, domain rotation list, transport mode,
+//     and TLS configuration.
+//   - DNSQueryProber: Pinger implementation supporting atomic round-robin
+//     domain selection across UDP, DoT, and DoH transports.
+//   - buildDNSQuery / dissectDNSResponse / parseDNSName / parseDNSAnswerRR:
+//     Lightweight wire-format DNS encoder and decoder.
+//
+// Functionality & Data Flow:
+//   - NewDNSQueryProber normalizes the domain list (defaulting to google.com),
+//     assigns protocol-specific default ports, and builds an http.Client for DoH.
+//   - Ping atomically selects the next domain, builds an A-record query packet,
+//     dispatches over DoH (HTTPS POST), DoT (2-byte length-prefixed TLS), or
+//     UDP, and dissects RCODE, header flags, A/AAAA/CNAME answers, and min TTL.
+
 package probers
 
 import (
@@ -16,6 +38,11 @@ import (
 	"time"
 )
 
+// ============================================================================
+// Types & Constructors
+// ============================================================================
+
+// DNSQueryOptions configures a DNS, DoT, or DoH prober instance.
 type DNSQueryOptions struct {
 	Nameserver string
 	IP         netip.Addr
@@ -107,6 +134,10 @@ func NewDNSQueryProber(opts DNSQueryOptions) *DNSQueryProber {
 	}
 }
 
+// ============================================================================
+// Wire-Format DNS Encoding & Decoding
+// ============================================================================
+
 // buildDNSQuery builds a standard wire-format DNS query packet for A record lookup.
 func buildDNSQuery(domain string) []byte {
 	var buf bytes.Buffer
@@ -172,6 +203,7 @@ func parseDNSName(msg []byte, offset int) (string, int, error) {
 				return "", nextOffset, fmt.Errorf("malformed pointer")
 			}
 			ptr := int(binary.BigEndian.Uint16(msg[cur:cur+2]) & 0x3fff)
+			// Only record the post-pointer offset on the first jump so caller resumes after the pointer.
 			if !jumped {
 				nextOffset = cur + 2
 				jumped = true
@@ -191,6 +223,7 @@ func parseDNSName(msg []byte, offset int) (string, int, error) {
 	return strings.Join(labels, "."), nextOffset, nil
 }
 
+// parsedDNSReply summarizes the decoded header flags, RCODE, answers, and minimum TTL.
 type parsedDNSReply struct {
 	RcodeStr     string
 	Flags        []string
@@ -313,11 +346,15 @@ func parseDNSAnswerRR(msg []byte, offset int) (string, uint32, int, bool) {
 	return answer, ttl, rdataStart + rdLength, true
 }
 
+// ============================================================================
+// Core Probing Logic
+// ============================================================================
+
 // Ping sends a DNS query over UDP, DoT (TLS 853), or DoH (HTTPS 443) and extracts deep diagnostics.
 func (d *DNSQueryProber) Ping(ctx context.Context) ProbeResult {
 	start := time.Now()
 
-	// Select current target domain from domain list
+	// Select current target domain from domain list atomically for concurrent probes.
 	idx := atomic.AddUint64(&d.queryIdx, 1) - 1
 	currentDomain := d.domains[idx%uint64(len(d.domains))]
 	queryBytes := buildDNSQuery(currentDomain)

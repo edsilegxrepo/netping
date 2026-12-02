@@ -1,5 +1,19 @@
 //go:build windows
 
+// File: pkg/utils/errors_windows.go
+//
+// Objectives:
+//   - Map Windows Sockets (Winsock) and Win32 access errnos into standardized diagnostic error categories.
+//   - Provide platform-specific predicates for connection-refused and permission-denied failures.
+//
+// Core Components:
+//   - classifyPlatformErrno: Unwraps syscall.Errno values and maps Windows errnos to human-readable labels.
+//   - IsConnectionRefused / IsPermissionError: Cross-platform API implementations backed by golang.org/x/sys/windows.
+//
+// Functionality & Data Flow:
+//
+//	net/syscall Error -> errors.As(syscall.Errno) -> Windows Errno Switch -> Standardized Label or Boolean Predicate.
+
 package utils
 
 import (
@@ -10,8 +24,14 @@ import (
 	"golang.org/x/sys/windows"
 )
 
+// ==================================================
+// Windows Errno Classification & Predicates
+// ==================================================
+
+// classifyPlatformErrno inspects wrapped syscall.Errno values and returns a standardized Windows failure label.
 func classifyPlatformErrno(err error) (string, bool) {
 	var errno syscall.Errno
+	// Use errors.As so wrapped errors (e.g., *net.OpError -> *os.SyscallError -> syscall.Errno) are matched.
 	if !errors.As(err, &errno) {
 		return "", false
 	}

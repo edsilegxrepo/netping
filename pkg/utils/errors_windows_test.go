@@ -1,5 +1,10 @@
 //go:build windows
 
+// Test Strategy (pkg/utils - Windows Error Classification):
+//  1. Errno Taxonomy: Verify ClassifyError maps wrapped *os.SyscallError values for WSAECONNREFUSED, WSAEHOSTUNREACH, WSAENETUNREACH, WSAETIMEDOUT, WSAEACCES, and ERROR_ACCESS_DENIED.
+//  2. Predicate Helpers: Validate IsConnectionRefused and IsPermissionError return true for matching Windows errnos and false for unrelated errors.
+//  3. Isolation: Uses synthetic windows.Errno constants and os.SyscallError wrappers with no live socket operations.
+
 package utils
 
 import (
@@ -10,6 +15,10 @@ import (
 	"github.com/stretchr/testify/assert"
 	"golang.org/x/sys/windows"
 )
+
+// ==================================================
+// Windows Errno Tests
+// ==================================================
 
 func TestClassifyError_WindowsErrnos(t *testing.T) {
 	assert.Equal(t, "Connection Refused", ClassifyError(&os.SyscallError{Syscall: "connectex", Err: windows.WSAECONNREFUSED}))

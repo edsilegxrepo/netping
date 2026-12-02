@@ -1,3 +1,8 @@
+// Test Strategy (pkg/utils - Backoff):
+//  1. Deterministic Exponential Backoff: Verify CalculateBackoff scaling across attempt counts and MaxDelay capping with jitter disabled.
+//  2. Bounded Jitter: Verify CalculateBackoff with Jitter enabled stays within the [50%, 100%] window of the unjittered delay.
+//  3. Context Cancellation: Verify SleepWithContext exits promptly with context.Canceled when passed an already-cancelled context.
+//  4. Isolation: Uses pure in-memory BackoffConfig structs and context.WithCancel without real wall-clock sleep delays.
 package utils
 
 import (
@@ -7,6 +12,10 @@ import (
 
 	"github.com/stretchr/testify/assert"
 )
+
+// ==================================================
+// Exponential Backoff & Jitter
+// ==================================================
 
 func TestCalculateBackoff(t *testing.T) {
 	cfg := BackoffConfig{
@@ -41,6 +50,10 @@ func TestCalculateBackoff_WithJitter(t *testing.T) {
 	assert.GreaterOrEqual(t, b, 100*time.Millisecond)
 	assert.LessOrEqual(t, b, 200*time.Millisecond)
 }
+
+// ==================================================
+// Context-Aware Sleep
+// ==================================================
 
 func TestSleepWithContext(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())

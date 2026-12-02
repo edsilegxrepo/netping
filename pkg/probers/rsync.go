@@ -1,3 +1,19 @@
+// File: pkg/probers/rsync.go
+//
+// Objectives:
+//   Provide active protocol probing for Rsync daemons (TCP port 873), verifying
+//   the `@RSYNCD:` greeting handshake and enumerating advertised modules.
+//
+// Core Components:
+//   - RsyncOptions & Rsyncing: Configuration and Pinger implementation.
+//   - NewRsyncing: Constructor defaulting to port 873.
+//
+// Functionality & Data Flow:
+//   1. Ping connects via TCP, reads the server `@RSYNCD:` banner, and replies with
+//      `@RSYNCD: 31.0` to measure handshake RTT.
+//   2. It parses protocol version and supported checksums/digests, then issues
+//      `#list` under bounded line/module caps to summarize exposed daemon modules.
+
 package probers
 
 import (
@@ -10,6 +26,10 @@ import (
 	"strings"
 	"time"
 )
+
+// ==================================================
+// Types & Configuration
+// ==================================================
 
 // RsyncOptions holds configuration for the Rsync prober.
 type RsyncOptions struct {
@@ -28,6 +48,10 @@ type Rsyncing struct {
 	timeout  time.Duration
 	dialer   *net.Dialer
 }
+
+// ==================================================
+// Constructor
+// ==================================================
 
 // NewRsyncing constructs a new Rsync daemon prober.
 func NewRsyncing(opts RsyncOptions) *Rsyncing {
@@ -49,6 +73,10 @@ func NewRsyncing(opts RsyncOptions) *Rsyncing {
 		dialer:   d,
 	}
 }
+
+// ==================================================
+// Probe Execution
+// ==================================================
 
 // Ping connects to the target Rsync daemon, exchanges protocol greeting, queries available modules, and extracts diagnostics.
 func (r *Rsyncing) Ping(ctx context.Context) ProbeResult {

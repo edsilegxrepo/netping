@@ -1,3 +1,13 @@
+// File: pkg/probers/kerberos_test.go
+//
+// Test Strategy:
+//   - Unit-tests RFC 4120 AS-REQ DER construction, ASN.1 length/type helpers, KRB-ERROR
+//     dissection, PA-DATA/EType parsing, and error-code lookup tables.
+//   - Uses deterministic `buildMockKRBError` fixtures and in-process `127.0.0.1:0` TCP/UDP
+//     listeners to isolate transport framing, clock-skew alerts (>= 300s), and timeout paths.
+//   - Verifies both healthy KDC responses (KRB-ERROR 25/6 and AS-REP 11) and failure modes
+//     (short payload, unexpected tag, policy error, oversized TCP length header, dial/read timeout).
+
 package probers
 
 import (
@@ -15,6 +25,10 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
+
+// ==================================================
+// Packet Construction & Lookup Tables
+// ==================================================
 
 func TestBuildKerberosASREQ(t *testing.T) {
 	req := buildKerberosASREQ("CORP.EXAMPLE.COM", "netping")
@@ -157,6 +171,11 @@ func TestKerberos_DefaultOptions(t *testing.T) {
 	assert.Equal(t, "MY.REALM", pCustom.realm)
 }
 
+// ==================================================
+// ASN.1 Parsing & Diagnostic Edge Cases
+// ==================================================
+
+// buildMockKRBError constructs a synthetic DER-encoded [APPLICATION 30] KRB-ERROR packet for testing.
 func buildMockKRBError(errorCode int, realm, sname string, serverTime time.Time) []byte {
 	var seqBuf bytes.Buffer
 
@@ -380,6 +399,10 @@ func TestKerberos_UnexpectedResponses(t *testing.T) {
 	assert.Error(t, resBadCode.Err)
 	assert.Contains(t, resBadCode.Err.Error(), "KDC_ERR_POLICY")
 }
+
+// ==================================================
+// TCP & UDP Mock KDC Integration Tests
+// ==================================================
 
 func TestKerberos_TCP_MockServer_KRBError(t *testing.T) {
 	ln, err := net.Listen("tcp", "127.0.0.1:0")

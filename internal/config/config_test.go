@@ -1,7 +1,8 @@
 // Test Strategy (internal/config - Parser & Flags):
 //  1. Flag Registration & Parsing: Validate registered flags, value-requiring flag sets, and positional arg permutations.
-//  2. Target Configuration: Test host:port parsing, URI schemas, protocol overrides, and IPv4/IPv6 address assignments.
-//  3. Operational Mode Validation: Test conflicting flag detection, trigger-mode configuration, and keystore arguments.
+//  2. Target Configuration: Test host:port parsing, multi-target URI schemas, protocol overrides, and IPv4/IPv6 assignments.
+//  3. Operational Mode & Security Validation: Test conflicting flag detection, trigger-mode defaults, web auth/TLS cert-key
+//     pairing, session timeout bounds, and custom PEM CA bundle loading (--tls-ca / --tls-skip-verify).
 //  4. Defaults & Sanitization: Ensure proper fallback values for intervals, timeouts, and output formats.
 package config
 
@@ -22,6 +23,10 @@ import (
 	"github.com/edsilegx/netping/pkg/consts"
 	"github.com/stretchr/testify/assert"
 )
+
+// ==================================================
+// Flag Registration & Argument Permutation Tests
+// ==================================================
 
 func TestFlagsRequiringValue(t *testing.T) {
 	fs := flag.NewFlagSet("test", flag.ContinueOnError)
@@ -67,6 +72,10 @@ func TestPermuteArgs_OnlyPositional(t *testing.T) {
 	assert.Equal(t, "example.com", args[0])
 	assert.Equal(t, "80", args[1])
 }
+
+// ==================================================
+// Protocol, Port & Config Field Tests
+// ==================================================
 
 func TestResolveProtocolAndPort_AllProtocols(t *testing.T) {
 	testCases := []struct {
@@ -216,6 +225,10 @@ func TestConfig_AllGetters(t *testing.T) {
 	assert.True(t, cfg.PrinterConfig.WithSourceAddress)
 	assert.True(t, cfg.PrinterConfig.WithDiags)
 }
+
+// ==================================================
+// ParseConfig Success & Failure Validation Tests
+// ==================================================
 
 func TestParseConfig_SuccessScenarios(t *testing.T) {
 	// Standard TCP probe with --host and --port
@@ -389,6 +402,10 @@ func TestParseConfig_MultiTarget_URIs(t *testing.T) {
 	assert.Equal(t, uint(500000), cfg.HistoryLimit)
 	assert.True(t, cfg.ShowDiags)
 }
+
+// ==================================================
+// WebAuth, Trigger Mode & TLS Configuration Tests
+// ==================================================
 
 func TestParseConfig_WebAuthAndTLSFlags(t *testing.T) {
 	fs := flag.NewFlagSet("webauth", flag.ContinueOnError)

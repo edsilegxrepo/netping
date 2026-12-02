@@ -17,6 +17,10 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+// ==================================================
+// Token Generation, Comparison & Secure File Tests
+// ==================================================
+
 func TestGenerateAuthTokenAndCompare(t *testing.T) {
 	t1, err := GenerateAuthToken()
 	require.NoError(t, err)
@@ -78,6 +82,10 @@ func TestSecureTokenFileLifecycle(t *testing.T) {
 	assert.True(t, os.IsNotExist(err))
 }
 
+// ==================================================
+// Session Store Lifecycle, LRU & Concurrency Tests
+// ==================================================
+
 func TestSessionStore_LifecycleLRUAndTTL(t *testing.T) {
 	store := NewSessionStore(30 * time.Minute)
 	assert.Equal(t, 0, store.Count())
@@ -136,6 +144,10 @@ func TestSessionStore_ConcurrentRace(t *testing.T) {
 	}
 	wg.Wait()
 }
+
+// ==================================================
+// Login Rate Limiter Sliding-Window Tests
+// ==================================================
 
 func TestLoginRateLimiter(t *testing.T) {
 	rl := NewLoginRateLimiter(5, time.Minute)

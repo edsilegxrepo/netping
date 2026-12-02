@@ -1,3 +1,16 @@
+// File: internal/printers/dashboard_multi.go
+//
+// Objectives: Implement the Bubble Tea tea.Model (multiDashboardModel) for concurrent
+// multi-target fleet monitoring, per-target sparklines, optional fleet latency bar
+// waveforms, live event streaming, and interactive export.
+// Core Components: multiDashboardModel, newMultiDashboardModel, Init, Update, View.
+// Functionality & Data Flow: Computes per-target badge sizing and terminal dimensions
+// on startup; Update handles window resizes, two-stage export modal keystrokes, 1s
+// ticks, exportResultMsg, and multiProbeMsg (updating per-target 100-sample RTT
+// windows, bounded probeHistory, and 100-line recentLogs). View renders the fleet
+// metrics table using thread-safe Stats.View() snapshots, appends latency bars when
+// terminal height >= 24, and clamps event stream rows to prevent terminal scrolling.
+
 package printers
 
 import (
@@ -15,6 +28,11 @@ import (
 	"golang.org/x/term"
 )
 
+// ==================================================
+// MODEL & CONSTRUCTOR
+// ==================================================
+
+// multiDashboardModel holds the Bubble Tea UI state for concurrent fleet probing.
 type multiDashboardModel struct {
 	targets        []FleetTarget
 	targetRTTs     map[string][]float64
@@ -32,6 +50,8 @@ type multiDashboardModel struct {
 	flashTime      time.Time
 }
 
+// newMultiDashboardModel constructs a multiDashboardModel sized to the current terminal
+// (defaulting to 80x24) and precomputes badgeWidth from the longest target label.
 func newMultiDashboardModel(targets []FleetTarget) *multiDashboardModel {
 	w, h, err := term.GetSize(int(os.Stdout.Fd()))
 	if err != nil || w <= 0 || h <= 0 {
@@ -69,12 +89,19 @@ func newMultiDashboardModel(targets []FleetTarget) *multiDashboardModel {
 	}
 }
 
+// ==================================================
+// BUBBLE TEA LIFECYCLE
+// ==================================================
+
+// Init starts the 1-second tick timer for elapsed-time and flash-message updates.
 func (m *multiDashboardModel) Init() tea.Cmd {
 	return tea.Tick(time.Second, func(t time.Time) tea.Msg {
 		return tickMsg(t)
 	})
 }
 
+// Update processes terminal resizes, keyboard shortcuts, export modal interactions,
+// asynchronous export results, timer ticks, and concurrent multiProbeMsg probe events.
 func (m *multiDashboardModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	switch msg := msg.(type) {
 	case tea.WindowSizeMsg:
@@ -127,6 +154,7 @@ func (m *multiDashboardModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				m.modalState = modalNone
 				return m, nil
 			case tea.KeyEnter:
+				// Snapshot target slice and probe history before exporting in a background tea.Cmd.
 				targetsCopy := make([]FleetTarget, len(m.targets))
 				copy(targetsCopy, m.targets)
 				historyCopy := slices.Clone(m.probeHistory)
@@ -237,6 +265,7 @@ func (m *multiDashboardModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.targetRTTs[target] = append(m.targetRTTs[target], 0)
 			errMsg := msg.err.Error()
 			errReason = errMsg
+			// Strip wrapped error prefixes to keep the fixed 13-cell error column readable.
 			if idx := strings.LastIndex(errMsg, ": "); idx != -1 {
 				errMsg = errMsg[idx+2:]
 			}
@@ -287,6 +316,12 @@ func (m *multiDashboardModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	return m, nil
 }
 
+// ==================================================
+// VIEW RENDERING
+// ==================================================
+
+// View renders the fleet matrix table, optional per-target latency bars (when height >= 24),
+// and a height-clamped probe event stream inside a bordered frame.
 func (m *multiDashboardModel) View() string {
 	if m.quitting {
 		return ""
@@ -301,6 +336,7 @@ func (m *multiDashboardModel) View() string {
 		h = 24
 	}
 
+	// Scale minimum required terminal height dynamically with fleet size.
 	minH := 16
 	if len(m.targets) > 2 {
 		minH = 14 + len(m.targets)*2
@@ -347,6 +383,7 @@ func (m *multiDashboardModel) View() string {
 		targetColW = 36
 	}
 
+	// Allocate sparkline width from remaining horizontal space after fixed metric columns.
 	fixedMetricsW := 5 + 8 + 5 + 5 + 1 + 5 + 1 + 6 + 5 + 8 + 1 + 8 + 1 + 8 + 5
 	sparkColW := innerW - targetColW - fixedMetricsW
 	if sparkColW < 10 {
@@ -432,6 +469,7 @@ func (m *multiDashboardModel) View() string {
 			dividerLine,
 			strings.Join(tableRows, "\n"),
 		}
+		// Show per-target latency bars only when vertical space allows (h >= 24).
 		showWaveform := h >= 24
 		if showWaveform {
 			blocks = append(blocks, dividerLine)
@@ -458,6 +496,7 @@ func (m *multiDashboardModel) View() string {
 
 		blocks = append(blocks, dividerLine, ansi.Truncate(styleHeader.Render("RECENT PROBE EVENT STREAM"), innerW, ""))
 
+		// Clamp event stream lines to remaining rows (h - 4) so the outer frame never scrolls.
 		fixedLines := lipgloss.Height(strings.Join(blocks, "\n"))
 		availLogs := (h - 4) - fixedLines
 		if availLogs < 0 {

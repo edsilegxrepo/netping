@@ -30,9 +30,15 @@ import (
 )
 
 var (
-	ErrTimeout       = errors.New("timed out waiting for ping")
+	// ErrTimeout indicates a probe exceeded its allotted deadline before completing.
+	ErrTimeout = errors.New("timed out waiting for ping")
+	// ErrPingCompleted signals that a finite probing loop has finished all requested probes.
 	ErrPingCompleted = errors.New("ping completed")
 )
+
+// ==================================================
+// Core Types & Interfaces
+// ==================================================
 
 // ProbeResult contains the outcome and network details of a single probe.
 type ProbeResult struct {
@@ -87,6 +93,10 @@ type Options struct {
 	Resolver                   Resolver
 }
 
+// ==================================================
+// Prober Lifecycle & Execution Loop
+// ==================================================
+
 // Prober coordinates scheduled probe execution and state updates.
 type Prober struct {
 	pinger     Pinger
@@ -134,6 +144,7 @@ func (p *Prober) Probe(ctx context.Context) (*stats.Statistics, error) {
 		case <-p.Ticker.C:
 			pingTime := time.Now()
 
+			// Re-resolve the target hostname on every tick when enabled (useful for dynamic DNS / round-robin targets).
 			if p.opts.ResolveEveryProbe && !p.Statistics.IsDestIP() && p.opts.Resolver != nil {
 				_ = p.opts.Resolver.RetryResolveHostname(p.Statistics)
 			}
@@ -144,6 +155,7 @@ func (p *Prober) Probe(ctx context.Context) (*stats.Statistics, error) {
 
 			rttMs := utils.NanoToMillisecond(res.RTT.Nanoseconds())
 			isFailure := res.Err != nil
+			// Treat probes exceeding MaxLatency as SLA failures even if the underlying handshake succeeded.
 			if !isFailure && p.opts.MaxLatency > 0 && float64(rttMs) > p.opts.MaxLatency {
 				isFailure = true
 				res.Err = fmt.Errorf("latency SLA breached: %.2fms > %.2fms", rttMs, p.opts.MaxLatency)
@@ -192,6 +204,7 @@ func (p *Prober) Probe(ctx context.Context) (*stats.Statistics, error) {
 					p.printer.PrintProbeFailure(p.Statistics)
 				}
 
+				// Trigger DNS re-resolution once consecutive failures reach the configured threshold.
 				if p.opts.ShouldRetryResolve && ongoingFail >= p.opts.RetryResolveAfterNFailures && p.opts.Resolver != nil {
 					p.Statistics.IncrementRetriedHostnameLookups()
 					if p.printer != nil && !p.opts.QuietMode {
@@ -245,6 +258,11 @@ func (p *Prober) Probe(ctx context.Context) (*stats.Statistics, error) {
 	}
 }
 
+// ==================================================
+// Diagnostics & Statistics Helpers
+// ==================================================
+
+// finalizeStatistics closes out uptime/downtime accounting at the end of the probe session.
 func (p *Prober) finalizeStatistics() {
 	p.Statistics.Finalize(time.Now())
 }

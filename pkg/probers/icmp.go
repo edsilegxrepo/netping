@@ -1,3 +1,20 @@
+// File: pkg/probers/icmp.go
+//
+// Objectives:
+//   - Execute Layer-3 ICMPv4 and ICMPv6 Echo Request/Reply probes with nanosecond RTT measurement.
+//   - Support both privileged raw IP sockets and unprivileged Linux ICMP datagram sockets transparently.
+//
+// Core Components:
+//   - ICMPOptions / ICMPing: Configuration and Pinger implementation for ICMP Echo probing.
+//   - openICMPSocket: Privileged raw socket dialer with unprivileged Linux dgram fallback.
+//   - parseICMPEchoReply: Wire-level validator stripping IPv4 headers and matching Type/Code/ID/Seq.
+//   - computeChecksum: RFC 1071 one's-complement checksum calculator for ICMPv4 packets.
+//
+// Functionality & Data Flow:
+//
+//	ICMPOptions -> NewICMPing -> ICMPing.Ping(ctx) -> openICMPSocket (raw -> unprivileged fallback)
+//	-> Build Echo Request (PID + atomic seq) -> WriteTo -> ReadFrom loop -> parseICMPEchoReply -> ProbeResult
+
 package probers
 
 import (
@@ -15,8 +32,13 @@ import (
 	"github.com/edsilegx/netping/pkg/utils"
 )
 
+// ==================================================
+// Types & Configuration
+// ==================================================
+
 var icmpSeq uint32
 
+// ICMPOptions configures an ICMPv4 or ICMPv6 Echo probe.
 type ICMPOptions struct {
 	IP      netip.Addr
 	Timeout time.Duration
@@ -30,6 +52,10 @@ type ICMPing struct {
 	useIPv6 bool
 }
 
+// ==================================================
+// Constructor & Socket Helpers
+// ==================================================
+
 // NewICMPing creates a new ICMP prober.
 func NewICMPing(opts ICMPOptions) ICMPing {
 	return ICMPing{
@@ -39,6 +65,7 @@ func NewICMPing(opts ICMPOptions) ICMPing {
 	}
 }
 
+// openICMPSocket opens a privileged raw ICMP socket and falls back to an unprivileged ICMP datagram socket on failure.
 func openICMPSocket(isIPv6 bool) (conn net.PacketConn, unprivileged bool, err error) {
 	network := "ip4:icmp"
 	bindAddr := "0.0.0.0"
@@ -60,6 +87,7 @@ func openICMPSocket(isIPv6 bool) (conn net.PacketConn, unprivileged bool, err er
 // parseICMPEchoReply validates an incoming ICMP Echo Reply packet's type, code, identifier (on raw sockets), and sequence.
 func parseICMPEchoReply(buf []byte, isIPv6 bool, expectedPID, expectedSeq uint16, unprivileged bool) (ttl int, ok bool) {
 	icmpMsg := buf
+	// Privileged IPv4 raw sockets include the outer IPv4 header; extract TTL and strip IHL bytes.
 	if !isIPv6 && !unprivileged && len(buf) >= 20 && (buf[0]>>4) == 4 {
 		ihl := int(buf[0]&0x0f) * 4
 		if ihl < 20 || len(buf) < ihl+8 {
@@ -82,6 +110,7 @@ func parseICMPEchoReply(buf []byte, isIPv6 bool, expectedPID, expectedSeq uint16
 
 	replyID := binary.BigEndian.Uint16(icmpMsg[4:6])
 	replySeq := binary.BigEndian.Uint16(icmpMsg[6:8])
+	// Unprivileged Linux ICMP datagram sockets overwrite the Echo ID with a kernel-assigned port, so only check PID on raw sockets.
 	if !unprivileged && replyID != expectedPID {
 		return 0, false
 	}
@@ -90,6 +119,10 @@ func parseICMPEchoReply(buf []byte, isIPv6 bool, expectedPID, expectedSeq uint16
 	}
 	return ttl, true
 }
+
+// ==================================================
+// Probe Execution
+// ==================================================
 
 // Ping sends an ICMP Echo Request and awaits a matching Echo Reply.
 func (i ICMPing) Ping(ctx context.Context) ProbeResult {
@@ -117,6 +150,7 @@ func (i ICMPing) Ping(ctx context.Context) ProbeResult {
 		deadline = ctxDeadline
 	}
 	_ = pc.SetDeadline(deadline)
+	// Unblock ReadFrom promptly if the parent context is cancelled before the socket deadline expires.
 	stopWatch := context.AfterFunc(ctx, func() {
 		_ = pc.SetReadDeadline(time.Now())
 	})
@@ -140,11 +174,13 @@ func (i ICMPing) Ping(ctx context.Context) ProbeResult {
 	binary.BigEndian.PutUint16(packet[6:8], seq)
 	copy(packet[8:], []byte("netping ICMP echo probe payload"))
 
+	// ICMPv4 requires software checksum calculation; ICMPv6 checksums are populated by the kernel.
 	if !i.useIPv6 {
 		csum := computeChecksum(packet)
 		binary.BigEndian.PutUint16(packet[2:4], csum)
 	}
 
+	// Linux unprivileged SOCK_DGRAM ICMP sockets require a *net.UDPAddr destination rather than *net.IPAddr.
 	var dstAddr net.Addr
 	if unprivileged {
 		dstAddr = &net.UDPAddr{IP: i.ip.AsSlice()}
@@ -189,6 +225,11 @@ func (i ICMPing) Ping(ctx context.Context) ProbeResult {
 	}
 }
 
+// ==================================================
+// Checksum Helper
+// ==================================================
+
+// computeChecksum computes the RFC 1071 16-bit one's-complement checksum over data.
 func computeChecksum(data []byte) uint16 {
 	var sum uint32
 	for i := 0; i < len(data)-1; i += 2 {

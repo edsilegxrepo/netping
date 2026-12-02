@@ -1,11 +1,49 @@
+/**
+ * @file dashboard.spec.ts
+ *
+ * Objectives:
+ *   End-to-end Playwright verification of the netping Web Dashboard's core UX,
+ *   real-time telemetry visualization, multi-target fleet transitions, exports,
+ *   and reverse-proxy URL prefix routing.
+ *
+ * Core Components:
+ *   - `test.describe('Phase 3 Core Dashboard UX, Canvas & Reverse Proxy E2E')`:
+ *     Exercises single-target KPIs, canvas chart interactions, multi-target fleet
+ *     summary tables, export downloads, and `--url-prefix` subpath routing.
+ *
+ * Functionality & Data Flow:
+ *   Starts an unauthenticated `netping --trigger-mode` instance (and a secondary
+ *   local TCP echo target for fleet tests), triggers live TCP probes via
+ *   `POST /api/v1/trigger` with `broadcast: true`, and validates DOM/canvas updates
+ *   delivered over the `/api/v1/stream` SSE pipeline.
+ *
+ * Test Strategy:
+ *   - Fixtures & Isolation: Uses `startNetpingTriggerServer({ enableAuth: false })`
+ *     plus `startEchoTCPTarget()` for deterministic multi-target fleet creation,
+ *     with unconditional `afterEach` cleanup.
+ *   - Key Assertions: Single-target KPI card updates (`#singleKpiGrid`, `#kpiLoss`),
+ *     latency breakdown mode toggling (Curves, Bars, Stacked %), canvas drag-zoom and
+ *     `#btnResetZoom`, auto-transition to `#fleetSummaryContainer` on a second target,
+ *     live `#streamFilterInput` filtering, JSON & PNG file download verification,
+ *     SSE `DISCONNECTED` badge state on server shutdown, and `/probe` reverse-proxy
+ *     routing for `/api/openapi.json` and `/probe/docs`.
+ *   - Edge & Failure Cases: Verifies server termination mid-stream cleanly transitions
+ *     `#statusText` and `#statusIndicator` to the disconnected state.
+ */
+
 import { expect, test } from '@playwright/test';
 import * as fs from 'fs';
 import { ManagedServer, startEchoTCPTarget, startNetpingTriggerServer } from './helpers';
+
+// ==================================================
+// Core Dashboard UX & Reverse Proxy E2E Suite
+// ==================================================
 
 test.describe('Phase 3 Core Dashboard UX, Canvas & Reverse Proxy E2E', () => {
   let srv: ManagedServer;
   let extraTarget: { port: number; close: () => Promise<void> } | null = null;
 
+  // Ensure both the secondary echo target and managed server are released even on failure.
   test.afterEach(async () => {
     if (extraTarget) {
       await extraTarget.close();
@@ -15,6 +53,10 @@ test.describe('Phase 3 Core Dashboard UX, Canvas & Reverse Proxy E2E', () => {
       await srv.stop();
     }
   });
+
+  // ==================================================
+  // 1. KPIs, Chart Modes, Fleet Transition & Exports
+  // ==================================================
 
   test('KPI cards, fleet table transitions, stream filter, latency modes, zoom, exports, and SSE disconnect badge', async ({ page, request }) => {
     srv = await startNetpingTriggerServer({ enableAuth: false });
@@ -131,6 +173,10 @@ test.describe('Phase 3 Core Dashboard UX, Canvas & Reverse Proxy E2E', () => {
     await expect(page.locator('#statusText')).toHaveText('DISCONNECTED');
     await expect(page.locator('#statusIndicator')).toHaveClass(/disconnected/);
   });
+
+  // ==================================================
+  // 2. Reverse Proxy Subpath (--url-prefix) & OpenAPI
+  // ==================================================
 
   test('supports reverse proxy --url-prefix /probe with OpenAPI spec & API Specs modal', async ({ page, request }) => {
     srv = await startNetpingTriggerServer({

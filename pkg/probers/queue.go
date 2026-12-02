@@ -1,3 +1,21 @@
+// File: pkg/probers/queue.go
+//
+// Objectives:
+//   Provide active wire-protocol health probing for message brokers: Apache
+//   Kafka (ApiVersions v0) and RabbitMQ / AMQP 0-9-1 (protocol header & Connection.Start).
+//
+// Core Components:
+//   - QueueProtocol & QueueOptions: Broker protocol selector and TLS/dialer options.
+//   - Queueing & NewQueueing: Pinger implementation and default-port constructor.
+//
+// Functionality & Data Flow:
+//   1. Ping establishes a TCP or TLS socket to the broker.
+//   2. For Kafka, it transmits an ApiVersions v0 request (API key 18), verifies
+//      the matching correlation ID, and reports supported API counts or errors.
+//   3. For RabbitMQ/AMQP, it sends the 8-byte AMQP 0-9-1 header and parses the
+//      broker's Connection.Start frame for product, version, cluster name, and
+//      advertised SASL mechanisms.
+
 package probers
 
 import (
@@ -13,6 +31,11 @@ import (
 	"time"
 )
 
+// ==================================================
+// Types & Constants
+// ==================================================
+
+// QueueProtocol identifies the message broker wire protocol to probe.
 type QueueProtocol string
 
 const (
@@ -20,6 +43,7 @@ const (
 	QueueRabbitMQ QueueProtocol = "rabbitmq"
 )
 
+// QueueOptions configures a Queueing prober for a Kafka or RabbitMQ broker.
 type QueueOptions struct {
 	Protocol   QueueProtocol
 	Hostname   string
@@ -44,6 +68,10 @@ type Queueing struct {
 	timeout    time.Duration
 	dialer     *net.Dialer
 }
+
+// ==================================================
+// Constructor
+// ==================================================
 
 // NewQueueing constructs a new message broker prober.
 func NewQueueing(opts QueueOptions) *Queueing {
@@ -81,6 +109,10 @@ func NewQueueing(opts QueueOptions) *Queueing {
 		dialer:     d,
 	}
 }
+
+// ==================================================
+// Probe Execution
+// ==================================================
 
 // Ping connects to the broker, executes protocol handshake, and measures round-trip time.
 func (q *Queueing) Ping(ctx context.Context) ProbeResult {

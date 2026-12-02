@@ -1,3 +1,25 @@
+// File: pkg/probers/sso.go
+//
+// Objectives:
+//   - Probe Single Sign-On Identity Provider (IdP) metadata endpoints for OpenID Connect
+//     (OIDC Discovery 1.0), SAML 2.0 Metadata XML, and OAuth 2.0 (RFC 8414).
+//   - Audit cryptographic signing certificates (JWKS x5c and SAML KeyDescriptor) for
+//     upcoming or expired validity windows and verify PKCE/endpoint configurations.
+//
+// Core Components:
+//   - SSOType / SSOOptions / SSOing: Sub-protocol selector, configuration, and Pinger.
+//   - Ping / buildTargetURL: HTTP(S) trace execution, redirect limiting, and path-based
+//     auto-detection (`SSOTypeAuto`).
+//   - OIDC & JWKS Inspector: `parseOIDCDiagnostics`, `validateJWKSURL` (SSRF guard), and
+//     `inspectJWKS`.
+//   - SAML & OAuth2 Parsers: `parseSAMLDiagnostics` and `parseOAuth2Diagnostics`.
+//
+// Functionality & Data Flow:
+//   1. `NewSSOing` configures TLS, optional IP-pinned dialing, and a non-keepalive HTTP client.
+//   2. `buildTargetURL` resolves canonical URLs and infers sub-protocol discovery paths.
+//   3. `Ping` issues a traced GET (512 KiB body cap) and dispatches to the OIDC, SAML, or
+//      OAuth 2.0 diagnostic parser, reporting issuer, endpoints, algorithms, PKCE, and cert expiry.
+
 // Package probers implements network and application-layer diagnostic probers for netping.
 package probers
 
@@ -21,14 +43,22 @@ import (
 	"github.com/edsilegx/netping/pkg/consts"
 )
 
+// ==================================================
+// Protocol Types & Options
+// ==================================================
+
 // SSOType specifies the sub-protocol for Single Sign-On probing.
 type SSOType string
 
 const (
-	SSOTypeOIDC   SSOType = "OIDC"
-	SSOTypeSAML   SSOType = "SAML"
+	// SSOTypeOIDC targets OpenID Connect Discovery 1.0 JSON endpoints.
+	SSOTypeOIDC SSOType = "OIDC"
+	// SSOTypeSAML targets OASIS SAML 2.0 XML EntityDescriptor metadata endpoints.
+	SSOTypeSAML SSOType = "SAML"
+	// SSOTypeOAuth2 targets RFC 8414 OAuth 2.0 Authorization Server metadata endpoints.
 	SSOTypeOAuth2 SSOType = "OAUTH2"
-	SSOTypeAuto   SSOType = "SSO"
+	// SSOTypeAuto infers the SSO sub-protocol from the URL path or response payload.
+	SSOTypeAuto SSOType = "SSO"
 )
 
 // SSOOptions defines configuration parameters for SSO probers.
@@ -59,6 +89,10 @@ type SSOing struct {
 	transport  *http.Transport
 	httpClient *http.Client
 }
+
+// ==================================================
+// Constructor & Probe Execution
+// ==================================================
 
 // NewSSOing constructs an initialized SSOing prober.
 func NewSSOing(opts SSOOptions) *SSOing {
@@ -216,6 +250,7 @@ func (s *SSOing) Ping(ctx context.Context) ProbeResult {
 	}
 }
 
+// timeSubOrZero returns t2.Sub(t1) when both timestamps are non-zero and ordered, or 0 otherwise.
 func timeSubOrZero(t2, t1 time.Time) time.Duration {
 	if !t1.IsZero() && !t2.IsZero() && t2.After(t1) {
 		return t2.Sub(t1)
@@ -262,6 +297,10 @@ func (s *SSOing) buildTargetURL() (*url.URL, SSOType, error) {
 	return parsed, resolvedType, nil
 }
 
+// ==================================================
+// OIDC Discovery & JWKS Auditing
+// ==================================================
+
 // parseDiagnostics orchestrates sub-protocol diagnostic dissection.
 func (s *SSOing) parseDiagnostics(sType SSOType, body []byte, client *http.Client, ctx context.Context) string {
 	switch sType {
@@ -304,6 +343,7 @@ type jwksDoc struct {
 	} `json:"keys"`
 }
 
+// parseOIDCDiagnostics extracts issuer, endpoints, algorithms, scopes, and JWKS cert status from OIDC JSON.
 func (s *SSOing) parseOIDCDiagnostics(body []byte, client *http.Client, ctx context.Context) string {
 	var doc oidcDiscoveryDoc
 	if err := json.Unmarshal(body, &doc); err != nil {
@@ -347,6 +387,7 @@ func (s *SSOing) parseOIDCDiagnostics(body []byte, client *http.Client, ctx cont
 	return strings.Join(parts, " │ ")
 }
 
+// isNonPublicHostOrIP reports whether host or ip refers to a loopback, private, link-local, or unspecified address.
 func isNonPublicHostOrIP(host string, ip netip.Addr) bool {
 	if ip.IsValid() {
 		return ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsUnspecified() || ip.IsMulticast()
@@ -361,6 +402,7 @@ func isNonPublicHostOrIP(host string, ip netip.Addr) bool {
 	return false
 }
 
+// validateJWKSURL enforces HTTP(S) schemes and prevents public IdP metadata from redirecting JWKS fetches to non-public IPs (SSRF guard).
 func validateJWKSURL(ctx context.Context, rawURL, probedHost string, probedIP netip.Addr) error {
 	u, err := url.Parse(strings.TrimSpace(rawURL))
 	if err != nil {
@@ -397,6 +439,7 @@ func validateJWKSURL(ctx context.Context, rawURL, probedHost string, probedIP ne
 	return nil
 }
 
+// inspectJWKS fetches the OIDC JWKS document and audits any embedded x5c certificates for expiration.
 func (s *SSOing) inspectJWKS(jwksURI string, client *http.Client, ctx context.Context) string {
 	jwksCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
 	defer cancel()
@@ -469,6 +512,10 @@ func (s *SSOing) inspectJWKS(jwksURI string, client *http.Client, ctx context.Co
 	return fmt.Sprintf("JWKS: %d active keys", keyCount)
 }
 
+// ==================================================
+// SAML 2.0 Metadata Parsing
+// ==================================================
+
 // samlEntityDescriptor maps OASIS SAML 2.0 XML metadata structures.
 type samlEntityDescriptor struct {
 	XMLName          xml.Name `xml:"EntityDescriptor"`
@@ -501,6 +548,7 @@ type samlEntityDescriptor struct {
 	} `xml:"SPSSODescriptor"`
 }
 
+// parseSAMLDiagnostics extracts EntityID, SSO bindings, NameID formats, and signing/encryption certificate health from SAML XML.
 func (s *SSOing) parseSAMLDiagnostics(body []byte) string {
 	var doc samlEntityDescriptor
 	if err := xml.Unmarshal(body, &doc); err != nil {
@@ -589,6 +637,10 @@ func (s *SSOing) parseSAMLDiagnostics(body []byte) string {
 	return strings.Join(parts, " │ ")
 }
 
+// ==================================================
+// OAuth 2.0 Metadata Parsing
+// ==================================================
+
 // oauth2MetadataDoc maps RFC 8414 OAuth 2.0 Authorization Server metadata.
 type oauth2MetadataDoc struct {
 	Issuer                string   `json:"issuer"`
@@ -601,6 +653,7 @@ type oauth2MetadataDoc struct {
 	CodeChallengeMethods  []string `json:"code_challenge_methods_supported"`
 }
 
+// parseOAuth2Diagnostics extracts issuer, token endpoint, grant/auth capabilities, PKCE S256 support, and introspection status.
 func (s *SSOing) parseOAuth2Diagnostics(body []byte) string {
 	var doc oauth2MetadataDoc
 	if err := json.Unmarshal(body, &doc); err != nil {

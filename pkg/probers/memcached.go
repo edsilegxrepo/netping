@@ -1,3 +1,20 @@
+// File: pkg/probers/memcached.go
+//
+// Objectives:
+//   Provide active ASCII-protocol health probing for Memcached servers,
+//   verifying availability via `version` and harvesting server telemetry via `stats`.
+//
+// Core Components:
+//   - MemcachedOptions & Memcacheding: Configuration and Pinger implementation.
+//   - NewMemcacheding: Constructor defaulting to port 11211.
+//   - formatBytes & Ping: Human-readable memory formatting and protocol probe.
+//
+// Functionality & Data Flow:
+//   1. Ping connects via TCP (or TLS when enabled) and sends `version\r\n`.
+//   2. Once `VERSION ...` confirms liveness and records RTT, it issues `stats\r\n`
+//      under a bounded line/key cap to extract connections, items, memory, hit
+//      ratio, and uptime.
+
 package probers
 
 import (
@@ -12,6 +29,11 @@ import (
 	"time"
 )
 
+// ==================================================
+// Types & Configuration
+// ==================================================
+
+// MemcachedOptions configures a Memcacheding prober instance.
 type MemcachedOptions struct {
 	Hostname   string
 	IP         netip.Addr
@@ -34,6 +56,10 @@ type Memcacheding struct {
 	timeout    time.Duration
 	dialer     *net.Dialer
 }
+
+// ==================================================
+// Constructor & Helpers
+// ==================================================
 
 // NewMemcacheding constructs a new Memcached prober.
 func NewMemcacheding(opts MemcachedOptions) *Memcacheding {
@@ -72,6 +98,10 @@ func formatBytes(bytes int64) string {
 	}
 	return fmt.Sprintf("%dB", bytes)
 }
+
+// ==================================================
+// Probe Execution
+// ==================================================
 
 // Ping connects to Memcached, retrieves version and stats, and extracts server telemetry.
 func (m *Memcacheding) Ping(ctx context.Context) ProbeResult {
@@ -148,7 +178,7 @@ func (m *Memcacheding) Ping(ctx context.Context) ProbeResult {
 		diagParts = append(diagParts, fmt.Sprintf("Version: %s", ver))
 	}
 
-	// Send `stats\r\n` to harvest server telemetry
+	// Send `stats\r\n` to harvest server telemetry; caps prevent unbounded reads on noisy servers.
 	_ = conn.SetDeadline(time.Now().Add(m.timeout / 2))
 	if _, err := conn.Write([]byte("stats\r\n")); err == nil {
 		const maxMemcachedStatLines = 2048

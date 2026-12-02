@@ -1,3 +1,16 @@
+// File: internal/printers/json.go
+//
+// Objectives:
+//   - Emit thread-safe JSON and NDJSON/JSONL structured events for machine consumption.
+//
+// Core Components:
+//   - JSONEventType / JSONData: Event discriminator constants and unified JSON payload schema.
+//   - JSONPrinter: Mutex-guarded json.Encoder wrapper supporting compact and pretty-printed output.
+//
+// Functionality & Data Flow:
+//   - Probe/session hooks read a stats.ViewSnapshot, populate JSONData fields, and serialize
+//     each event atomically under JSONPrinter.mu to stdout or a custom io.Writer.
+
 package printers
 
 import (
@@ -11,6 +24,10 @@ import (
 	"github.com/edsilegx/netping/pkg/stats"
 	"github.com/edsilegx/netping/pkg/utils"
 )
+
+// ==================================================
+// Event Types & Payload Schema
+// ==================================================
 
 // JSONEventType is a special type for each method
 // in the printer interface so that automatic tools
@@ -28,6 +45,7 @@ const (
 )
 
 // JSONData contains all possible fields for JSON output.
+// Pointer booleans (Success, DestIsIP) distinguish explicit false values from omitted fields under omitempty.
 type JSONData struct {
 	Type                            JSONEventType          `json:"type"`
 	Success                         *bool                  `json:"success,omitempty"`
@@ -66,6 +84,10 @@ type JSONData struct {
 	EndTimestamp                    string                 `json:"endTime,omitempty"`
 }
 
+// ==================================================
+// JSON Printer & Lifecycle
+// ==================================================
+
 // JSONPrinter is a struct that holds a JSON encoder to print structured JSON output.
 type JSONPrinter struct {
 	mu      sync.Mutex
@@ -93,6 +115,10 @@ func (p *JSONPrinter) Shutdown(s *stats.Statistics) {
 	s.SetEndTime(time.Now())
 	PrintStats(p, s)
 }
+
+// ==================================================
+// Probe & Event Serialization
+// ==================================================
 
 // PrintStart prints the initial message before doing probes.
 func (p *JSONPrinter) PrintStart(s *stats.Statistics) {
@@ -131,6 +157,7 @@ func (p *JSONPrinter) PrintProbeSuccess(s *stats.Statistics) {
 	}
 
 	if v.Hostname == v.IP {
+		// Omit redundant hostname field when target was already specified as a literal IP.
 		data.Hostname = ""
 
 		if timestamp == "" {
@@ -241,6 +268,7 @@ func (p *JSONPrinter) PrintProbeFailure(s *stats.Statistics) {
 	}
 
 	if v.Hostname == v.IP {
+		// Omit redundant hostname field when target was already specified as a literal IP.
 		data.Hostname = ""
 
 		if timestamp == "" {
@@ -313,6 +341,10 @@ func (p *JSONPrinter) PrintError(format string, args ...any) {
 		Message: fmt.Sprintf(format, args...),
 	})
 }
+
+// ==================================================
+// Session Statistics Serialization
+// ==================================================
 
 // PrintStatistics prints detailed statistics about the netping session.
 func (p *JSONPrinter) PrintStatistics(s *stats.Statistics) {

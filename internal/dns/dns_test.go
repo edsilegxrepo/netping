@@ -1,7 +1,10 @@
 // Test Strategy (internal/dns):
-//  1. Nameserver Formatting: Test custom DNS server address normalization (host, IP:port, default port).
-//  2. Address Family Filtering: Validate IPv4-only, IPv6-only, and dual-stack address extraction.
-//  3. Retries & Dynamic Changes: Test retry loops under simulated network failures and verify IP mutation tracking.
+//  1. Nameserver Formatting & Dial Overrides: Test custom DNS server address normalization (host, IP:port, default port)
+//     and verify Dial overrides vs fallthrough behavior against an ephemeral local TCP listener.
+//  2. Address Family Filtering & Selection: Validate IPv4-only, IPv6-only, IPv4-mapped IPv6 unmapping, IPv6 fallback
+//     when no IPv4 exists, and crypto/rand IP selection (including empty-list sentinel error handling).
+//  3. Resolution, Retries & Concurrency: Test direct IP bypass, localhost resolution across IPv4/IPv6/dual-stack modes,
+//     RetryResolveHostname statistics updates, and concurrent read/write safety under -race.
 package dns
 
 import (
@@ -13,6 +16,10 @@ import (
 
 	"github.com/edsilegx/netping/pkg/stats"
 )
+
+// ==================================================
+// Custom Nameserver & Dial Override Tests
+// ==================================================
 
 func TestDNSDialAddress(t *testing.T) {
 	tests := []struct {
@@ -119,6 +126,10 @@ func TestCreateDNSResolver_NoOverride(t *testing.T) {
 	}
 }
 
+// ==================================================
+// IP Filtering, Unmapping & Selection Tests
+// ==================================================
+
 func TestFilterIPv4(t *testing.T) {
 	ip4 := netip.MustParseAddr("8.8.8.8")
 	ip6 := netip.MustParseAddr("2001:4860:4860::8888")
@@ -159,6 +170,10 @@ func TestSelectRandomIP(t *testing.T) {
 		}
 	})
 }
+
+// ==================================================
+// Hostname Resolution, Retry & Concurrency Tests
+// ==================================================
 
 func TestResolveHostname_DirectIP(t *testing.T) {
 	r := NewResolver("", time.Second, false, false)

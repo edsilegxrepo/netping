@@ -7,14 +7,15 @@
 //   - Coordinate concurrent multi-target probing loops, TUI event loops, and web servers.
 //
 // Core Components:
-//   - main: Process entry point and operational mode dispatcher.
-//   - runSingleTargetProbing / runMultiTargetProbing: Main probe execution engines.
+//   - main / run: Process entry point and operational mode dispatcher (Trigger Listener, Traceroute, Multi-Target Fleet, Single-Target).
+//   - configureAndStartWebServer: Web dashboard, SSE broadcaster, dynamic trigger engine, and auth setup.
 //   - buildPingerForTarget: Factory wrapper constructing protocol pingers.
+//   - monitorSummaryRequest: Foreground stdin listener for on-demand summary stats printing.
 //
-// Data Flow:
+// Functionality & Data Flow:
 //
-//	CLI Flags -> config.ProcessUserInput() -> Mode Dispatch (Subscriber/Trigger/CLI/TUI)
-//	-> Probing Loop -> Stats & Broadcaster -> Output Rendering -> Process Exit.
+//	CLI Flags -> config.ProcessUserInput() -> Mode Dispatch (Trigger/Traceroute/Multi-Target/Single-Target)
+//	-> Probing Loop -> Stats & Broadcaster -> Output Rendering -> Flush & Exit Code Mapping.
 package main
 
 import (
@@ -39,6 +40,10 @@ import (
 	"github.com/edsilegx/netping/pkg/utils"
 	"github.com/edsilegx/netping/pkg/web"
 )
+
+// ==================================================
+// Interactive Input & Pinger Factory Helpers
+// ==================================================
 
 // monitorSummaryRequest checks stdin to see whether the 'Enter' key was pressed
 // if so, it prints the statistics
@@ -107,6 +112,11 @@ func buildPingerForTarget(tCfg config.TargetConfig, cfg config.Config, dialer *n
 	})
 }
 
+// ==================================================
+// Web Server & Authentication Lifecycle
+// ==================================================
+
+// webServerRuntime holds the active web dashboard server handle and token cleanup state.
 type webServerRuntime struct {
 	server    *web.Server
 	authMode  string
@@ -114,6 +124,9 @@ type webServerRuntime struct {
 	cleanup   func()
 }
 
+// configureAndStartWebServer wires reverse-proxy prefixing, TLS, session timeouts,
+// export/CORS policies, dynamic trigger execution, and bearer-token authentication
+// before starting the embedded HTTP/HTTPS server.
 func configureAndStartWebServer(
 	ctx context.Context,
 	cfg config.Config,
@@ -159,6 +172,7 @@ func configureAndStartWebServer(
 		cleanup:  func() {},
 	}
 
+	// Auth precedence: explicit environment token > persistent token file > newly generated token.
 	envToken := strings.TrimSpace(os.Getenv("NETPING_WEB_AUTH_TOKEN"))
 	switch {
 	case envToken != "":
@@ -198,6 +212,7 @@ func configureAndStartWebServer(
 			rt.authMode = "Token Required (Persistent)"
 		} else {
 			rt.authMode = "Token Required (Ephemeral)"
+			// Ephemeral tokens are deleted on exit so stale credentials do not linger on disk.
 			rt.cleanup = func() {
 				auth.RemoveSecureTokenFile(writtenPath)
 			}
@@ -211,6 +226,12 @@ func configureAndStartWebServer(
 	return rt, nil
 }
 
+// ==================================================
+// Diagnostic Exit & Process Entry Point
+// ==================================================
+
+// exitCodeFromError maps an error to a deterministic netping exit code, preferring
+// explicit coded errors, then OS permission errors, and finally fallback.
 func exitCodeFromError(err error, fallback int) int {
 	if err == nil {
 		return consts.ExitSuccess
@@ -224,6 +245,8 @@ func exitCodeFromError(err error, fallback int) int {
 	return fallback
 }
 
+// checkInitialDNSError fails fast when all configured targets failed initial DNS resolution,
+// unless dynamic DNS retry or per-probe resolution is enabled.
 func checkInitialDNSError(cfg config.Config) error {
 	if len(cfg.TargetConfigs) == 0 {
 		return nil
@@ -243,6 +266,7 @@ func checkInitialDNSError(cfg config.Config) error {
 	return firstErr
 }
 
+// flushAndCheckPrinterErr flushes buffered printer/storage writers and returns any deferred write error.
 func flushAndCheckPrinterErr(p printers.Printer) error {
 	if c, ok := p.(interface{ Done() }); ok {
 		c.Done()
@@ -253,10 +277,13 @@ func flushAndCheckPrinterErr(p printers.Printer) error {
 	return nil
 }
 
+// main invokes run and exits the process with its diagnostic exit code.
 func main() {
 	os.Exit(run())
 }
 
+// run parses configuration, dispatches across operational modes (Trigger Listener,
+// Traceroute, Multi-Target Fleet, or Single-Target Probing), and returns the exit code.
 func run() int {
 	// Parse command line flags, environment variables, and target endpoints
 	cfg := config.ProcessUserInput()

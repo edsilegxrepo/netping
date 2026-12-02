@@ -1,3 +1,18 @@
+// File: pkg/probers/raw_tls.go
+//
+// Objectives:
+//   - Measure separate TCP connect and TLS 1.2/1.3 handshake latencies on arbitrary TLS-enabled ports.
+//   - Extract negotiated protocol version, cipher suite, ALPN, and leaf certificate expiry diagnostics.
+//
+// Core Components:
+//   - TLSOptions: Target addressing, SNI hostname, verification toggle, and optional base tls.Config.
+//   - TLSing: Pinger implementation executing raw TCP dial followed by tls.Client.HandshakeContext.
+//
+// Functionality & Data Flow:
+//
+//	TLSOptions -> NewTLSing -> TLSing.Ping(ctx) -> DialContext ("tcp") -> tuneTCPSocket
+//	-> buildProberTLSConfig -> tls.Client.HandshakeContext -> ConnectionState inspection -> ProbeResult
+
 package probers
 
 import (
@@ -11,6 +26,11 @@ import (
 	"time"
 )
 
+// ==================================================
+// Types & Configuration
+// ==================================================
+
+// TLSOptions configures a raw TLS handshake probe.
 type TLSOptions struct {
 	Hostname   string
 	IP         netip.Addr
@@ -33,6 +53,10 @@ type TLSing struct {
 	skipVerify bool
 	tlsConfig  *tls.Config
 }
+
+// ==================================================
+// Constructor
+// ==================================================
 
 // NewTLSing constructs a new TLS handshake prober.
 func NewTLSing(opts TLSOptions) *TLSing {
@@ -57,6 +81,10 @@ func NewTLSing(opts TLSOptions) *TLSing {
 		tlsConfig:  opts.TLSConfig,
 	}
 }
+
+// ==================================================
+// Probe Execution
+// ==================================================
 
 // Ping connects to the target port, completes TLS 1.2/1.3 handshake, records cert expiry, and measures RTT.
 func (t *TLSing) Ping(ctx context.Context) ProbeResult {

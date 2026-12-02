@@ -1,3 +1,24 @@
+// File: pkg/probers/kms.go
+//
+// Objectives:
+//   - Probe Key Management Services and Secrets Vaults across HashiCorp Vault, Azure Key Vault,
+//     CyberArk PAM/Conjur, AWS KMS, and Google Cloud KMS.
+//   - Classify provider-specific HTTP responses (including expected unauthenticated challenges or
+//     sealed-vault 503 states) and extract operational metadata without requiring credentials.
+//
+// Core Components:
+//   - KMSType / KMSOptions / KMSing: Provider selector, configuration, and Pinger implementation.
+//   - Ping / buildTargetURL: Host/path provider auto-detection (`KMSTypeAuto`), traced HTTP(S)
+//     execution, and provider-aware status code acceptance.
+//   - parseDiagnostics: Provider-specific JSON/header dissection (Vault seal/HA/clock skew,
+//     Azure TenantID/region, CyberArk vault link, AWS/GCP request IDs) plus TLS telemetry.
+//
+// Functionality & Data Flow:
+//   1. `NewKMSing` initializes timeout, TLS, dialer, and provider type (default `KMSTypeAuto`).
+//   2. `buildTargetURL` infers provider from hostname/path when `AUTO` and applies default health paths.
+//   3. `Ping` issues a traced GET (512 KiB limit), validates provider-expected HTTP status codes,
+//      and invokes `parseDiagnostics` to assemble structured key/value diagnostics.
+
 // Package probers implements network and application-layer diagnostic probers for netping.
 package probers
 
@@ -19,16 +40,26 @@ import (
 	"github.com/edsilegx/netping/pkg/consts"
 )
 
+// ==================================================
+// Provider Types, Options & Schemas
+// ==================================================
+
 // KMSType identifies the specific KMS or Secrets Vault provider.
 type KMSType string
 
 const (
-	KMSTypeAuto      KMSType = "AUTO"
+	// KMSTypeAuto detects the KMS/Vault provider from hostname and path heuristics.
+	KMSTypeAuto KMSType = "AUTO"
+	// KMSTypeHashiCorp targets HashiCorp Vault `/v1/sys/health` endpoints.
 	KMSTypeHashiCorp KMSType = "HASHICORP"
-	KMSTypeAzure     KMSType = "AZURE"
-	KMSTypeCyberArk  KMSType = "CYBERARK"
-	KMSTypeAWS       KMSType = "AWS"
-	KMSTypeGCP       KMSType = "GCP"
+	// KMSTypeAzure targets Azure Key Vault and Managed HSM endpoints.
+	KMSTypeAzure KMSType = "AZURE"
+	// KMSTypeCyberArk targets CyberArk PVWA and Conjur health endpoints.
+	KMSTypeCyberArk KMSType = "CYBERARK"
+	// KMSTypeAWS targets AWS KMS service endpoints.
+	KMSTypeAWS KMSType = "AWS"
+	// KMSTypeGCP targets Google Cloud KMS service endpoints.
+	KMSTypeGCP KMSType = "GCP"
 )
 
 // KMSOptions defines configuration parameters for KMS and Secrets Vault probers.
@@ -82,7 +113,12 @@ type cyberarkHealthDoc struct {
 	Version          string `json:"version"`
 }
 
+// bearerAuthTenantRegex extracts the Entra Tenant ID UUID from Azure Key Vault WWW-Authenticate headers.
 var bearerAuthTenantRegex = regexp.MustCompile(`authorization="https://login\.(?:microsoftonline\.com|windows\.net)/([a-f0-9\-]+)"`)
+
+// ==================================================
+// Constructor & Probe Execution
+// ==================================================
 
 // NewKMSing constructs an initialized KMSing prober.
 func NewKMSing(opts KMSOptions) *KMSing {
@@ -312,6 +348,10 @@ func (k *KMSing) buildTargetURL() (*url.URL, KMSType, error) {
 
 	return parsed, detectedType, nil
 }
+
+// ==================================================
+// Provider Diagnostics
+// ==================================================
 
 // parseDiagnostics dissects provider responses into rich diagnostic strings.
 func (k *KMSing) parseDiagnostics(detectedType KMSType, resp *http.Response, body []byte, tlsState *tls.ConnectionState) string {

@@ -1,7 +1,7 @@
 // Test Strategy (pkg/metrics):
-//  1. Exposition Format: Verify valid OpenMetrics / Prometheus line format (# HELP, # TYPE, gauge values).
-//  2. Target Metric Extraction: Validate accuracy of netping_up, netping_rtt_seconds, and loss percentage values.
-//  3. HTTP Lifecycle: Verify graceful listener startup, scraping response code (200 OK), and clean shutdown.
+//  1. Single-Target Exposition Format: Verify tcping_up, tcping_probe_duration_seconds, and tcping_probes_total over HTTP /metrics.
+//  2. Multi-Target Metric Extraction: Validate netping_up, netping_probe_duration_seconds, jitter, probes_total, and uptime/downtime across targets.
+//  3. HTTP Lifecycle & Concurrency Safety: Verify listener startup, clean shutdown, and concurrent Statistics updates vs View() reads.
 package metrics
 
 import (
@@ -16,6 +16,10 @@ import (
 	"github.com/edsilegx/netping/pkg/stats"
 	"github.com/stretchr/testify/assert"
 )
+
+// ==================================================
+// Single-Target & Multi-Target Exporter Tests
+// ==================================================
 
 func TestPrometheusExporter(t *testing.T) {
 	s := &stats.Statistics{
@@ -94,6 +98,10 @@ func TestMultiPrometheusExporter(t *testing.T) {
 	assert.Contains(t, content, "netping_uptime_seconds")
 	assert.Contains(t, content, "netping_downtime_seconds")
 }
+
+// ==================================================
+// Concurrency & Race Safety Tests
+// ==================================================
 
 func TestMetrics_ConcurrentStatisticsRace(t *testing.T) {
 	s := stats.NewStatistics(stats.Options{

@@ -1,3 +1,19 @@
+// File: internal/printers/sqlite3.go
+//
+// Objectives:
+//   - Persist real-time probe events and session summary statistics into a SQLite3 database
+//     without requiring CGo (via modernc.org/sqlite).
+//
+// Core Components:
+//   - EventType: Discriminator tags ("probe", "statistics", "hostname change") for stored rows.
+//   - probeData / statsData: Row-binding structs mapping probe and summary snapshots to SQL arguments.
+//   - DatabasePrinter: Mutex-serialized SQLite printer managing probe and statistics tables.
+//
+// Functionality & Data Flow:
+//   - NewDatabasePrinter opens the DB (single connection), creates timestamped target/port tables,
+//     and sets 0600 permissions; PrintProbeSuccess/Failure and PrintStatistics insert parameterized rows;
+//     Done closes the DB connection and latches any storage error for Err().
+
 package printers
 
 import (
@@ -13,6 +29,10 @@ import (
 	"github.com/edsilegx/netping/pkg/stats"
 	_ "modernc.org/sqlite"
 )
+
+// ==================================================
+// Event Types & SQLite Schemas
+// ==================================================
 
 // EventType is a special type for each method
 // in the printer interface so that automatic tools
@@ -119,6 +139,11 @@ const (
 		VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?);`
 )
 
+// ==================================================
+// Row Models & Argument Binding
+// ==================================================
+
+// probeData holds the column values for a single row in the SQLite probe table.
 type probeData struct {
 	kind                      EventType
 	success                   string
@@ -133,6 +158,7 @@ type probeData struct {
 	ongoingUnsuccessfulProbes uint
 }
 
+// toArgs serializes probeData into positional SQL parameters matching dataTableInsertSchema.
 func (d *probeData) toArgs() []interface{} {
 	return []interface{}{
 		string(d.kind),
@@ -151,6 +177,7 @@ func (d *probeData) toArgs() []interface{} {
 	}
 }
 
+// statsData holds the column values for a session summary row in the SQLite statistics table.
 type statsData struct {
 	kind                            EventType
 	timestamp                       string
@@ -181,6 +208,7 @@ type statsData struct {
 	endTimestamp                    string
 }
 
+// toArgs serializes statsData into positional SQL parameters matching statsTableInsertSchema.
 func (d *statsData) toArgs() []interface{} {
 	return []interface{}{
 		string(d.kind),
@@ -217,6 +245,10 @@ func (d *statsData) toArgs() []interface{} {
 	}
 }
 
+// ==================================================
+// Database Printer & Lifecycle
+// ==================================================
+
 // DatabasePrinter represents a SQLite database connection for storing netping results.
 type DatabasePrinter struct {
 	mu             sync.Mutex
@@ -234,6 +266,7 @@ func (p *DatabasePrinter) Err() error {
 	return consts.WithExitCode(consts.ExitStorageError, p.lastErr)
 }
 
+// recordErrLocked latches the first non-nil SQLite error while p.mu is held.
 func (p *DatabasePrinter) recordErrLocked(err error) {
 	if err != nil && p.lastErr == nil {
 		p.lastErr = err
@@ -251,6 +284,7 @@ func NewDatabasePrinter(target, port, filePath string) (*DatabasePrinter, error)
 	if err != nil {
 		return nil, fmt.Errorf("error creating the database %q: %w", filePath, err)
 	}
+	// SQLite serializes writes; restrict the pool to one connection to prevent SQLITE_BUSY contention.
 	conn.SetMaxOpenConns(1)
 
 	tableSchema := fmt.Sprintf(dataTableSchema, probeTableName)
@@ -276,6 +310,7 @@ func NewDatabasePrinter(target, port, filePath string) (*DatabasePrinter, error)
 	}, nil
 }
 
+// addDbExtension appends .db unless filename is an in-memory database or already ends with .db.
 func addDbExtension(filename string) string {
 	if filename == ":memory:" || strings.HasSuffix(filename, ".db") {
 		return filename
@@ -284,6 +319,7 @@ func addDbExtension(filename string) string {
 	return filename + ".db"
 }
 
+// sanitizeTableName converts hostname, port, and current timestamp into a safe unquoted SQLite identifier.
 func sanitizeTableName(hostname, port string) string {
 	var sb strings.Builder
 	for _, r := range hostname {
@@ -337,6 +373,10 @@ func (p *DatabasePrinter) Shutdown(s *stats.Statistics) {
 	PrintStats(p, s)
 	p.Done()
 }
+
+// ==================================================
+// Probe & Statistics Persistence
+// ==================================================
 
 // PrintStart prints a message indicating that netping has started for the given hostname and port.
 func (p *DatabasePrinter) PrintStart(s *stats.Statistics) {

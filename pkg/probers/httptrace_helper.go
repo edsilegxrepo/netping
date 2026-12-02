@@ -1,3 +1,21 @@
+// File: pkg/probers/httptrace_helper.go
+//
+// Objectives:
+//   - Provide a thread-safe httptrace timing and TLS metadata collector shared
+//     across HTTP, DoH, Cloud Storage, and Microsoft 365 probers.
+//
+// Core Components:
+//   - HTTPTraceSnapshot: Immutable point-in-time view of phase durations and
+//     negotiated TLS state.
+//   - HTTPTraceCollector: Mutex-synchronized wrapper around net/http/httptrace.
+//
+// Functionality & Data Flow:
+//   - NewHTTPTraceCollector anchors TTFB measurements to a caller-supplied start
+//     timestamp.
+//   - ClientTrace returns httptrace hooks that record DNS, TCP connect, TLS
+//     handshake, local address, and first-byte timestamps safely under c.mu.
+//   - Snapshot copies state under the lock and derives non-negative durations.
+
 package probers
 
 import (
@@ -7,6 +25,10 @@ import (
 	"sync"
 	"time"
 )
+
+// ============================================================================
+// Types & Constructors
+// ============================================================================
 
 // HTTPTraceSnapshot holds an immutable point-in-time capture of httptrace timings and TLS state.
 type HTTPTraceSnapshot struct {
@@ -56,6 +78,10 @@ func NewHTTPTraceCollector(start time.Time) *HTTPTraceCollector {
 	return &HTTPTraceCollector{start: start}
 }
 
+// ============================================================================
+// Trace Hooks & Snapshotting
+// ============================================================================
+
 // ClientTrace returns an *httptrace.ClientTrace synchronized by c.mu.
 func (c *HTTPTraceCollector) ClientTrace() *httptrace.ClientTrace {
 	return &httptrace.ClientTrace{
@@ -74,6 +100,7 @@ func (c *HTTPTraceCollector) ClientTrace() *httptrace.ClientTrace {
 		ConnectStart: func(_, _ string) {
 			now := time.Now()
 			c.mu.Lock()
+			// When dialing a literal IP, DNSStart never fires; anchor zero DNS phase to connect start.
 			if c.dnsStart.IsZero() {
 				c.dnsStart = now
 				c.dnsDone = now
@@ -90,6 +117,7 @@ func (c *HTTPTraceCollector) ClientTrace() *httptrace.ClientTrace {
 		TLSHandshakeStart: func() {
 			now := time.Now()
 			c.mu.Lock()
+			// Backfill connect timestamps if TLS handshake starts without a prior ConnectStart callback.
 			if c.connStart.IsZero() {
 				c.connStart = now
 				c.connDone = now

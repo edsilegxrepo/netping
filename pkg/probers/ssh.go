@@ -1,3 +1,22 @@
+// File: pkg/probers/ssh.go
+//
+// Objectives:
+//   - Implement RFC 4253 SSH daemon probing with bounded banner exchange and
+//     non-intrusive SSH_MSG_KEXINIT algorithm dissection.
+//
+// Core Components:
+//   - SSHOptions: Target host/IP, port (default 22), timeout, and dialer config.
+//   - SSHing: Pinger implementation performing SSH version and KEXINIT inspection.
+//   - readSSHNameList / formatTopItems: Binary wire-format SSH name-list parser
+//     and diagnostic summary formatter.
+//
+// Functionality & Data Flow:
+//   - NewSSHing defaults port 22 and configures the TCP dialer.
+//   - Ping reads up to 64 preliminary comment lines (bounded to 4096 bytes each)
+//     until the "SSH-" version banner, writes the client identification string,
+//     and attempts to read and decode the server's SSH_MSG_KEXINIT (type 20)
+//     packet for host-key, KEX, cipher, MAC, and compression algorithms.
+
 package probers
 
 import (
@@ -14,6 +33,11 @@ import (
 	"time"
 )
 
+// ============================================================================
+// Types & Constructors
+// ============================================================================
+
+// SSHOptions configures an SSH protocol prober instance.
 type SSHOptions struct {
 	Hostname string
 	IP       netip.Addr
@@ -52,6 +76,12 @@ func NewSSHing(opts SSHOptions) *SSHing {
 	}
 }
 
+// ============================================================================
+// Helpers
+// ============================================================================
+
+// readSSHNameList reads an RFC 4251 uint32-length-prefixed comma-separated name-list,
+// bounding allocation size to 64 KiB against malformed packets.
 func readSSHNameList(r io.Reader) (string, error) {
 	var length uint32
 	if err := binary.Read(r, binary.BigEndian, &length); err != nil {
@@ -78,6 +108,10 @@ func formatTopItems(nameList string, maxItems int) string {
 	}
 	return strings.Join(parts, "|")
 }
+
+// ============================================================================
+// Core Probing Logic
+// ============================================================================
 
 // Ping connects, exchanges SSH identification strings, and dissects the server's SSH_MSG_KEXINIT packet.
 func (s *SSHing) Ping(ctx context.Context) ProbeResult {
@@ -178,6 +212,7 @@ func (s *SSHing) Ping(ctx context.Context) ProbeResult {
 		}
 	}
 
+	// Layout of SSH binary packet: packet_length(4) | padding_length(1) | payload | random_padding.
 	paddingLen := int(packetBytes[0])
 	payloadLen := int(packetLen) - paddingLen - 1
 	if payloadLen <= 17 {

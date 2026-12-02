@@ -1,3 +1,14 @@
+// File: internal/printers/dashboard_render.go
+//
+// Objectives: Provide terminal-adaptive sparkline and multi-line latency bar chart
+// renderers for the single-target and multi-target TUI dashboards.
+// Core Components: modernSparkBlocks, legacySparkBlocks, shouldUseCompatGlyphs,
+// getSparkBlocks, renderLatencyBars, renderSparklineTrend, renderMultiLineBarChart.
+// Functionality & Data Flow: Detects terminal glyph capability via environment variables
+// and OS checks, normalizes recent RTT samples against either a global ceiling or local
+// min-max spread, applies latency color thresholds (cyan < 50ms, amber 50-150ms,
+// red >= 150ms, red '.' for failures), and returns Lip Gloss-styled strings.
+
 package printers
 
 import (
@@ -9,8 +20,14 @@ import (
 	"github.com/charmbracelet/lipgloss"
 )
 
+// ==================================================
+// GLYPH PALETTES & COMPATIBILITY DETECTION
+// ==================================================
+
 var (
+	// modernSparkBlocks provides 8-level Unicode fractional vertical block glyphs.
 	modernSparkBlocks = []rune{'\u2581', '\u2582', '\u2583', '\u2584', '\u2585', '\u2586', '\u2587', '\u2588'}
+	// legacySparkBlocks provides 3-level fallback glyphs for legacy Windows conhost consoles.
 	legacySparkBlocks = []rune{'_', '\u2584', '\u2588'}
 )
 
@@ -27,6 +44,7 @@ func shouldUseCompatGlyphs() bool {
 	if os.Getenv("NETPING_LEGACY_CONSOLE") == "0" {
 		return false
 	}
+	// Known modern Windows terminal emulators support full Unicode block elements.
 	if os.Getenv("WT_SESSION") != "" ||
 		os.Getenv("WT_PROFILE_ID") != "" ||
 		os.Getenv("TERM_PROGRAM") != "" ||
@@ -44,6 +62,7 @@ func shouldUseCompatGlyphs() bool {
 	return true
 }
 
+// getSparkBlocks returns the active sparkline glyph palette for the current console.
 func getSparkBlocks() []rune {
 	if shouldUseCompatGlyphs() {
 		return legacySparkBlocks
@@ -51,6 +70,12 @@ func getSparkBlocks() []rune {
 	return modernSparkBlocks
 }
 
+// ==================================================
+// SINGLE-LINE SPARKLINE & BAR RENDERERS
+// ==================================================
+
+// renderLatencyBars renders a fixed-width single-line bar series scaled against the peak
+// RTT in the visible window (with a 10ms floor) and right-aligned by leading spaces.
 func renderLatencyBars(rtts []float64, width int) string {
 	if width <= 0 {
 		return ""
@@ -61,6 +86,7 @@ func renderLatencyBars(rtts []float64, width int) string {
 		slice = rtts[dataLen-width:]
 	}
 
+	// Use at least 10ms ceiling so sub-millisecond jitter does not saturate full height.
 	maxVal := float64(10.0)
 	for _, v := range slice {
 		if v > maxVal {
@@ -99,6 +125,8 @@ func renderLatencyBars(rtts []float64, width int) string {
 	return b.String()
 }
 
+// renderSparklineTrend renders a fixed-width single-line sparkline normalized across the
+// local min-max range of positive RTT samples to highlight relative latency trends.
 func renderSparklineTrend(rtts []float64, width int) string {
 	if width <= 0 {
 		return ""
@@ -169,11 +197,18 @@ func renderSparklineTrend(rtts []float64, width int) string {
 	return b.String()
 }
 
+// ==================================================
+// MULTI-LINE BAR CHART RENDERER
+// ==================================================
+
+// renderMultiLineBarChart renders a vertical multi-row latency bar chart with labeled
+// millisecond Y-axis ticks and a horizontal baseline across plotWidth columns.
 func renderMultiLineBarChart(rtts []float64, plotWidth, height int) string {
 	if height < 3 {
 		height = 5
 	}
 
+	// Add 15% headroom above the observed max (minimum 10ms) so top bars have visual margin.
 	maxVal := float64(10.0)
 	for _, v := range rtts {
 		if v > maxVal {
@@ -182,6 +217,7 @@ func renderMultiLineBarChart(rtts []float64, plotWidth, height int) string {
 	}
 	maxVal = maxVal * 1.15
 
+	// Right-align samples into a fixed plotWidth buffer, marking unsampled slots as -1.
 	dataLen := len(rtts)
 	samples := make([]float64, plotWidth)
 	offset := plotWidth - dataLen
@@ -212,6 +248,7 @@ func renderMultiLineBarChart(rtts []float64, plotWidth, height int) string {
 				line.WriteString(" ")
 				continue
 			}
+			// Failed probes (0ms) draw a red baseline dot on the bottom row only.
 			if val == 0 {
 				if row == 0 {
 					line.WriteString(styleRed.Render("."))

@@ -2,18 +2,20 @@
 // running latency aggregates, uptime/downtime streak tracking, and immutable snapshot generation for netping.
 //
 // Objectives:
-//   - Calculate real-time latency aggregates (min, max, average, percentiles, packet loss) in O(1) time.
+//   - Calculate real-time latency aggregates (min, max, average, jitter, packet loss) in O(1) time.
 //   - Compute statistical interarrival network jitter compliant with RFC 3550.
-//   - Expose thread-safe immutable snapshots for TUI rendering, file exports, and REST APIs.
+//   - Track uptime/downtime streaks, DNS IP changes, and latest protocol diagnostics.
+//   - Expose thread-safe immutable snapshots (Snapshot, ViewSnapshot) for TUI rendering, file exports, and REST APIs.
 //
 // Core Components:
 //   - Statistics: Thread-safe operational state accumulating probe history, streaks, and metrics.
-//   - Snapshot: Immutable point-in-time representation safe for consumption without lock retention.
-//   - RecordProbe: Atomically updates counters, streak intervals, and jitter estimates.
+//   - Snapshot / ViewSnapshot: Immutable point-in-time representations safe for consumption without lock retention.
+//   - RecordSuccess / RecordSuccessWithDetails / RecordFailure / RecordFailureWithDowntime: Atomically update counters, streak intervals, and jitter estimates.
+//   - Finalize / Reset: Close active streaks at shutdown or reset runtime counters while preserving target identity.
 //
-// Data Flow:
+// Functionality & Data Flow:
 //
-//	Probe Execution -> Statistics.RecordProbe -> Mutex Write -> Jitter/Loss Math -> Snapshot() -> UI / Exporters.
+//	Probe Execution -> Statistics.Record* -> RWMutex Write -> Jitter/Streak/Loss Math -> Snapshot()/View() -> UI / Exporters.
 package stats
 
 import (
@@ -28,6 +30,12 @@ import (
 	"github.com/edsilegx/netping/pkg/consts"
 )
 
+// ==================================================
+// Core State & Constructor
+// ==================================================
+
+// Statistics holds thread-safe runtime telemetry, RTT aggregates, uptime/downtime streaks,
+// and latest protocol diagnostics for a single monitored target.
 type Statistics struct {
 	Mu                        sync.RWMutex
 	IP                        netip.Addr
@@ -82,6 +90,7 @@ type Statistics struct {
 	LatestCertExpiry          time.Time
 }
 
+// Options configures initial target metadata and display flags when constructing Statistics.
 type Options struct {
 	Hostname          string
 	IP                netip.Addr
@@ -94,6 +103,8 @@ type Options struct {
 	WithDiags         bool
 }
 
+// NewStatistics creates an initialized Statistics tracker for the target described by opts,
+// defaulting empty Protocol values to consts.TCP and recording the initial resolved IP entry.
 func NewStatistics(opts Options) *Statistics {
 	proto := opts.Protocol
 	if proto == "" {
@@ -121,18 +132,25 @@ func NewStatistics(opts Options) *Statistics {
 	}
 }
 
+// ==================================================
+// Thread-Safe Accessors & Target Metadata Mutators
+// ==================================================
+
+// IPStr returns the string representation of the current target IP address under RLock.
 func (s *Statistics) IPStr() string {
 	s.Mu.RLock()
 	defer s.Mu.RUnlock()
 	return s.IP.String()
 }
 
+// PortStr returns the target port formatted as a decimal string under RLock.
 func (s *Statistics) PortStr() string {
 	s.Mu.RLock()
 	defer s.Mu.RUnlock()
 	return fmt.Sprint(s.Port)
 }
 
+// SourceAddr returns the local socket address string if recorded, or an empty string otherwise.
 func (s *Statistics) SourceAddr() string {
 	s.Mu.RLock()
 	defer s.Mu.RUnlock()
@@ -142,48 +160,56 @@ func (s *Statistics) SourceAddr() string {
 	return s.LocalAddr.String()
 }
 
+// StartTimeFormatted returns the probe session start timestamp formatted with time.DateTime.
 func (s *Statistics) StartTimeFormatted() string {
 	s.Mu.RLock()
 	defer s.Mu.RUnlock()
 	return s.StartTime.Format(time.DateTime)
 }
 
+// EndTimeFormatted returns the probe session end timestamp formatted with time.DateTime.
 func (s *Statistics) EndTimeFormatted() string {
 	s.Mu.RLock()
 	defer s.Mu.RUnlock()
 	return s.EndTime.Format(time.DateTime)
 }
 
+// ProtocolStr returns the configured probe protocol name under RLock.
 func (s *Statistics) ProtocolStr() string {
 	s.Mu.RLock()
 	defer s.Mu.RUnlock()
 	return string(s.Protocol)
 }
 
+// RTTStr returns the latest RTT formatted to three decimal places under RLock.
 func (s *Statistics) RTTStr() string {
 	s.Mu.RLock()
 	defer s.Mu.RUnlock()
 	return fmt.Sprintf("%.3f", s.LatestRTT)
 }
 
+// HostnameCopy returns a thread-safe copy of the target hostname.
 func (s *Statistics) HostnameCopy() string {
 	s.Mu.RLock()
 	defer s.Mu.RUnlock()
 	return s.Hostname
 }
 
+// IsDestIP reports whether the target was specified directly as an IP address rather than a hostname.
 func (s *Statistics) IsDestIP() bool {
 	s.Mu.RLock()
 	defer s.Mu.RUnlock()
 	return s.DestIsIP
 }
 
+// IsDestDown reports whether the target is currently in a downtime streak.
 func (s *Statistics) IsDestDown() bool {
 	s.Mu.RLock()
 	defer s.Mu.RUnlock()
 	return s.DestWasDown
 }
 
+// SetEndTime updates the session end timestamp under write lock.
 func (s *Statistics) SetEndTime(t time.Time) {
 	s.Mu.Lock()
 	defer s.Mu.Unlock()
@@ -195,14 +221,17 @@ func (s *Statistics) PrepareForPrintStats(calc func([]float32) RTTResult) {
 	s.Mu.Lock()
 	defer s.Mu.Unlock()
 
+	// Fold any currently active streak into LongestDowntime/LongestUptime so printed summaries reflect live state.
 	if s.DestWasDown && !s.StartOfDowntime.IsZero() {
 		setLongestDurationLocked(s.StartOfDowntime, time.Since(s.StartOfDowntime), &s.LongestDowntime)
 	} else if !s.StartOfUptime.IsZero() {
 		setLongestDurationLocked(s.StartOfUptime, time.Since(s.StartOfUptime), &s.LongestUptime)
 	}
+	// Pass a clone so percentile calculators that sort in-place cannot mutate s.RTT.
 	s.RTTResults = calc(slices.Clone(s.RTT))
 }
 
+// IncrementRetriedHostnameLookups atomically increments and returns the retried DNS lookup counter.
 func (s *Statistics) IncrementRetriedHostnameLookups() uint {
 	s.Mu.Lock()
 	defer s.Mu.Unlock()
@@ -210,10 +239,12 @@ func (s *Statistics) IncrementRetriedHostnameLookups() uint {
 	return s.RetriedHostnameLookups
 }
 
+// UpdateResolvedIP updates the active target IP and appends to HostnameChanges when the IP changes.
 func (s *Statistics) UpdateResolvedIP(newIP netip.Addr, now time.Time) {
 	s.Mu.Lock()
 	defer s.Mu.Unlock()
 	s.IP = newIP
+	// Deduplicate consecutive identical resolutions so only actual IP transitions are recorded.
 	if len(s.HostnameChanges) == 0 || s.HostnameChanges[len(s.HostnameChanges)-1].Addr != newIP {
 		s.HostnameChanges = append(s.HostnameChanges, HostnameChange{
 			Addr: newIP,
@@ -221,6 +252,10 @@ func (s *Statistics) UpdateResolvedIP(newIP netip.Addr, now time.Time) {
 		})
 	}
 }
+
+// ==================================================
+// Auxiliary Telemetry & Snapshot Types
+// ==================================================
 
 // RTTResult holds statistics for round-trip times (RTT) results.
 type RTTResult struct {
@@ -277,6 +312,10 @@ type Snapshot struct {
 	StartTime             time.Time `json:"start_time"`
 }
 
+// ==================================================
+// Probe Recording & Streak Lifecycle
+// ==================================================
+
 // RecordSuccess updates statistics for a successful probe in O(1) time.
 func (s *Statistics) RecordSuccess(rtt float32, now time.Time) {
 	s.Mu.Lock()
@@ -284,6 +323,8 @@ func (s *Statistics) RecordSuccess(rtt float32, now time.Time) {
 	s.recordSuccessLocked(rtt, now)
 }
 
+// recordSuccessLocked updates RTT aggregates, RFC 3550 jitter, and the bounded RTT history window.
+// Caller must hold s.Mu.Lock().
 func (s *Statistics) recordSuccessLocked(rtt float32, now time.Time) {
 	s.TotalSuccessfulProbes++
 	s.Successful++
@@ -315,11 +356,13 @@ func (s *Statistics) recordSuccessLocked(rtt float32, now time.Time) {
 	}
 	s.LatestRTT = rtt
 	s.RTT = append(s.RTT, rtt)
+	// Cap retained RTT samples at 5000 entries to bound memory during long-running probe sessions.
 	if len(s.RTT) > 5000 {
 		s.RTT = s.RTT[len(s.RTT)-5000:]
 	}
 }
 
+// setLongestDurationLocked updates lt in place if duration exceeds the previously recorded maximum.
 func setLongestDurationLocked(startTime time.Time, duration time.Duration, lt *LongestTime) {
 	if duration > lt.Duration {
 		lt.Start = startTime
@@ -354,6 +397,7 @@ func (s *Statistics) RecordSuccessWithDetails(
 	s.LatestHTTPStatus = httpStatus
 	s.LatestCertExpiry = certExpiry
 
+	// Transition from down to up under the same lock so downtime totals and LongestDown stay consistent.
 	if s.DestWasDown {
 		s.DestWasDown = false
 		downDuration = now.Sub(s.StartOfDowntime)
@@ -393,6 +437,7 @@ func (s *Statistics) RecordFailureWithDowntime(reason string, now time.Time) (on
 	s.LastUnsuccessfulProbe = now
 	s.LastFailureReason = reason
 
+	// Mark downtime start only on the initial transition into the down state.
 	if !s.DestWasDown {
 		s.DestWasDown = true
 		s.StartOfDowntime = now
@@ -421,6 +466,10 @@ func (s *Statistics) Finalize(now time.Time) {
 		setLongestDurationLocked(s.StartOfUptime, upDuration, &s.LongestUp)
 	}
 }
+
+// ==================================================
+// Snapshot Views & Reset
+// ==================================================
 
 // ViewSnapshot provides a complete immutable copy of Statistics safe for concurrent rendering/export without holding locks.
 type ViewSnapshot struct {
@@ -498,15 +547,17 @@ func (s *Statistics) View() ViewSnapshot {
 		LongestUp:                 s.LongestUp,
 		LongestDown:               s.LongestDown,
 		RetriedHostnameLookups:    s.RetriedHostnameLookups,
-		HostnameChanges:           slices.Clone(s.HostnameChanges),
-		RTTResults:                s.RTTResults,
-		RTT:                       slices.Clone(s.RTT),
-		Jitter:                    s.Jitter,
-		StartTime:                 s.StartTime,
-		EndTime:                   s.EndTime,
+		// Clone slices so consumers reading the ViewSnapshot cannot race with subsequent probe writes.
+		HostnameChanges: slices.Clone(s.HostnameChanges),
+		RTTResults:      s.RTTResults,
+		RTT:             slices.Clone(s.RTT),
+		Jitter:          s.Jitter,
+		StartTime:       s.StartTime,
+		EndTime:         s.EndTime,
 	}
 }
 
+// localAddrStr formats an optional net.Addr safely, returning "" when nil.
 func localAddrStr(addr net.Addr) string {
 	if addr == nil {
 		return ""

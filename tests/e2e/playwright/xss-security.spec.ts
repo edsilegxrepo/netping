@@ -1,9 +1,46 @@
+/**
+ * @file xss-security.spec.ts
+ *
+ * Objectives:
+ *   End-to-end Playwright security verification covering DOM XSS neutralization in
+ *   telemetry rendering, self-contained `/docs` asset serving with strict HTTP
+ *   security headers, export path-traversal sandboxing, and method enforcement.
+ *
+ * Core Components:
+ *   - `test.describe('Phase 0 XSS Neutralization & Security Headers')`:
+ *     Lifecycle-managed suite running against an authenticated `ManagedServer`.
+ *
+ * Functionality & Data Flow:
+ *   Tests authenticate via `#authModal`, intercept `/api/v1/stream*` with Playwright
+ *   route mocking to inject crafted `<img onerror>` / `<script>` payloads into live
+ *   SSE events, inspect rendered DOM tables/legends/canvas tooltips, verify `/docs`
+ *   network isolation and headers, and test `#exportModal` + `/api/v1/reset` guards.
+ *
+ * Test Strategy:
+ *   - Mocks & Fixtures: Uses `page.route` on `/api/v1/stream*` to deterministically
+ *     deliver multi-target SSE events containing HTML/JS injection payloads alongside
+ *     a benign target, while backend HTTP/auth/export checks hit the real server.
+ *   - Key Assertions: Zero `dialog` alerts and `window.__xssExecuted === undefined`,
+ *     zero injected `<img>`/`<script>` nodes in `#logTableBody`, `#fleetTableBody`,
+ *     `#chartLegend`, and `#chartTooltip` (all payloads escaped as visible text);
+ *     `/docs` enforces 401 when unauthenticated, returns `nosniff`, `X-Frame-Options`,
+ *     and `Content-Security-Policy`, and makes zero external/CDN network requests.
+ *   - Edge & Failure Cases: Path traversal (`../escape.json`) inside `#exportModal`
+ *     returns a 403 sandbox toast without closing the modal, and `GET /api/v1/reset`
+ *     is rejected with 405 Method Not Allowed while `POST /api/v1/reset` succeeds.
+ */
+
 import { expect, test } from '@playwright/test';
 import { ManagedServer, startNetpingTriggerServer } from './helpers';
+
+// ==================================================
+// XSS Neutralization & Security Headers E2E Suite
+// ==================================================
 
 test.describe('Phase 0 XSS Neutralization & Security Headers', () => {
   let srv: ManagedServer;
 
+  // Spin up an authenticated server before each security test for isolated state.
   test.beforeEach(async () => {
     srv = await startNetpingTriggerServer({ enableAuth: true });
   });
@@ -13,6 +50,10 @@ test.describe('Phase 0 XSS Neutralization & Security Headers', () => {
       await srv.stop();
     }
   });
+
+  // ==================================================
+  // 1. SSE Payload XSS Neutralization (DOM & Tooltip)
+  // ==================================================
 
   test('renders malicious HTML/JS probe diagnostics as safe text with zero script execution', async ({ page, request }) => {
     let dialogFired = false;
@@ -104,6 +145,10 @@ test.describe('Phase 0 XSS Neutralization & Security Headers', () => {
     expect(await page.evaluate(() => (window as unknown as Record<string, unknown>).__xssExecuted)).toBeUndefined();
   });
 
+  // ==================================================
+  // 2. Self-Contained /docs & HTTP Security Headers
+  // ==================================================
+
   test('/docs is self-contained with zero external network requests and strict security headers', async ({ page, request }) => {
     // When auth is enabled, unauthenticated /docs must be rejected with 401.
     const unauthResp = await request.get(`${srv.baseURL}/docs`);
@@ -139,6 +184,10 @@ test.describe('Phase 0 XSS Neutralization & Security Headers', () => {
     await expect(page.locator('body')).toContainText('netping');
     expect(externalURLs).toEqual([]);
   });
+
+  // ==================================================
+  // 3. Export Sandbox Traversal & POST-Only Reset Guard
+  // ==================================================
 
   test('rejects path traversal inside #exportModal and enforces POST-only telemetry reset', async ({ page, request }) => {
     await page.goto(srv.baseURL);

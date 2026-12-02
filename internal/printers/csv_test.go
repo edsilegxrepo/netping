@@ -1,3 +1,11 @@
+// File: internal/printers/csv_test.go
+//
+// Test Strategy:
+//   - Uses t.TempDir() isolated files to test CSVPrinter and TSVPrinter initialization.
+//   - Verifies probe header columns and Reply row formatting via encoding/csv reader.
+//   - Verifies summary statistics row count (25 Metric/Value rows) written to *_stats.csv.
+//   - Verifies tab-delimited TSV output formatting across probe and stats lifecycle hooks.
+
 package printers
 
 import (
@@ -11,6 +19,10 @@ import (
 	"github.com/edsilegx/netping/pkg/stats"
 	"github.com/stretchr/testify/assert"
 )
+
+// ==================================================
+// CSV Initialization & Probe Recording Tests
+// ==================================================
 
 func TestNewCSVPrinter(t *testing.T) {
 	tempDir := t.TempDir()
@@ -65,6 +77,10 @@ func TestWriteRecord(t *testing.T) {
 	assert.Equal(t, record, readRecord)
 }
 
+// ==================================================
+// Statistics Export Tests
+// ==================================================
+
 func TestWriteStatistics(t *testing.T) {
 	tempDir := t.TempDir()
 	probeFilename := filepath.Join(tempDir, "test_stats_data.csv")
@@ -105,6 +121,10 @@ func TestWriteStatistics(t *testing.T) {
 
 	assert.Equal(t, 25, recordCount)
 }
+
+// ==================================================
+// TSV Delimiter Tests
+// ==================================================
 
 func TestTSVPrinter(t *testing.T) {
 	tempDir := t.TempDir()

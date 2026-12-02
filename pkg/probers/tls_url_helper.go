@@ -1,3 +1,19 @@
+// File: pkg/probers/tls_url_helper.go
+//
+// Objectives:
+//   - Centralize TLS configuration cloning and minimum-version enforcement across all TLS-capable probers.
+//   - Normalize HTTP/HTTPS URL construction and port injection with IPv6 literal bracketing.
+//
+// Core Components:
+//   - buildProberTLSConfig: Builds per-probe tls.Config enforcing TLS 1.2+ and honoring user overrides.
+//   - buildHTTPTargetURL: Formats scheme, host/IPv6 literal, optional port, and path suffix.
+//   - parseOrBuildHTTPURL: Parses raw URIs or host/IP fallbacks and conditionally injects a port.
+//
+// Functionality & Data Flow:
+//
+//	Caller Options -> buildProberTLSConfig -> Cloned *tls.Config (SNI, MinVersion >= TLS 1.2, SkipVerify)
+//	Raw URI / Host / IP / Port -> parseOrBuildHTTPURL / buildHTTPTargetURL -> Normalized URL
+
 package probers
 
 import (
@@ -9,9 +25,14 @@ import (
 	"strings"
 )
 
+// ==================================================
+// TLS Configuration Helpers
+// ==================================================
+
 // buildProberTLSConfig returns a TLS configuration enforcing TLS 1.2+ by default while honoring
 // an optional user-supplied base config (custom RootCAs/client certs) and explicit SkipVerify toggle.
 func buildProberTLSConfig(serverName string, skipVerify bool, base *tls.Config) *tls.Config {
+	// Clone caller-supplied config so per-prober ServerName/MinVersion tweaks never mutate shared state.
 	var cfg *tls.Config
 	if base != nil {
 		cfg = base.Clone()
@@ -31,6 +52,10 @@ func buildProberTLSConfig(serverName string, skipVerify bool, base *tls.Config) 
 	}
 	return cfg
 }
+
+// ==================================================
+// URL Formatting & Parsing Helpers
+// ==================================================
 
 // buildHTTPTargetURL safely formats an HTTP(S) URL including bracketed IPv6 literals.
 func buildHTTPTargetURL(scheme, host string, port uint16, includePort bool, suffix string) string {

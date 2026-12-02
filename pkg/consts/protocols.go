@@ -1,6 +1,25 @@
+// File: pkg/consts/protocols.go
+//
+// Objectives:
+//   - Map canonical Protocol identifiers to their IANA/standard default TCP/UDP ports.
+//   - Normalize user-supplied protocol names, aliases, and URI schemes into canonical Protocols.
+//
+// Core Components:
+//   - protocolDefaultPorts: Canonical port lookup table across all 60 supported protocols.
+//   - protocolAliases: Lowercase alias and URI-scheme mapping table.
+//   - GetDefaultPort / NormalizeProtocol / AllProtocols: Public resolution and enumeration helpers.
+//
+// Functionality & Data Flow:
+//
+//	User Input / URI Scheme -> NormalizeProtocol (lowercase + trim) -> protocolAliases -> GetDefaultPort
+
 package consts
 
 import "strings"
+
+// ==================================================
+// Default Port & Alias Lookup Tables
+// ==================================================
 
 // protocolDefaultPorts maps each protocol to its canonical default port.
 var protocolDefaultPorts = map[Protocol]uint16{
@@ -209,6 +228,10 @@ var protocolAliases = map[string]Protocol{
 	"hcvault":         VAULT,
 }
 
+// ==================================================
+// Protocol Resolution & Enumeration Helpers
+// ==================================================
+
 // GetDefaultPort returns the standard default port for a protocol.
 func GetDefaultPort(p Protocol) uint16 {
 	if port, ok := protocolDefaultPorts[p]; ok {
@@ -223,6 +246,7 @@ func NormalizeProtocol(input string) (Protocol, uint16, bool) {
 	if p, ok := protocolAliases[norm]; ok {
 		return p, GetDefaultPort(p), true
 	}
+	// Fall back to TCP:443 with ok=false so callers can detect unrecognized schemes.
 	return TCP, 443, false
 }
 

@@ -1,3 +1,21 @@
+// File: pkg/probers/redis.go
+//
+// Objectives:
+//   Provide active RESP protocol health probing for Redis and Valkey servers,
+//   including optional TLS, AUTH authentication, PING verification, and bounded
+//   INFO metadata extraction.
+//
+// Core Components:
+//   - RedisOptions & Redising: Configuration and Pinger implementation.
+//   - NewRedising: Constructor applying default ports (6379/6380) and dialer.
+//   - RESP Helpers: readRESPBulkString and parseRedisInfo with safety caps.
+//
+// Functionality & Data Flow:
+//   1. Ping connects via TCP or TLS and optionally issues a RESP AUTH command.
+//   2. It sends RESP PING to measure RTT and validate liveness (+PONG or -NOAUTH).
+//   3. It follows up with INFO (under a half-timeout deadline) to parse server
+//      version, mode, role, connected clients, memory usage, and uptime.
+
 package probers
 
 import (
@@ -13,6 +31,11 @@ import (
 	"time"
 )
 
+// ==================================================
+// Types & Configuration
+// ==================================================
+
+// RedisOptions configures a Redising prober for a target Redis or Valkey server.
 type RedisOptions struct {
 	Hostname   string
 	IP         netip.Addr
@@ -37,6 +60,10 @@ type Redising struct {
 	timeout    time.Duration
 	dialer     *net.Dialer
 }
+
+// ==================================================
+// Constructor
+// ==================================================
 
 // NewRedising constructs a new Redis prober.
 func NewRedising(opts RedisOptions) *Redising {
@@ -66,6 +93,10 @@ func NewRedising(opts RedisOptions) *Redising {
 		dialer:     d,
 	}
 }
+
+// ==================================================
+// RESP Parsing Helpers & Safety Limits
+// ==================================================
 
 const (
 	maxRESPBulkLen    = 1 << 20 // 1 MiB cap against malicious oversized bulk strings
@@ -113,6 +144,10 @@ func parseRedisInfo(infoStr string) map[string]string {
 	}
 	return info
 }
+
+// ==================================================
+// Probe Execution
+// ==================================================
 
 // Ping connects to Redis, optionally authenticates, sends RESP PING & INFO, and extracts rich server diagnostics.
 func (r *Redising) Ping(ctx context.Context) ProbeResult {
@@ -201,6 +236,7 @@ func (r *Redising) Ping(ctx context.Context) ProbeResult {
 	}
 
 	cleanLine := strings.TrimSpace(line)
+	// Accept -NOAUTH as reachable when probing password-protected instances without credentials.
 	if cleanLine != "+PONG" && !strings.Contains(cleanLine, "PONG") && !strings.HasPrefix(cleanLine, "-NOAUTH") {
 		return ProbeResult{
 			LocalAddr: conn.LocalAddr(),

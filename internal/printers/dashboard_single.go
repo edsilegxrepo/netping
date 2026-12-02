@@ -1,3 +1,15 @@
+// File: internal/printers/dashboard_single.go
+//
+// Objectives: Implement the Bubble Tea tea.Model (singleDashboardModel) for live
+// single-target probing telemetry, multi-line latency chart rendering, event logging,
+// and interactive data export.
+// Core Components: singleDashboardModel, newSingleDashboardModel, Init, Update, View.
+// Functionality & Data Flow: Initializes from an initial Statistics snapshot and
+// current terminal size; Update processes WindowSizeMsg, KeyMsg (quit and two-stage
+// export modal), 1-second tickMsg, exportResultMsg, and singleProbeMsg (maintaining
+// a 120-sample RTT window, 100-line log ring, and bounded probeHistory). View renders
+// a fixed-height bordered dashboard frame that clamps event log lines to avoid scroll.
+
 package printers
 
 import (
@@ -15,6 +27,11 @@ import (
 	"golang.org/x/term"
 )
 
+// ==================================================
+// MODEL & CONSTRUCTOR
+// ==================================================
+
+// singleDashboardModel holds the Bubble Tea UI state for single-target live probing.
 type singleDashboardModel struct {
 	target         string
 	port           uint16
@@ -35,6 +52,8 @@ type singleDashboardModel struct {
 	flashTime      time.Time
 }
 
+// newSingleDashboardModel constructs a singleDashboardModel initialized with a cloned
+// stats snapshot and the current stdout terminal dimensions (defaulting to 80x24).
 func newSingleDashboardModel(target string, port uint16, protocol string, initialStats *stats.Statistics) *singleDashboardModel {
 	st := cloneStats(initialStats)
 	w, h, err := term.GetSize(int(os.Stdout.Fd()))
@@ -57,12 +76,19 @@ func newSingleDashboardModel(target string, port uint16, protocol string, initia
 	}
 }
 
+// ==================================================
+// BUBBLE TEA LIFECYCLE
+// ==================================================
+
+// Init starts the 1-second tick timer that keeps elapsed duration and flash messages fresh.
 func (m *singleDashboardModel) Init() tea.Cmd {
 	return tea.Tick(time.Second, func(t time.Time) tea.Msg {
 		return tickMsg(t)
 	})
 }
 
+// Update handles terminal resizes, keyboard shortcuts, export modal state transitions,
+// export completion notifications, timer ticks, and incoming singleProbeMsg updates.
 func (m *singleDashboardModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	switch msg := msg.(type) {
 	case tea.WindowSizeMsg:
@@ -115,6 +141,7 @@ func (m *singleDashboardModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				m.modalState = modalNone
 				return m, nil
 			case tea.KeyEnter:
+				// Capture immutable copies of stats and history before running disk I/O off the UI thread.
 				target := m.target
 				port := m.port
 				proto := m.protocol
@@ -177,6 +204,7 @@ func (m *singleDashboardModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if !msg.isSuccess {
 			rttVal = 0
 		}
+		// Keep a sliding window of the latest 120 RTT samples for bar-chart rendering.
 		m.recentRTTs = append(m.recentRTTs, rttVal)
 		if len(m.recentRTTs) > 120 {
 			m.recentRTTs = m.recentRTTs[1:]
@@ -249,6 +277,12 @@ func (m *singleDashboardModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	return m, nil
 }
 
+// ==================================================
+// VIEW RENDERING
+// ==================================================
+
+// View renders the single-target dashboard frame, enforcing minimum viewport bounds and
+// clamping the probe event log height so the outer box never overflows the terminal.
 func (m *singleDashboardModel) View() string {
 	if m.quitting {
 		return ""
@@ -263,6 +297,7 @@ func (m *singleDashboardModel) View() string {
 		h = 24
 	}
 
+	// Guard against narrow/short viewports where multi-column cards and charts would wrap and scroll.
 	if w < 60 || h < 12 {
 		warnStyle := lipgloss.NewStyle().
 			Border(lipgloss.RoundedBorder()).
@@ -354,6 +389,7 @@ func (m *singleDashboardModel) View() string {
 				continue
 			}
 			partLen := lipgloss.Width(partTrim)
+			// Wrap onto a new indented line only at segment boundaries to keep ANSI colors intact.
 			if currentLen+partLen+3 > innerW && currentLine != hdr {
 				lines = append(lines, ansi.Truncate(currentLine, innerW, ""))
 				currentLine = indent + styleCyan.Render(partTrim)

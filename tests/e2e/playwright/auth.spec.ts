@@ -1,9 +1,46 @@
+/**
+ * @file auth.spec.ts
+ *
+ * Objectives:
+ *   End-to-end Playwright verification of the netping Web Dashboard Security Guard
+ *   authentication modal, HttpOnly session lifecycle, rate limiting, and TLS cookie flags.
+ *
+ * Core Components:
+ *   - `test.describe('Phase 0 ctop-Style Authentication UI & Session Security')`:
+ *     Lifecycle-managed suite spawning isolated `ManagedServer` instances per test.
+ *   - Cookie/DOM assertions verifying `#authModal`, `#logoutBtn`, `#statusText`,
+ *     and browser cookie-jar flags (`httpOnly`, `sameSite`, `secure`).
+ *
+ * Functionality & Data Flow:
+ *   Each test starts a fresh `netping --trigger-mode` process with `--web-auth-token`
+ *   via `startNetpingTriggerServer`, exercises browser interactions and direct REST calls
+ *   against `/api/v1/auth/login`, `/api/v1/trigger`, `/api/v1/metrics`, and `/api/v1/stream`,
+ *   and tears down the server after each test.
+ *
+ * Test Strategy:
+ *   - Fixtures & Isolation: Uses `startNetpingTriggerServer({ enableAuth: true })` with
+ *     ephemeral ports and local TCP echo targets; dedicated tests restart the server with
+ *     `sessionTimeoutSec: 2` or `enableTLS: true`.
+ *   - Key Assertions: Unauthenticated 401 gating with zero premature SSE/metrics calls,
+ *     invalid token rejection, `HttpOnly` + `SameSite=Strict` cookie issuance invisible to
+ *     `document.cookie`, live REST trigger -> SSE table update, reload persistence, and
+ *     session revocation on `#logoutBtn` click.
+ *   - Edge & Security Cases: Brute-force 429 rate limiting, URL `?token=`/`?auth=`
+ *     query-parameter rejection (401 Zero-Leak policy), automatic idle re-lock after
+ *     `--session-timeout 2`, and `Secure` cookie flag enforcement over self-signed HTTPS.
+ */
+
 import { expect, test } from '@playwright/test';
 import { ManagedServer, startNetpingTriggerServer } from './helpers';
+
+// ==================================================
+// Authentication & Session Security E2E Suite
+// ==================================================
 
 test.describe('Phase 0 ctop-Style Authentication UI & Session Security', () => {
   let srv: ManagedServer;
 
+  // Spin up a fresh authenticated server per test for clean rate-limit and session state.
   test.beforeEach(async () => {
     srv = await startNetpingTriggerServer({ enableAuth: true });
   });
@@ -13,6 +50,10 @@ test.describe('Phase 0 ctop-Style Authentication UI & Session Security', () => {
       await srv.stop();
     }
   });
+
+  // ==================================================
+  // 1. Core Cookie Auth, Live SSE & Logout Flow
+  // ==================================================
 
   test('gates unauthenticated dashboard with #authModal, authenticates with HttpOnly cookie, unlocks SSE telemetry, and locks on logout', async ({ page, request }) => {
     // 1. Direct API endpoints must reject unauthenticated browser requests with 401.
@@ -93,6 +134,10 @@ test.describe('Phase 0 ctop-Style Authentication UI & Session Security', () => {
     await expect(authModal).toBeVisible();
   });
 
+  // ==================================================
+  // 2. Login Brute-Force Rate Limiting
+  // ==================================================
+
   test('rate-limits repeated invalid login attempts with 429', async ({ request }) => {
     let sawRateLimit = false;
     for (let i = 0; i < 8; i++) {
@@ -107,6 +152,10 @@ test.describe('Phase 0 ctop-Style Authentication UI & Session Security', () => {
     }
     expect(sawRateLimit).toBe(true);
   });
+
+  // ==================================================
+  // 3. Zero-Leak Query Token Policy & Idle Session Timeout
+  // ==================================================
 
   test('rejects URL ?token= / ?auth= query tokens with 401 and auto-locks on accelerated --session-timeout', async ({ browser, request }) => {
     // 1. Query-string credentials must be rejected across UI and API routes (Zero-Leak policy).
@@ -139,6 +188,10 @@ test.describe('Phase 0 ctop-Style Authentication UI & Session Security', () => {
       await page.close();
     }
   });
+
+  // ==================================================
+  // 4. HTTPS TLS Secure Cookie & Telemetry Flow
+  // ==================================================
 
   test('enforces Secure cookie, auth unlock, and live SSE telemetry over HTTPS TLS (--web-tls-cert / --web-tls-key)', async ({ browser }) => {
     await srv.stop();

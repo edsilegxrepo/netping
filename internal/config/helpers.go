@@ -1,3 +1,18 @@
+// File: internal/config/helpers.go
+//
+// Objectives:
+//   - Normalize target hosts, ports, URIs, and protocol aliases into TargetDef pools.
+//   - Expand MongoDB SRV cluster endpoints via DNS SRV lookups.
+//   - Render categorized CLI usage/version output and check GitHub releases for updates.
+//
+// Core Components:
+//   - ResolveTargetPool / ResolveProtocolAndPort / ResolveMongoSRV: Multi-target and protocol resolution pipeline.
+//   - PrintUsage / PrintVersion / CheckForUpdatesURL: CLI help, version reporting, and update checker.
+//
+// Functionality & Data Flow:
+//
+//	(--host, --port, --uri, --protocol) -> ResolveTargetPool -> []TargetDef (1-to-1, Cartesian, or SRV-expanded).
+
 package config
 
 import (
@@ -15,6 +30,10 @@ import (
 	"github.com/edsilegx/netping/pkg/consts"
 )
 
+// ==================================================
+// Build Version & Repository Constants
+// ==================================================
+
 // version is set at compile time via the Makefile
 var version = "dev"
 
@@ -31,6 +50,10 @@ const (
 	owner = "edsilegx"
 	repo  = "netping"
 )
+
+// ==================================================
+// Target, Port & Protocol Resolution
+// ==================================================
 
 // convertAndValidatePort validates and returns the TCP/UDP port
 func convertAndValidatePort(port string) (uint16, error) {
@@ -312,6 +335,10 @@ func ResolveTargetPool(hostStr, portStr, uriStr, protoStr, serviceName string) (
 	return targets, nil
 }
 
+// ==================================================
+// CLI Help, Version & Update Check
+// ==================================================
+
 // PrintUsage prints how netping should be run with clean categorized sections to the given writer
 func PrintUsage(w io.Writer) {
 	usageText := fmt.Sprintf(`
@@ -414,6 +441,7 @@ GENERAL:
 	_, _ = fmt.Fprint(w, usageText)
 }
 
+// usage prints CLI help to stdout and exits with ExitUsageError.
 func usage() {
 	PrintUsage(os.Stdout)
 	os.Exit(consts.ExitUsageError)

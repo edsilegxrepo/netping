@@ -1,9 +1,28 @@
+// File: pkg/auth/session.go
+//
+// Objectives:
+//   - Maintain bounded, thread-safe authenticated browser sessions in memory.
+//   - Enforce both idle inactivity timeouts and absolute maximum session lifetimes.
+//
+// Core Components:
+//   - Session: Immutable-ID session record holding creation and last-seen timestamps.
+//   - SessionStore: RWMutex-synchronized store with FIFO/LRU order tracking and capacity eviction.
+//
+// Functionality & Data Flow:
+//
+//	CreateSession -> cleanupExpiredLocked -> LRU evict if >= maxEntries -> store & append order
+//	ValidateSession -> check expiration -> refresh LastSeen & move ID to tail of LRU slice
+
 package auth
 
 import (
 	"sync"
 	"time"
 )
+
+// ==================================================
+// Constants & Types
+// ==================================================
 
 const (
 	// DefaultSessionMaxEntries bounds concurrent active browser sessions via LRU eviction.
@@ -30,6 +49,10 @@ type SessionStore struct {
 	absoluteTTL time.Duration
 	idleTTL     time.Duration
 }
+
+// ==================================================
+// Constructor & Lifecycle Operations
+// ==================================================
 
 // NewSessionStore creates a SessionStore using the given idle timeout (<= 0 disables idle timeout).
 func NewSessionStore(idleTTL time.Duration) *SessionStore {
@@ -146,6 +169,11 @@ func (s *SessionStore) Count() int {
 	return len(s.sessions)
 }
 
+// ==================================================
+// Internal Locked Helpers (Caller Holds s.mu.Lock/RLock)
+// ==================================================
+
+// isExpiredLocked reports whether sess has exceeded either the absolute or idle TTL at now.
 func (s *SessionStore) isExpiredLocked(sess *Session, now time.Time) bool {
 	if s.absoluteTTL > 0 && now.Sub(sess.CreatedAt) > s.absoluteTTL {
 		return true
@@ -156,6 +184,7 @@ func (s *SessionStore) isExpiredLocked(sess *Session, now time.Time) bool {
 	return false
 }
 
+// cleanupExpiredLocked purges all expired sessions from the store and LRU order slice.
 func (s *SessionStore) cleanupExpiredLocked(now time.Time) {
 	for id, sess := range s.sessions {
 		if s.isExpiredLocked(sess, now) {
@@ -164,6 +193,7 @@ func (s *SessionStore) cleanupExpiredLocked(now time.Time) {
 	}
 }
 
+// removeLocked deletes a session ID from both the lookup map and the LRU order slice.
 func (s *SessionStore) removeLocked(id string) {
 	delete(s.sessions, id)
 	for i, sid := range s.order {
@@ -174,6 +204,7 @@ func (s *SessionStore) removeLocked(id string) {
 	}
 }
 
+// touchOrderLocked promotes an active session ID to the most-recently-used tail of s.order.
 func (s *SessionStore) touchOrderLocked(id string) {
 	for i, sid := range s.order {
 		if sid == id {

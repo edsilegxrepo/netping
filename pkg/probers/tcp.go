@@ -1,3 +1,18 @@
+// File: pkg/probers/tcp.go
+//
+// Objectives:
+//   - Measure Layer-4 TCP three-way handshake (SYN -> SYN-ACK) round-trip latency.
+//   - Optionally send an application payload and validate an expected response substring.
+//
+// Core Components:
+//   - TCPOptions: Target addressing, timeout, dialer, socket fast-close, and payload expectations.
+//   - Tcping: Pinger implementation executing TCP connect and optional payload exchange.
+//
+// Functionality & Data Flow:
+//
+//	TCPOptions -> NewTcping -> Tcping.Ping(ctx) -> DialContext ("tcp") -> tuneTCPSocket
+//	-> [optional Write + Read ExpectData] -> ProbeResult
+
 package probers
 
 import (
@@ -10,8 +25,13 @@ import (
 	"time"
 )
 
+// ==================================================
+// Types & Configuration
+// ==================================================
+
 const tcp = "tcp"
 
+// TCPOptions configures a TCP connectivity and optional payload probe.
 type TCPOptions struct {
 	Hostname   string
 	IP         netip.Addr
@@ -23,6 +43,7 @@ type TCPOptions struct {
 	FastClose  bool
 }
 
+// Tcping implements Pinger for Layer-4 TCP SYN/ACK and optional banner probing.
 type Tcping struct {
 	dialer     *net.Dialer
 	hostname   string
@@ -34,6 +55,11 @@ type Tcping struct {
 	fastClose  bool
 }
 
+// ==================================================
+// Constructor & Helpers
+// ==================================================
+
+// NewTcping constructs a new TCP prober with a default dialer when none is supplied.
 func NewTcping(opts TCPOptions) Tcping {
 	d := opts.Dialer
 	if d == nil {
@@ -52,6 +78,7 @@ func NewTcping(opts TCPOptions) Tcping {
 	}
 }
 
+// address formats the dial target preferring resolved IP, then hostname, then loopback fallback.
 func (t *Tcping) address() string {
 	if t.ip.IsValid() {
 		return net.JoinHostPort(t.ip.String(), strconv.Itoa(int(t.port)))
@@ -62,6 +89,11 @@ func (t *Tcping) address() string {
 	return net.JoinHostPort("127.0.0.1", strconv.Itoa(int(t.port)))
 }
 
+// ==================================================
+// Probe Execution
+// ==================================================
+
+// Ping dials the TCP endpoint, tunes socket options, and optionally exchanges payloads.
 func (t Tcping) Ping(ctx context.Context) ProbeResult {
 	start := time.Now()
 	conn, err := t.dialer.DialContext(ctx, tcp, t.address())
@@ -73,6 +105,7 @@ func (t Tcping) Ping(ctx context.Context) ProbeResult {
 		}
 	}
 
+	// Apply TCP_NODELAY and optional SO_LINGER=0 RST close to avoid TIME_WAIT accumulation.
 	tuneTCPSocket(conn, t.fastClose)
 
 	defer func() { _ = conn.Close() }()

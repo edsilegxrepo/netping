@@ -1,3 +1,20 @@
+// File: pkg/probers/phase2_test.go
+//
+// Objectives:
+//   Verify Phase 2 connection-pooling and socket-tuning enhancements across
+//   SSOing, WinRMing, and low-level TCP socket/TTL helpers.
+//
+// Test Strategy:
+//   - What is tested: Persistent `http.Client` and `http.Transport` instance
+//     reuse across multiple Ping calls in SSOing and WinRMing, plus `tuneTCPSocket`
+//     and `setSocketTTL` execution on a live TCP socket descriptor.
+//   - Isolation & Fixtures: Uses `httptest.NewServer` mocks returning OIDC
+//     discovery JSON and `mockWSManIdentifyResponse` XML, and a local loopback
+//     `127.0.0.1:0` TCP listener for socket FD testing.
+//   - Key Assertions & Edge Cases: Uses `assert.Same` pointer equality to prove
+//     clients/transports are not recreated per probe, and checks zero errors from
+//     platform `SyscallConn().Control` TTL configuration.
+
 package probers
 
 import (
@@ -14,6 +31,12 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+// ==================================================
+// HTTP Client & Transport Reuse Tests
+// ==================================================
+
+// TestSSO_ReusesHTTPClientAndTransport ensures SSOing reuses its initialized
+// httpClient and transport pointers across consecutive Ping invocations.
 func TestSSO_ReusesHTTPClientAndTransport(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
@@ -46,6 +69,8 @@ func TestSSO_ReusesHTTPClientAndTransport(t *testing.T) {
 	assert.Same(t, initialTransport, sso.transport)
 }
 
+// TestWinRM_ReusesHTTPClientAndTransport ensures WinRMing reuses its initialized
+// httpClient and transport pointers across consecutive Ping invocations.
 func TestWinRM_ReusesHTTPClientAndTransport(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusOK)
@@ -76,6 +101,12 @@ func TestWinRM_ReusesHTTPClientAndTransport(t *testing.T) {
 	assert.Same(t, initialTransport, winrm.transport)
 }
 
+// ==================================================
+// Low-Level Socket Tuning & TTL Tests
+// ==================================================
+
+// TestSocketTuning_TCPSocketAndTTL verifies tuneTCPSocket and setSocketTTL
+// succeed on an active IPv4 TCP connection's underlying file descriptor.
 func TestSocketTuning_TCPSocketAndTTL(t *testing.T) {
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	require.NoError(t, err)

@@ -1,3 +1,11 @@
+// File: internal/printers/sqlite3_test.go
+//
+// Test Strategy:
+//   - Uses :memory: and t.TempDir() SQLite databases via modernc.org/sqlite for full isolation.
+//   - Verifies probe and stats table creation via sqlite_master metadata queries.
+//   - Confirms PrintProbeSuccess, PrintProbeFailure, and PrintStatistics persist expected columns.
+//   - Tests sanitizeTableName across hostnames, hyphens, IPv4 addresses, and leading-digit names.
+
 package printers
 
 import (
@@ -11,6 +19,10 @@ import (
 	"github.com/edsilegx/netping/pkg/stats"
 	"github.com/stretchr/testify/assert"
 )
+
+// ==================================================
+// Test Queries & Fixtures
+// ==================================================
 
 const (
 	probeDataQuery = `SELECT
@@ -57,6 +69,10 @@ const (
 		end_time
 		FROM %s WHERE type = ?`
 )
+
+// ==================================================
+// Database Initialization & Schema Tests
+// ==================================================
 
 func TestNewDatabasePrinter(t *testing.T) {
 	tempDB := filepath.Join(t.TempDir(), "test_db")
@@ -119,6 +135,10 @@ func TestNewDatabasePrinter(t *testing.T) {
 		})
 	}
 }
+
+// ==================================================
+// Probe & Statistics Persistence Tests
+// ==================================================
 
 func TestDatabasePrinter_PrintProbeSuccess(t *testing.T) {
 	db, err := NewDatabasePrinter("example.com", "443", ":memory:")
@@ -237,6 +257,10 @@ func TestDatabasePrinter_PrintStatistics(t *testing.T) {
 	}
 	assert.Equal(t, 1, records)
 }
+
+// ==================================================
+// Table Name Sanitization Tests
+// ==================================================
 
 func TestSanitizeTableName(t *testing.T) {
 	now := time.Now().Format(time.DateTime)

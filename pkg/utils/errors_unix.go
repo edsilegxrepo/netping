@@ -1,5 +1,19 @@
 //go:build unix
 
+// File: pkg/utils/errors_unix.go
+//
+// Objectives:
+//   - Map Unix/POSIX socket and permission errnos into standardized diagnostic error categories.
+//   - Provide platform-specific predicates for connection-refused and permission-denied failures.
+//
+// Core Components:
+//   - classifyPlatformErrno: Unwraps syscall.Errno values and maps Unix errnos to human-readable labels.
+//   - IsConnectionRefused / IsPermissionError: Cross-platform API implementations backed by golang.org/x/sys/unix.
+//
+// Functionality & Data Flow:
+//
+//	net/syscall Error -> errors.As(syscall.Errno) -> Unix Errno Switch -> Standardized Label or Boolean Predicate.
+
 package utils
 
 import (
@@ -10,8 +24,14 @@ import (
 	"golang.org/x/sys/unix"
 )
 
+// ==================================================
+// Unix Errno Classification & Predicates
+// ==================================================
+
+// classifyPlatformErrno inspects wrapped syscall.Errno values and returns a standardized Unix failure label.
 func classifyPlatformErrno(err error) (string, bool) {
 	var errno syscall.Errno
+	// Use errors.As so wrapped errors (e.g., *net.OpError -> *os.SyscallError -> syscall.Errno) are matched.
 	if !errors.As(err, &errno) {
 		return "", false
 	}

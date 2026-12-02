@@ -1,3 +1,19 @@
+// File: pkg/web/auth_handlers.go
+//
+// Objectives:
+//   - Implement ctop-aligned bearer-token login, logout, and status HTTP endpoints with HttpOnly session cookies.
+//   - Enforce centralized security middleware (headers, CORS allowlist, path-traversal guard, Zero-Leak query ban, TLS gate).
+//   - Confine host-side report exports strictly inside the configured --web-export-dir allowlist after symlink resolution.
+//
+// Core Components:
+//   - handleAuthLogin / handleAuthLogout / handleAuthStatus: Session lifecycle handlers backed by auth.SessionStore and LoginRateLimiter.
+//   - securityMiddleware / requestHasValidCredentials: Request-level authentication, CORS, and transport-security enforcement.
+//   - resolveSandboxedExportPath: Symlink-safe path canonicalization for host-side exports.
+//
+// Functionality & Data Flow:
+//   Incoming HTTP Request -> securityMiddleware (Headers/CORS/Traversal/Zero-Leak/TLS/Auth) -> Route Handler.
+//   POST /api/v1/auth/login -> Rate Limiter -> Constant-Time Token Check -> Session Cookie Issued.
+
 package web
 
 import (
@@ -15,12 +31,24 @@ import (
 	"github.com/edsilegx/netping/pkg/auth"
 )
 
+// ==================================================
+// Constants & Request Types
+// ==================================================
+
+// sessionCookieName is the HttpOnly cookie key storing the server-side session identifier.
 const sessionCookieName = "netping_session"
 
+// authLoginRequest represents the JSON body submitted to POST /api/v1/auth/login.
 type authLoginRequest struct {
 	Token string `json:"token"`
 }
 
+// ==================================================
+// Authentication Handlers
+// ==================================================
+
+// handleAuthLogin validates a submitted bearer token, enforces per-IP rate limiting,
+// and issues an HttpOnly, SameSite=Strict session cookie on success.
 func (s *Server) handleAuthLogin(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		w.Header().Set("Allow", "POST")
@@ -102,6 +130,7 @@ func (s *Server) handleAuthLogin(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+// handleAuthLogout revokes the caller's session token (if present) and clears the session cookie.
 func (s *Server) handleAuthLogout(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		w.Header().Set("Allow", "POST")
@@ -137,6 +166,8 @@ func (s *Server) handleAuthLogout(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+// handleAuthStatus reports whether authentication is enabled, whether the caller is currently
+// authenticated, whether the access is direct loopback, and the configured session idle timeout.
 func (s *Server) handleAuthStatus(w http.ResponseWriter, r *http.Request) {
 	s.mu.RLock()
 	token := s.authToken
@@ -158,6 +189,7 @@ func (s *Server) handleAuthStatus(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// Pass touchSession=false so passive status polling does not extend the idle session TTL.
 	authenticated := s.requestHasValidCredentials(r, token, sessStore, false)
 	writeJSON(w, http.StatusOK, map[string]interface{}{
 		"authenticated":   authenticated,
@@ -167,6 +199,12 @@ func (s *Server) handleAuthStatus(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+// ==================================================
+// Credential & Security Middleware
+// ==================================================
+
+// requestHasValidCredentials authenticates the request via header token (constant-time) or
+// session cookie, optionally refreshing the session's last-activity timestamp when touchSession is true.
 func (s *Server) requestHasValidCredentials(r *http.Request, token string, sessStore *auth.SessionStore, touchSession bool) bool {
 	if rawKey := extractHeaderToken(r); rawKey != "" {
 		return auth.ConstantTimeCompare(rawKey, token)
@@ -180,6 +218,7 @@ func (s *Server) requestHasValidCredentials(r *http.Request, token string, sessS
 	return false
 }
 
+// extractHeaderToken extracts a bearer or API key token from X-API-Key or Authorization headers.
 func extractHeaderToken(r *http.Request) string {
 	if apiKey := strings.TrimSpace(r.Header.Get("X-API-Key")); apiKey != "" {
 		return apiKey
@@ -195,6 +234,8 @@ func extractHeaderToken(r *http.Request) string {
 	return ""
 }
 
+// securityMiddleware wraps the HTTP router with security headers, strict CORS validation,
+// path traversal checks, query-parameter token rejection, TLS enforcement, and auth verification.
 func (s *Server) securityMiddleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("X-Content-Type-Options", "nosniff")
@@ -302,6 +343,7 @@ func (s *Server) securityMiddleware(next http.Handler) http.Handler {
 	})
 }
 
+// isOriginAllowed checks whether an Origin header matches the configured CORS allowlist or the request's own Host.
 func (s *Server) isOriginAllowed(origin, reqHost string) bool {
 	if origin == "" {
 		return true
@@ -320,6 +362,11 @@ func (s *Server) isOriginAllowed(origin, reqHost string) bool {
 	return false
 }
 
+// ==================================================
+// Network & Proxy Helpers
+// ==================================================
+
+// isLoopbackIPString reports whether raw represents localhost or a loopback IP (with optional port).
 func isLoopbackIPString(raw string) bool {
 	host := raw
 	if h, _, err := net.SplitHostPort(raw); err == nil {
@@ -333,7 +380,10 @@ func isLoopbackIPString(raw string) bool {
 	return ip != nil && ip.IsLoopback()
 }
 
+// isDirectLocalAccess returns true only when the request arrived directly over loopback
+// without reverse-proxy forwarding headers.
 func isDirectLocalAccess(r *http.Request) bool {
+	// Any proxy forwarding header implies an external/reverse-proxied hop, which must obey the TLS gate.
 	if r.Header.Get("X-Forwarded-For") != "" ||
 		r.Header.Get("X-Forwarded-Host") != "" ||
 		r.Header.Get("X-Forwarded-Proto") != "" ||
@@ -350,6 +400,7 @@ func isDirectLocalAccess(r *http.Request) bool {
 	return true
 }
 
+// isTLSOrSecureProxy reports whether the request arrived over native TLS or an HTTPS reverse proxy.
 func isTLSOrSecureProxy(r *http.Request) bool {
 	if r.TLS != nil {
 		return true
@@ -357,6 +408,7 @@ func isTLSOrSecureProxy(r *http.Request) bool {
 	return strings.EqualFold(strings.TrimSpace(r.Header.Get("X-Forwarded-Proto")), "https")
 }
 
+// getClientIP extracts the caller IP address from proxy headers or RemoteAddr for rate limiting.
 func getClientIP(r *http.Request) string {
 	if xff := strings.TrimSpace(r.Header.Get("X-Forwarded-For")); xff != "" {
 		if idx := strings.IndexByte(xff, ','); idx != -1 {
@@ -372,6 +424,10 @@ func getClientIP(r *http.Request) string {
 	}
 	return r.RemoteAddr
 }
+
+// ==================================================
+// Sandboxed Host Export Path Resolution
+// ==================================================
 
 // resolveSandboxedExportPath ensures host-side exports stay strictly within baseDir after symlink evaluation.
 func resolveSandboxedExportPath(baseDir, requestedPath string, isFleet bool, format printers.ExportFormat) (string, error) {
@@ -421,6 +477,8 @@ func resolveSandboxedExportPath(baseDir, requestedPath string, isFleet bool, for
 	return realTarget, nil
 }
 
+// evalSymlinksWithMissingTail resolves symlinks on the deepest existing ancestor of target
+// and re-attaches non-existent trailing path segments so new export files cannot escape via symlinks.
 func evalSymlinksWithMissingTail(target string) (string, error) {
 	resolved, err := filepath.EvalSymlinks(target)
 	if err == nil {

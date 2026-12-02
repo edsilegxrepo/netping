@@ -1,168 +1,119 @@
 # ==================================================
-# Constants & Multi-Platform Configuration
+# Build, Quality & Test Orchestration (delegated to build_go.sh)
 # ==================================================
 
-# Meta
-VERSION ?= $(shell cat version.txt 2>/dev/null || echo "dev")
-MAINTAINER := https://github.com/edsilegxrepo
-DESCRIPTION := Modern, multi-protocol network latency and diagnostics prober. Written in Go
+BUILD_GO    := ../../private/devops/build_tasks/build_go.sh
+BUILD_FLAGS ?=
 
-VERSION_PACKAGE := github.com/edsilegx/netping/internal/config
-CONSTS_PACKAGE := github.com/edsilegx/netping/pkg/consts
-GO_LDFLAGS := -ldflags "-s -w -X $(VERSION_PACKAGE).version=$(VERSION) -X $(CONSTS_PACKAGE).Version=$(VERSION)"
-GO_MAIN_PATH := ./cmd
+# Test customization overrides (e.g. make test-e2e TEST_RUN=TestLive_Kerberos TEST_FLAGS=-v)
+TEST_PKGS   ?= ./...
+TEST_RUN    ?=
+TEST_FLAGS  ?=
+UI_FLAGS    ?=
 
-# IO directories
-TARGET_DIR := bin/target
-OUTPUT_DIR := bin/output
+GO_TEST_RUN  = $(if $(TEST_RUN),-run "$(TEST_RUN)",)
+GO_TEST_ARGS = -count=1 $(GO_TEST_RUN) $(TEST_FLAGS)
 
-# Platform Conditionals
 ifeq ($(OS),Windows_NT)
 	SHELL := bash
-	BIN_NAME := netping.exe
 else
 	SHELL := /bin/bash
-	BIN_NAME := netping
 endif
 
-# Release Artifacts
-RELEASE_ARTIFACTS := \
-	$(OUTPUT_DIR)/netping-linux-amd64-static.tar.gz \
-	$(OUTPUT_DIR)/netping-linux-amd64-dynamic.tar.gz \
-	$(OUTPUT_DIR)/netping-windows-amd64-static.zip \
-	$(OUTPUT_DIR)/netping-windows-amd64-dynamic.zip \
-	$(OUTPUT_DIR)/netping-amd64.deb
-
-# ==================================================
-# Phony Targets
-# ==================================================
-
-.PHONY: all build release check clean update format lint vet sec test test-unit test-e2e test-ui test-all tidyup
+.PHONY: all build release verify clean lint update check \
+        test test-cover test-coverage test-unit test-short test-bench test-e2e test-ui test-all \
+        help help-build
 
 all: build
 
-# Build for current platform
-build: $(TARGET_DIR)/$(BIN_NAME)
+# Compile binary for current platform (reads build.json)
+build:
+	@bash $(BUILD_GO) --compile-only $(BUILD_FLAGS)
 
-# Build all release artifacts
-release: $(RELEASE_ARTIFACTS)
+# Full audit, Windows + Linux builds, archives/RPM/DEB, checksums, and package verification
+release:
+	@bash $(BUILD_GO) --all-platform --all-pkg --verify-pkg $(BUILD_FLAGS)
 
-check: format vet lint sec test
+# Verify built distribution packages and checksums
+verify:
+	@bash $(BUILD_GO) --verify-pkg $(BUILD_FLAGS)
 
-# Remove all build artifacts
+# Clean module build/package outputs and local test/coverage artifacts
 clean:
-	@rm -rf $(TARGET_DIR)/ $(OUTPUT_DIR)/
+	@bash $(BUILD_GO) --clean $(BUILD_FLAGS)
+	@rm -rf bin/ test-results/ playwright-report/ coverage.out coverage.html
 
-update:
-	@echo "[+] Updating Go dependencies"
-	@go get -u ./...
-	@go mod tidy
-	@echo "[+] Done"
-
-format:
-	@echo "[+] Formatting files recursively"
-	@gofumpt -l -w -extra .
-
-vet:
-	@echo "[+] Running Go vet"
-	@go vet ./...
-
+# Run go mod tidy, gofumpt, go vet, golangci-lint, govulncheck, and gosec
 lint:
-	@echo "[+] Running golangci-lint"
-	@golangci-lint run --no-config ./...
+	@bash $(BUILD_GO) --lint-only $(BUILD_FLAGS)
 
-sec:
-	@echo "[+] Running Gosec"
-	@gosec ./...
+# Update Go modules and run full quality audit
+update:
+	@bash $(BUILD_GO) --lint-only --update-modules $(BUILD_FLAGS)
+
+# Run full lint/security audit and default tests
+check: lint test
 
 test: test-unit
 
+# Run Go test suite with coverage via build_go.sh
+test-cover:
+	@bash $(BUILD_GO) --testsuite $(BUILD_FLAGS)
+
+# Generate coverage.out summary and coverage.html report
+test-coverage:
+	@echo "[+] Generating Go coverage profile and HTML report"
+	@go test -coverprofile=coverage.out $(GO_TEST_ARGS) $(TEST_PKGS)
+	@go tool cover -func=coverage.out | tail -n 1
+	@go tool cover -html=coverage.out -o coverage.html
+
+# Run unit and offline E2E tests with race detector
 test-unit:
 	@echo "[+] Running unit and offline E2E tests with race detector"
-	@CGO_ENABLED=1 go test -count=1 -race ./...
+	@CGO_ENABLED=1 go test -race $(GO_TEST_ARGS) $(TEST_PKGS)
 
+# Run fast Go tests in short mode without race detector
+test-short:
+	@echo "[+] Running fast Go unit tests (-short)"
+	@CGO_ENABLED=0 go test -short $(GO_TEST_ARGS) $(TEST_PKGS)
+
+# Run Go benchmarks with allocation metrics
+test-bench:
+	@echo "[+] Running Go benchmarks"
+	@CGO_ENABLED=0 go test -run=^$$ -bench=$(if $(TEST_RUN),$(TEST_RUN),.) -benchmem $(TEST_FLAGS) $(TEST_PKGS)
+
+# Run live integration E2E tests with race detector (-tags=integration)
 test-e2e:
 	@echo "[+] Running live integration tests with race detector"
-	@CGO_ENABLED=1 go test -tags=integration -count=1 -race ./tests/integration
+	@CGO_ENABLED=1 go test -tags=integration -race $(GO_TEST_ARGS) ./tests/integration
 
+# Run Playwright Web UI E2E suite
 test-ui:
 	@echo "[+] Running Playwright Web UI E2E suite"
-	@cd tests/e2e/playwright && node ./node_modules/@playwright/test/cli.js test
+	@cd tests/e2e/playwright && node ./node_modules/@playwright/test/cli.js test $(UI_FLAGS)
 
-test-all: vet lint sec test-unit test-ui test-e2e
+test-all: lint test-unit test-ui test-e2e
 
-tidyup:
-	@echo "[+] Running go mod tidy"
-	@go mod tidy
+help:
+	@printf "Build & Quality Targets (via build_go.sh):\n"
+	@printf "  make build          Compile binary for current OS (BUILD_FLAGS= for extras)\n"
+	@printf "  make release        Lint, build Windows + Linux, package ZIP/TAR/DEB/RPM, verify\n"
+	@printf "  make verify         Verify built distribution packages and SHA256 checksums\n"
+	@printf "  make lint           Run go mod tidy, gofumpt, go vet, golangci-lint, govulncheck, gosec\n"
+	@printf "  make update         Update Go modules and run full quality audit\n"
+	@printf "  make clean          Clean module build/package outputs and local test artifacts\n"
+	@printf "  make check          Run lint + default test suite\n"
+	@printf "  make help-build     Show full build_go.sh CLI reference\n\n"
+	@printf "Test Targets (overrides: TEST_PKGS=./... TEST_RUN= TEST_FLAGS= UI_FLAGS=):\n"
+	@printf "  make test           Alias for test-unit\n"
+	@printf "  make test-unit      Run unit/offline tests with -race (CGO_ENABLED=1)\n"
+	@printf "  make test-short     Run fast unit tests with -short (CGO_ENABLED=0)\n"
+	@printf "  make test-cover     Run build_go.sh --testsuite (go test -v -cover ./...)\n"
+	@printf "  make test-coverage  Generate coverage.out and coverage.html\n"
+	@printf "  make test-bench     Run Go benchmarks with -benchmem\n"
+	@printf "  make test-e2e       Run live integration tests (-tags=integration -race)\n"
+	@printf "  make test-ui        Run Playwright Web UI E2E suite\n"
+	@printf "  make test-all       Run lint, test-unit, test-ui, and test-e2e\n"
 
-# ==================================================
-# Raw Binaries
-# ==================================================
-
-$(TARGET_DIR)/:
-	@mkdir -p $@
-
-$(TARGET_DIR)/$(BIN_NAME): $(TARGET_DIR)/
-	@echo "[+] Building binary for current platform: $@"
-	@go build $(GO_LDFLAGS) -o $@ $(GO_MAIN_PATH)
-
-$(TARGET_DIR)/%/:
-	@mkdir -p $@
-
-# Linux / Unix binaries
-$(TARGET_DIR)/linux-%-static/netping: $(TARGET_DIR)/linux-%-static/
-	@echo "[+] Building binary: $@"
-	@GOOS=linux GOARCH=$* CGO_ENABLED=0 go build $(GO_LDFLAGS) -o $@ $(GO_MAIN_PATH)
-
-$(TARGET_DIR)/linux-%-dynamic/netping: $(TARGET_DIR)/linux-%-dynamic/
-	@echo "[+] Building binary: $@"
-	@GOOS=linux GOARCH=$* CGO_ENABLED=1 go build $(GO_LDFLAGS) -o $@ $(GO_MAIN_PATH)
-
-# Windows binaries
-$(TARGET_DIR)/windows-%-static/netping.exe: $(TARGET_DIR)/windows-%-static/
-	@echo "[+] Building binary: $@"
-	@GOOS=windows GOARCH=$* CGO_ENABLED=0 go build $(GO_LDFLAGS) -o $@ $(GO_MAIN_PATH)
-
-$(TARGET_DIR)/windows-%-dynamic/netping.exe: $(TARGET_DIR)/windows-%-dynamic/
-	@echo "[+] Building binary: $@"
-	@GOOS=windows GOARCH=$* CGO_ENABLED=1 go build $(GO_LDFLAGS) -o $@ $(GO_MAIN_PATH)
-
-# ==================================================
-# Release Outputs
-# ==================================================
-
-$(OUTPUT_DIR)/:
-	@mkdir -p $@
-
-# .tar.gz archive
-$(OUTPUT_DIR)/netping-%.tar.gz: $(TARGET_DIR)/%/netping $(OUTPUT_DIR)/
-	@echo "[+] Compressing binary: $@"
-	@tar -C $$(dirname $<) -czvf $@ netping >/dev/null
-	@sha256sum $@ | awk '{print $$2 ": " $$1}'
-
-# .zip archive (Windows)
-$(OUTPUT_DIR)/netping-windows-%.zip: $(TARGET_DIR)/windows-%/netping.exe $(OUTPUT_DIR)/
-	@echo "[+] Compressing binary: $@"
-	@zip -j $@ $< >/dev/null
-	@sha256sum $@ | awk '{print $$2 ": " $$1}'
-
-# .deb package (Linux)
-$(OUTPUT_DIR)/netping-%.deb: $(TARGET_DIR)/linux-%-static/netping $(OUTPUT_DIR)/
-	@if command -v dpkg-deb >/dev/null 2>&1; then \
-		echo "[+] Creating debian package: $@"; \
-		PKG_DIR=$$(mktemp -dt make-netping.XXXXX); \
-		install -Dm 755 -t $$PKG_DIR/usr/bin/ $<; \
-		mkdir $$PKG_DIR/DEBIAN; pushd $$PKG_DIR/DEBIAN >/dev/null; \
-		echo "Package: netping" >>control; \
-		echo "Version: $(VERSION)" >>control; \
-		echo "Section: custom" >>control; \
-		echo "Priority: optional" >>control; \
-		echo "Architecture: $*" >>control; \
-		echo "Essential: no" >>control; \
-		echo "Maintainer: $(MAINTAINER)" >>control; \
-		echo "Description: $(DESCRIPTION)" >>control; \
-		popd >/dev/null; \
-		dpkg-deb --build $$PKG_DIR $@; \
-	else \
-		echo "[-] Skipping debian package: dpkg-deb tool not available"; \
-	fi
+help-build:
+	@bash $(BUILD_GO) --help

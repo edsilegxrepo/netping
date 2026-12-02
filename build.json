@@ -1,6 +1,6 @@
 {
   "name": "netping",
-  "version": "0.6.3",
+  "version": "0.6.7",
   "release": "1",
   "channel": "xg",
   "entrypoint": "./cmd",
@@ -11,8 +11,13 @@
   "maintainer": "Mis Center <support@criticalsys.net>",
   "license": "MIT",
   "url": "https://criticalsys.net",
-  "section": "utils",
+  "group": "Applications/Internet",
+  "section": "net",
   "priority": "optional",
   "install_path": "/usr/bin",
-  "cgo": false
+  "cgo": false,
+  "history": [
+    "* Wed Dec 02 2026 Mis Center <support@criticalsys.net> - <version>-<release>",
+    "- Packaged to new code release"
+  ]
 }

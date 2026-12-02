@@ -1,3 +1,18 @@
+// File: internal/config/config_flags.go
+//
+// Objectives:
+//   - Register all netping CLI flags on a standard flag.FlagSet.
+//   - Permute positional target arguments behind flag arguments so Go's flag parser accepts mixed ordering.
+//
+// Core Components:
+//   - flagsRequiringValue: Dynamically identifies non-boolean flags needing a following argument.
+//   - permuteArgs: Reorders argv slices into [flags..., positional...] in-place.
+//   - flagOptions / registerFlags: Binds CLI options to typed pointers.
+//
+// Functionality & Data Flow:
+//
+//	registerFlags(fs) -> flagsRequiringValue(fs) -> permuteArgs(fs, args) -> fs.Parse(args).
+
 package config
 
 import (
@@ -6,6 +21,10 @@ import (
 	"strconv"
 	"strings"
 )
+
+// ==================================================
+// Argument Permutation
+// ==================================================
 
 // flagsRequiringValue inspects every flag registered on flag.CommandLine and
 // returns the set of flag names that expect a value on the command line
@@ -66,6 +85,7 @@ func permuteArgs(fs *flag.FlagSet, args []string) {
 				usage()
 			}
 
+			// Allow negative numeric values (e.g. --session-timeout -5) while rejecting dangling flags.
 			if strings.HasPrefix(args[i+1], "-") {
 				if _, numErr := strconv.ParseFloat(args[i+1], 64); numErr != nil {
 					fmt.Printf("-%s option requires a value\n", option)
@@ -86,6 +106,11 @@ func permuteArgs(fs *flag.FlagSet, args []string) {
 	copy(args, append(flagArgs, nonFlagArgs...))
 }
 
+// ==================================================
+// Flag Definitions & Registration
+// ==================================================
+
+// flagOptions holds pointers populated by flag.FlagSet during CLI parsing.
 type flagOptions struct {
 	useIPv4                            *bool
 	useIPv6                            *bool
@@ -154,6 +179,7 @@ type flagOptions struct {
 	waf                                *bool
 }
 
+// registerFlags binds all CLI flags to fs and returns the populated flagOptions handle.
 func registerFlags(fs *flag.FlagSet) flagOptions {
 	return flagOptions{
 		host:        fs.String("host", "", "Target host(s), comma-separated for multi-target."),
@@ -225,31 +251,31 @@ func registerFlags(fs *flag.FlagSet) flagOptions {
 			"",
 			"Path to destination output file.",
 		),
-		showVer:             fs.Bool("version", false, "Show version and exit."),
-		checkUpdates:        fs.Bool("check-updates", false, "Check for updates and exit."),
-		showHelp:            fs.Bool("help", false, "Show help message and exit."),
-		sendData:            fs.String("send", "", "Send specific payload upon connection."),
-		expectData:          fs.String("expect", "", "Expect specific string in response banner."),
-		fastClose:           fs.Bool("fast-close", false, "Use SO_LINGER=0 to avoid TIME_WAIT socket accumulation."),
-		resolveEveryProbe:   fs.Bool("resolve-every-probe", false, "Re-resolve target DNS on every probe cycle."),
-		maxConsecutiveFails: fs.Uint("max-consecutive-fails", 0, "Stop probing after N consecutive failed probes."),
-		maxLatency:          fs.Float64("max-latency", 0, "Fail probe if latency exceeds threshold in ms."),
-		metricsAddr:         fs.String("metrics-addr", "", "Enable Prometheus metrics exporter on given address (e.g. :9100)."),
-		protocol:            fs.String("protocol", "tcp", "Probe protocol: tcp, http, https."),
-		quietMode:           fs.Bool("quiet", false, "Quiet mode: suppress per-probe lines, show only final summary."),
-		showSparkline:       fs.Bool("sparkline", false, "Render live terminal latency sparklines."),
-		showDashboard:       fs.Bool("dashboard", false, "Open interactive live TUI dashboard."),
-		tracerouteMode:      fs.Bool("traceroute", false, "Perform hop-by-hop route discovery."),
-		retries:             fs.Uint("retry", 0, "Number of immediate retry attempts upon probe failure."),
-		retryBackoff:        fs.Float64("retry-backoff", 0.05, "Initial exponential retry backoff delay in seconds."),
-		retryMaxBackoff:     fs.Float64("retry-max-backoff", 2.0, "Maximum retry backoff delay in seconds."),
-		retryJitter:         fs.Bool("retry-jitter", true, "Apply randomized jitter to exponential retry backoff."),
-		enableWeb:           fs.Bool("web", false, "Start embedded real-time web dashboard (default 127.0.0.1:3000)."),
-		showDiags:           fs.Bool("diags", false, "Show detailed protocol negotiation diagnostics."),
-		showDiagnostics:     fs.Bool("diagnostics", false, "Show detailed protocol negotiation diagnostics."),
-		startTLS:            fs.Bool("starttls", false, "Upgrade connection via STARTTLS (SMTP/IMAP/POP3)."),
-		dnsHost:             fs.String("dns-host", "", "Host(s) to query in DNS mode (comma-separated, e.g. google.com,cloudflare.com)."),
-		serviceName:         fs.String("service", "", "Service name / SID for Oracle database connections (e.g. ORCL, FREE, XE, ORCLPDB1)."),
+		showVer:              fs.Bool("version", false, "Show version and exit."),
+		checkUpdates:         fs.Bool("check-updates", false, "Check for updates and exit."),
+		showHelp:             fs.Bool("help", false, "Show help message and exit."),
+		sendData:             fs.String("send", "", "Send specific payload upon connection."),
+		expectData:           fs.String("expect", "", "Expect specific string in response banner."),
+		fastClose:            fs.Bool("fast-close", false, "Use SO_LINGER=0 to avoid TIME_WAIT socket accumulation."),
+		resolveEveryProbe:    fs.Bool("resolve-every-probe", false, "Re-resolve target DNS on every probe cycle."),
+		maxConsecutiveFails:  fs.Uint("max-consecutive-fails", 0, "Stop probing after N consecutive failed probes."),
+		maxLatency:           fs.Float64("max-latency", 0, "Fail probe if latency exceeds threshold in ms."),
+		metricsAddr:          fs.String("metrics-addr", "", "Enable Prometheus metrics exporter on given address (e.g. :9100)."),
+		protocol:             fs.String("protocol", "tcp", "Probe protocol: tcp, http, https."),
+		quietMode:            fs.Bool("quiet", false, "Quiet mode: suppress per-probe lines, show only final summary."),
+		showSparkline:        fs.Bool("sparkline", false, "Render live terminal latency sparklines."),
+		showDashboard:        fs.Bool("dashboard", false, "Open interactive live TUI dashboard."),
+		tracerouteMode:       fs.Bool("traceroute", false, "Perform hop-by-hop route discovery."),
+		retries:              fs.Uint("retry", 0, "Number of immediate retry attempts upon probe failure."),
+		retryBackoff:         fs.Float64("retry-backoff", 0.05, "Initial exponential retry backoff delay in seconds."),
+		retryMaxBackoff:      fs.Float64("retry-max-backoff", 2.0, "Maximum retry backoff delay in seconds."),
+		retryJitter:          fs.Bool("retry-jitter", true, "Apply randomized jitter to exponential retry backoff."),
+		enableWeb:            fs.Bool("web", false, "Start embedded real-time web dashboard (default 127.0.0.1:3000)."),
+		showDiags:            fs.Bool("diags", false, "Show detailed protocol negotiation diagnostics."),
+		showDiagnostics:      fs.Bool("diagnostics", false, "Show detailed protocol negotiation diagnostics."),
+		startTLS:             fs.Bool("starttls", false, "Upgrade connection via STARTTLS (SMTP/IMAP/POP3)."),
+		dnsHost:              fs.String("dns-host", "", "Host(s) to query in DNS mode (comma-separated, e.g. google.com,cloudflare.com)."),
+		serviceName:          fs.String("service", "", "Service name / SID for Oracle database connections (e.g. ORCL, FREE, XE, ORCLPDB1)."),
 		historyLimit:         fs.Uint("history-limit", 1000000, "Maximum in-memory historical probe events retained (default: 1000000, max: 5000000)."),
 		webAuthToken:         fs.Bool("web-auth-token", false, "Enforce web authentication token (auto-generated in ~/.config/netping/token unless --token-file is set)."),
 		persistentToken:      fs.Bool("persistent-token", false, "Persist authentication token across restarts (requires --web-auth-token)."),
@@ -264,13 +290,13 @@ func registerFlags(fs *flag.FlagSet) flagOptions {
 		allowInsecureTrigger: fs.Bool("allow-insecure-trigger", false, "Allow non-loopback --trigger-mode listener without --web-auth-token."),
 		triggerMode:          fs.Bool("trigger-mode", false, "Start in trigger-only mode without initial targets."),
 		listen:               fs.String("listen", "", "Listen address for web dashboard and REST API (default: 127.0.0.1:3000)."),
-		triggerConcurrency:  fs.Int("trigger-concurrency", 100, "Maximum concurrent dynamic probe workers."),
-		legacyConsole:       fs.Bool("legacy-console", false, "Use CP437/ASCII fallback glyphs and square borders for legacy terminals (PuTTY, cmd.exe)."),
-		urlPrefix:           fs.String("url-prefix", "", "URL subpath prefix when running behind a reverse proxy (e.g. /probe)."),
-		method:              fs.String("method", "", "HTTP method for HTTP/HTTPS probes (GET, HEAD, POST, ...)."),
-		httpMethod:          fs.String("http-method", "", "Alias for --method."),
-		userAgent:           fs.String("user-agent", "", "Custom User-Agent header for HTTP/HTTPS probes."),
-		ua:                  fs.String("ua", "", "Alias for --user-agent."),
-		waf:                 fs.Bool("waf", false, "Enable WAF-resilient probing (browser headers, GET method, 5s timeout, WAF detection)."),
+		triggerConcurrency:   fs.Int("trigger-concurrency", 100, "Maximum concurrent dynamic probe workers."),
+		legacyConsole:        fs.Bool("legacy-console", false, "Use CP437/ASCII fallback glyphs and square borders for legacy terminals (PuTTY, cmd.exe)."),
+		urlPrefix:            fs.String("url-prefix", "", "URL subpath prefix when running behind a reverse proxy (e.g. /probe)."),
+		method:               fs.String("method", "", "HTTP method for HTTP/HTTPS probes (GET, HEAD, POST, ...)."),
+		httpMethod:           fs.String("http-method", "", "Alias for --method."),
+		userAgent:            fs.String("user-agent", "", "Custom User-Agent header for HTTP/HTTPS probes."),
+		ua:                   fs.String("ua", "", "Alias for --user-agent."),
+		waf:                  fs.Bool("waf", false, "Enable WAF-resilient probing (browser headers, GET method, 5s timeout, WAF detection)."),
 	}
 }

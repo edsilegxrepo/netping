@@ -5,8 +5,13 @@
 //   - Construct net.Dialer instances with customized local addresses and timeouts.
 //
 // Core Components:
+//   - InterfaceError: Typed error implementing ExitCode() -> ExitNetworkInterfaceError.
 //   - NetworkInterface: Encapsulates local dialer configuration and resolved source IP.
 //   - NewNetworkInterface: Resolves interface names or source IPs to configure dialers.
+//
+// Functionality & Data Flow:
+//
+//	(sourceAddress, IPv4/IPv6 flags) -> NewNetworkInterface() -> SourceIP Validation -> NetworkInterface.DialerForNetwork().
 package nic
 
 import (
@@ -17,6 +22,10 @@ import (
 
 	"github.com/edsilegx/netping/pkg/consts"
 )
+
+// ==================================================
+// Errors & Network Interface Types
+// ==================================================
 
 // InterfaceError represents a failure resolving or binding a requested local network interface.
 type InterfaceError struct {
@@ -53,6 +62,10 @@ type NetworkInterface struct {
 	Timeout    time.Duration
 	Use        bool // Flag indicating whether to use this network interface.
 }
+
+// ==================================================
+// Dialer Construction & Initialization
+// ==================================================
 
 // DialerForNetwork returns a net.Dialer configured with an address type matching network ("tcp", "udp", etc.).
 func (n NetworkInterface) DialerForNetwork(network string) *net.Dialer {
@@ -134,6 +147,7 @@ func NewNetworkInterface(
 					interfaceAddress = ip
 					break
 				} else if netIPAddr.Is6() && !useIPv4 {
+					// Skip fe80:: link-local addresses since they require zone IDs and cannot route externally.
 					if netIPAddr.IsLinkLocalUnicast() {
 						continue
 					}

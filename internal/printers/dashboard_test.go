@@ -1,3 +1,26 @@
+// File: internal/printers/dashboard_test.go
+//
+// Objectives: Verify the single-target and multi-target Bubble Tea dashboard models,
+// public printer wrappers, sparkline/chart rendering modes, viewport height clamping,
+// and bounded history/cloning helpers.
+//
+// Test Strategy:
+//   - Model unit tests (TestSingleDashboardModel, TestMultiDashboardModel) instantiate
+//     models directly with synthetic stats.Statistics and FleetTarget fixtures and drive
+//     Update/View via Bubble Tea messages without attaching a real TTY.
+//   - Wrapper lifecycle tests (TestDashboardPrinterLifecycle,
+//     TestMultiDashboardPrinterLifecycle) run New* -> probe events -> Close() to validate
+//     concurrent message dispatch and clean shutdown.
+//   - Rendering mode tests (TestSparklineRenderingModes) use t.Setenv on
+//     NETPING_LEGACY_CONSOLE to assert isolated switching between legacy and modern glyph
+//     palettes across renderLatencyBars, renderSparklineTrend, and renderMultiLineBarChart.
+//   - Layout overflow regression (TestDashboard_FailureMessagesNeverCauseScroll) sweeps 5
+//     terminal sizes (80x24 to 150x40) with multi-line/long error strings, diagnostics,
+//     and open export modals, asserting rendered height <= H-1 and intact top/bottom borders.
+//   - Bounds & cloning tests (TestDashboard_ProbeHistoryBoundedAndCloneStatsComplete)
+//     verify appendProbeHistory sliding eviction at maxTUIProbeHistory and deep field/slice
+//     copying in cloneStats.
+
 package printers
 
 import (
@@ -11,6 +34,10 @@ import (
 	"github.com/edsilegx/netping/pkg/stats"
 	"github.com/stretchr/testify/assert"
 )
+
+// ==================================================
+// DASHBOARD MODEL TESTS
+// ==================================================
 
 func TestSingleDashboardModel(t *testing.T) {
 	st := &stats.Statistics{}
@@ -89,6 +116,10 @@ func TestMultiDashboardModel(t *testing.T) {
 	assert.Contains(t, view, "google.com:443")
 }
 
+// ==================================================
+// PRINTER LIFECYCLE TESTS
+// ==================================================
+
 func TestDashboardPrinterLifecycle(t *testing.T) {
 	st := &stats.Statistics{IP: netip.MustParseAddr("1.1.1.1")}
 	plain := NewPlainPrinter()
@@ -132,6 +163,10 @@ func TestMultiDashboardPrinterLifecycle(t *testing.T) {
 
 	mdp.Close()
 }
+
+// ==================================================
+// SPARKLINE & LAYOUT REGRESSION TESTS
+// ==================================================
 
 func TestSparklineRenderingModes(t *testing.T) {
 	t.Setenv("NETPING_LEGACY_CONSOLE", "1")
@@ -274,6 +309,10 @@ func TestDashboard_FailureMessagesNeverCauseScroll(t *testing.T) {
 		assert.LessOrEqual(t, len(modalLinesMulti), size.H-1, "Multi modal at size %dx%d exceeded height limit", size.W, size.H)
 	}
 }
+
+// ==================================================
+// HISTORY BOUNDS & CLONING TESTS
+// ==================================================
 
 func TestDashboard_ProbeHistoryBoundedAndCloneStatsComplete(t *testing.T) {
 	var hist []SingleProbeExportRecord

@@ -36,6 +36,10 @@ import (
 	"github.com/edsilegx/netping/pkg/web"
 )
 
+// ==================================================
+// Types & Constructor
+// ==================================================
+
 // Type aliases to pkg/web
 type (
 	TriggerRequest  = web.TriggerRequest
@@ -62,6 +66,10 @@ func NewDynamicEngine(broadcaster *web.Broadcaster, registry *DynamicTargetRegis
 		sem:         make(chan struct{}, maxConcurrency),
 	}
 }
+
+// ==================================================
+// Probe Execution & Traceroute Dispatch
+// ==================================================
 
 // Execute handles a single synchronous or count-limited trigger request.
 func (e *DynamicEngine) Execute(ctx context.Context, req TriggerRequest) (*TriggerResponse, error) {
@@ -152,7 +160,7 @@ func (e *DynamicEngine) Execute(ctx context.Context, req TriggerRequest) (*Trigg
 	var lastRes probers.ProbeResult
 	var lastErrStr, lastErrCode string
 
-	probeLoop:
+probeLoop:
 	for i := uint(1); i <= count; i++ {
 		if i > 1 {
 			select {
@@ -174,6 +182,7 @@ func (e *DynamicEngine) Execute(ctx context.Context, req TriggerRequest) (*Trigg
 			res.Err = fmt.Errorf("latency breached SLA threshold: %.4fms >= %.4fms", rttMs, req.MaxLatencyMS)
 		}
 
+		// Retry transient transport/protocol failures with exponential backoff; do not retry SLA latency breaches.
 		if isFailure && retries > 0 && res.Err != nil && !strings.Contains(res.Err.Error(), "SLA threshold") {
 			for attempt := 1; attempt <= int(retries); attempt++ {
 				delay := utils.CalculateBackoff(attempt-1, utils.BackoffConfig{
@@ -332,6 +341,7 @@ func (e *DynamicEngine) Execute(ctx context.Context, req TriggerRequest) (*Trigg
 	return resp, nil
 }
 
+// executeTraceroute performs a bounded multi-hop traceroute and maps discovered hops into TriggerResponse.
 func (e *DynamicEngine) executeTraceroute(ctx context.Context, host string, ip netip.Addr, port uint16, proto consts.Protocol, timeout time.Duration, targetDisplay string) (*TriggerResponse, error) {
 	var hops []HopItem
 	var mu sync.Mutex
@@ -389,6 +399,11 @@ func (e *DynamicEngine) executeTraceroute(ctx context.Context, host string, ip n
 	return resp, nil
 }
 
+// ==================================================
+// Target Resolution & Prober Factory Helpers
+// ==================================================
+
+// resolveTriggerTarget extracts and normalizes host, port, protocol, and service metadata from req.
 func resolveTriggerTarget(req TriggerRequest) (string, uint16, consts.Protocol, string, error) {
 	rawTarget := req.Target
 	if rawTarget == "" {
@@ -440,6 +455,7 @@ func resolveTriggerTarget(req TriggerRequest) (string, uint16, consts.Protocol, 
 
 	proto, defPortStr, _ := resolveProtocolAndDefaultPort(protoStr)
 
+	// Expand MongoDB Atlas SRV clusters into concrete TLS shard host/port via DNS SRV lookup.
 	if proto == consts.MONGODBSRV || strings.HasPrefix(strings.ToLower(req.URI), "mongodb+srv://") || strings.HasPrefix(strings.ToLower(req.Target), "mongodb+srv://") || (strings.HasSuffix(strings.ToLower(host), ".mongodb.net") && (proto == consts.MONGODB || proto == consts.MONGODBS)) {
 		if _, addrs, err := net.LookupSRV("mongodb", "tcp", host); err == nil && len(addrs) > 0 {
 			host = strings.TrimSuffix(addrs[0].Target, ".")
@@ -459,6 +475,7 @@ func resolveTriggerTarget(req TriggerRequest) (string, uint16, consts.Protocol, 
 	return host, port, proto, svc, nil
 }
 
+// resolveProtocolAndDefaultPort normalizes protocolStr and provides default SaaS hostnames for cloud probes.
 func resolveProtocolAndDefaultPort(protocolStr string) (consts.Protocol, string, string) {
 	proto, port, _ := consts.NormalizeProtocol(protocolStr)
 	defTarget := ""
@@ -477,6 +494,7 @@ func resolveProtocolAndDefaultPort(protocolStr string) (consts.Protocol, string,
 	return proto, strconv.Itoa(int(port)), defTarget
 }
 
+// buildPinger translates TriggerRequest options into FactoryOptions to instantiate the target prober.
 func buildPinger(host string, ip netip.Addr, port uint16, proto consts.Protocol, svc string, timeout time.Duration, req TriggerRequest) probers.Pinger {
 	uri := req.URI
 	if uri == "" && strings.Contains(req.Target, "/") {

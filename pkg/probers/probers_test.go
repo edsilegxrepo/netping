@@ -1,9 +1,27 @@
+// File: pkg/probers/probers_test.go
+//
+// Objectives:
+//   Verify end-to-end handshake execution, diagnostic extraction, retry/backoff
+//   orchestration, and low-level wire-protocol parsers across all netping probers.
+//
+// Core Components:
+//   - Local mock listeners (TCP/UDP, httptest HTTP/TLS, hijacked WebSocket)
+//   - Test doubles (mockFlakyPinger, dummyPrinter) and startTCPTestServer helper
+//   - Unit test suites for protocol frame parsers, formatters, and constructors
+//
+// Functionality & Data Flow:
+//   Each integration-style unit test binds an ephemeral loopback listener or
+//   httptest server, configures the corresponding prober with short timeouts,
+//   invokes Ping(context.Background()), and asserts both error-free completion
+//   and extracted diagnostic metadata.
+//
 // Test Strategy (pkg/probers - Protocol Diagnostics):
-//  1. Protocol Handshake Simulation: Spin up mock TCP, TLS, HTTP, DNS, DB, Mail, Queue, and Storage servers.
-//  2. Wire-Level Frame Inspection: Validate binary framing, BER/ASN.1 structures, BSON serialization, and TNS negotiation.
-//  3. Timing & TTFB Metrics: Verify RTT, DNS time, TCP connect time, TLS handshake time, and TTFB calculations.
-//  4. Diagnostic Header Parsing: Validate TLS ciphers, certificate expiration, HTTP headers, and DB banner extraction.
-//  5. Error Taxonomy & Resilience: Test connection timeouts, malformed server responses, and fast connection resets.
+//  1. Protocol Handshake Simulation: Spin up mock TCP, TLS, HTTP, DNS/DoH, DB, Mail, Queue, Directory, File Transfer, and Storage servers.
+//  2. Wire-Level Frame Inspection: Validate binary framing (SMB2, TDS, CQL, Kafka, AMQP, SSH KEXINIT), BER/ASN.1 structures (LDAP), BSON serialization, RESP bulk strings, and TNS negotiation (ACCEPT/REFUSE/REDIRECT).
+//  3. Timing, Payload & Retry Metrics: Verify RTT, TLS handshake timing, SendData/ExpectData payload matching, exponential backoff retries, Prober defaults, and statistics finalization.
+//  4. Diagnostic Header & Helper Parsing: Validate WAF fingerprinting, HTTP/Cloud/Storage headers, DB banners/versions, DNS response dissection, MultiProber badges, and byte/status formatters.
+//  5. Error Taxonomy & Resilience: Test malformed DNS packets, truncated RESP bulk strings, MySQL/PostgreSQL auth errors, Cassandra Authenticate challenges, and HTTP 403 storage responses.
+
 package probers
 
 import (
@@ -30,6 +48,12 @@ import (
 	"github.com/stretchr/testify/assert"
 )
 
+// ==================================================
+// Test Helpers & Doubles
+// ==================================================
+
+// startTCPTestServer binds an ephemeral loopback TCP listener that accepts and
+// immediately closes incoming connections, returning the listener and bound port.
 func startTCPTestServer(t *testing.T) (net.Listener, uint16) {
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	assert.NoError(t, err)
@@ -51,6 +75,11 @@ func startTCPTestServer(t *testing.T) (net.Listener, uint16) {
 	return ln, uint16(p)
 }
 
+// ==================================================
+// Transport & HTTP Core Prober Tests
+// ==================================================
+
+// TestTcping verifies basic TCP connect probing against a local test listener.
 func TestTcping(t *testing.T) {
 	ln, port := startTCPTestServer(t)
 	defer func() { _ = ln.Close() }()
@@ -93,6 +122,8 @@ func TestHTTPing(t *testing.T) {
 	assert.Equal(t, http.StatusOK, res.HTTPStatus)
 }
 
+// TestHTTPing_WAFMode_and_Options verifies browser WAF-bypass headers, custom HTTP methods/bodies,
+// default port omission in target URLs, and multi-layer WAF fingerprinting.
 func TestHTTPing_WAFMode_and_Options(t *testing.T) {
 	var receivedMethod, receivedUA, receivedSecChUa string
 	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -219,6 +250,11 @@ func TestUDPing(t *testing.T) {
 	assert.NoError(t, res.Err)
 }
 
+// ==================================================
+// WebSocket, DNS, Cache & SSH Core Prober Tests
+// ==================================================
+
+// TestWSing verifies WebSocket HTTP 101 Upgrade handshake and ping/pong framing.
 func TestWSing(t *testing.T) {
 	// Simple mock WebSocket server
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
@@ -398,6 +434,11 @@ func TestSSHing(t *testing.T) {
 	assert.NoError(t, res.Err)
 }
 
+// ==================================================
+// Database Core Prober Tests
+// ==================================================
+
+// TestDBing_Postgres verifies PostgreSQL SSLRequest ('S') negotiation probing.
 func TestDBing_Postgres(t *testing.T) {
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	assert.NoError(t, err)
@@ -681,6 +722,11 @@ func TestDBing_SAPHANA(t *testing.T) {
 	assert.Contains(t, res.Diagnostics, "SCRAMSHA256")
 }
 
+// ==================================================
+// Memcached, Mail & LDAP Core Prober Tests
+// ==================================================
+
+// TestMemcacheding verifies Memcached version/stats command parsing and hit ratio calculation.
 func TestMemcacheding(t *testing.T) {
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	assert.NoError(t, err)
@@ -874,6 +920,11 @@ func TestMailing_POP3(t *testing.T) {
 	assert.NoError(t, res.Err)
 }
 
+// ==================================================
+// TLS, Cloud, Storage & Queue Core Prober Tests
+// ==================================================
+
+// TestTLSing verifies TLS handshake execution and non-zero handshake duration reporting.
 func TestTLSing(t *testing.T) {
 	ts := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusOK)
@@ -1048,10 +1099,16 @@ func TestQueueing_RabbitMQ(t *testing.T) {
 	assert.NoError(t, res.Err)
 }
 
+// ==================================================
+// Retry Orchestration & Mock Pinger Tests
+// ==================================================
+
+// mockFlakyPinger simulates transient probe failures before succeeding on the third attempt.
 type mockFlakyPinger struct {
 	attempts int
 }
 
+// Ping increments attempt counter and fails until attempt 3.
 func (m *mockFlakyPinger) Ping(ctx context.Context) ProbeResult {
 	m.attempts++
 	if m.attempts < 3 {
@@ -1066,6 +1123,7 @@ func (m *mockFlakyPinger) Ping(ctx context.Context) ProbeResult {
 	}
 }
 
+// TestProber_RetryWithExponentialBackoff verifies Prober retries transient failures and succeeds on attempt 3.
 func TestProber_RetryWithExponentialBackoff(t *testing.T) {
 	flaky := &mockFlakyPinger{}
 	st := stats.NewStatistics(stats.Options{
@@ -1091,6 +1149,11 @@ func TestProber_RetryWithExponentialBackoff(t *testing.T) {
 	assert.Equal(t, 3, flaky.attempts)
 }
 
+// ==================================================
+// Wire-Level Handshake & File Transfer Prober Tests
+// ==================================================
+
+// TestSMBing verifies SMB 3.1.1 Negotiate Request/Response parsing including signing, ciphers, and clock skew.
 func TestSMBing(t *testing.T) {
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	assert.NoError(t, err)
@@ -1336,6 +1399,11 @@ func TestFTPing(t *testing.T) {
 	assert.Contains(t, res.Diagnostics, "SIZE")
 }
 
+// ==================================================
+// Extended Mock Server & Diagnostic Verification Tests
+// ==================================================
+
+// TestO365ing_MockServer verifies Exchange/O365 diagnostic header extraction (request-id, X-FEServer).
 func TestO365ing_MockServer(t *testing.T) {
 	ts := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("request-id", "req-12345")
@@ -1621,6 +1689,7 @@ func TestMemcacheding_MockServer(t *testing.T) {
 	assert.Contains(t, res.Diagnostics, "1.6.22")
 }
 
+// dummyPrinter is a no-op stats.Printer double used by retry execution tests.
 type dummyPrinter struct{}
 
 func (d *dummyPrinter) PrintProbeSuccess(s *stats.Statistics)  {}
@@ -1629,6 +1698,7 @@ func (d *dummyPrinter) PrintTotalDownTime(s *stats.Statistics) {}
 func (d *dummyPrinter) PrintRetryingToResolve(hostname string) {}
 func (d *dummyPrinter) PrintError(format string, args ...any)  {}
 
+// TestProber_RetryExecution verifies Prober.Probe end-to-end execution with jittered retry options.
 func TestProber_RetryExecution(t *testing.T) {
 	ln, port := startTCPTestServer(t)
 	defer func() { _ = ln.Close() }()
@@ -1661,6 +1731,11 @@ func TestProber_RetryExecution(t *testing.T) {
 	assert.Equal(t, 1, st.Successful)
 }
 
+// ==================================================
+// Database & Mail Extended Mock Protocol Tests
+// ==================================================
+
+// TestDBing_MockMySQL verifies MySQL HandshakeV10 server version extraction.
 func TestDBing_MockMySQL(t *testing.T) {
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	assert.NoError(t, err)
@@ -2107,6 +2182,11 @@ func TestDBing_MockSAPHANA(t *testing.T) {
 	assert.Contains(t, res.Diagnostics, "SAP HANA 2.0")
 }
 
+// ==================================================
+// DNS/DoH, gRPC, LDAP, WS, File, Cache & HTTP Payload Tests
+// ==================================================
+
+// TestDNSQueryProber_UDP verifies UDP DNS A-record query encoding and NOERROR answer parsing.
 func TestDNSQueryProber_UDP(t *testing.T) {
 	pc, err := net.ListenPacket("udp", "127.0.0.1:0")
 	assert.NoError(t, err)
@@ -2476,6 +2556,7 @@ func TestHTTPing_MockHTTPSServer(t *testing.T) {
 	assert.Contains(t, res.Diagnostics, "Caddy")
 }
 
+// TestHTTPing_SendDataAndExpectData verifies HTTP POST/GET payload transmission and ExpectData matching/mismatch errors.
 func TestHTTPing_SendDataAndExpectData(t *testing.T) {
 	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method == http.MethodPost {
@@ -2546,6 +2627,11 @@ func TestHTTPing_SendDataAndExpectData(t *testing.T) {
 	assert.Contains(t, mismatchRes.Err.Error(), `expected "missing-token" in response`)
 }
 
+// ==================================================
+// Unit Helpers, Formatters, Constructors & DNS Dissection Tests
+// ==================================================
+
+// TestFormatBytesSize verifies human-readable byte size formatting and invalid input pass-through.
 func TestFormatBytesSize(t *testing.T) {
 	assert.Equal(t, "1.5GB", formatBytesSize("1610612736"))
 	assert.Equal(t, "50MB", formatBytesSize("52428800"))
@@ -2630,6 +2716,7 @@ func TestMemcached_FormatBytes(t *testing.T) {
 	assert.Equal(t, "1.5G", formatBytes(1610612736))
 }
 
+// TestMultiProber_Workers_And_Badge verifies MultiProber worker list retention and plain/colored target badge formatting.
 func TestMultiProber_Workers_And_Badge(t *testing.T) {
 	w1 := TargetWorker{
 		Target:   "1.1.1.1:443",
@@ -2684,6 +2771,7 @@ func TestHana_VersionDecoders(t *testing.T) {
 	assert.Equal(t, "SAP HANA 1.00", decodeHanaVersion("1.00"))
 }
 
+// TestBSON_Extractors verifies typed BSON field extraction (string, int32, int64, bool) and missing-key fallbacks.
 func TestBSON_Extractors(t *testing.T) {
 	// Construct a small BSON document buffer
 	var buf bytes.Buffer
@@ -2888,6 +2976,7 @@ func TestDNSQuery_ParseDNSName_Errors(t *testing.T) {
 	assert.Error(t, err)
 }
 
+// TestDNSQuery_DissectResponse_WithAnswers verifies DNS answer section decoding for A, AAAA, compressed CNAME, and MinTTL.
 func TestDNSQuery_DissectResponse_WithAnswers(t *testing.T) {
 	// Build packet: Header (12 bytes, qdCount=1, anCount=3) + Question (example.com + Type 1 + Class 1) + Answer 1 (A: 1.2.3.4) + Answer 2 (AAAA: ::1) + Answer 3 (CNAME)
 	var pkt bytes.Buffer
@@ -2938,6 +3027,11 @@ func TestDNSQuery_DissectResponse_WithAnswers(t *testing.T) {
 	assert.Equal(t, uint32(300), resp.MinTTL)
 }
 
+// ==================================================
+// Storage Error Status & Statistics Finalization Tests
+// ==================================================
+
+// TestStorage_Ping_Mock verifies HTTP 403 error responses from S3 and Azure Blob still yield request-id diagnostics.
 func TestStorage_Ping_Mock(t *testing.T) {
 	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("x-amz-request-id", "mock-s3-req-12345")
@@ -2982,6 +3076,7 @@ func TestStorage_Ping_Mock(t *testing.T) {
 	assert.Equal(t, 403, resAzure.HTTPStatus)
 }
 
+// TestProber_FinalizeStatistics_Down verifies downtime and uptime accumulation when probing stops while target is down.
 func TestProber_FinalizeStatistics_Down(t *testing.T) {
 	st := stats.NewStatistics(stats.Options{
 		Hostname: "127.0.0.1",
@@ -3001,6 +3096,11 @@ func TestProber_FinalizeStatistics_Down(t *testing.T) {
 	assert.True(t, st.UpTime > 0)
 }
 
+// ==================================================
+// Protocol MockPing Regression Suite
+// ==================================================
+
+// TestQueue_Kafka_Mock verifies Kafka ApiVersions exchange when the mock server writes ahead of request read.
 func TestQueue_Kafka_Mock(t *testing.T) {
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	assert.NoError(t, err)
@@ -3580,6 +3680,11 @@ func TestRsync_MockPing(t *testing.T) {
 	assert.Contains(t, res.Diagnostics, "31.0")
 }
 
+// ==================================================
+// Edge Cases, Payload Matching, BSON/RESP/Oracle & Defaults Tests
+// ==================================================
+
+// TestLDAP_ExtractStringAttr verifies ASN.1 OCTET STRING attribute extraction from LDAP payloads.
 func TestLDAP_ExtractStringAttr(t *testing.T) {
 	// Construct simulated ASN.1 buffer with "vendorName" + OCTET STRING "OpenLDAP"
 	data := append([]byte("vendorName"), 0x04, 0x08)
@@ -3648,6 +3753,7 @@ func TestUDP_Ping_SendData_ExpectData(t *testing.T) {
 	assert.NoError(t, res.Err)
 }
 
+// TestCassandra_Authenticate verifies CQL AUTHENTICATE challenge parsing and authenticator class extraction.
 func TestCassandra_Authenticate(t *testing.T) {
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	assert.NoError(t, err)
@@ -3867,6 +3973,7 @@ func TestMongoDB_BSON_WireVersions(t *testing.T) {
 	assert.Equal(t, int32(9), extractBSONInt32(makeWireDoc(9), "maxWireVersion"))
 }
 
+// TestRedis_ReadRESPBulkString_Branches verifies RESP bulk string parsing for nil, valid, invalid-length, and truncated payloads.
 func TestRedis_ReadRESPBulkString_Branches(t *testing.T) {
 	// Nil bulk string
 	str, err := readRESPBulkString(bufio.NewReader(strings.NewReader("")), "$-1")
@@ -3887,6 +3994,7 @@ func TestRedis_ReadRESPBulkString_Branches(t *testing.T) {
 	assert.Error(t, err)
 }
 
+// TestOracle_Refuse_Redirect verifies Oracle TNS REFUSE (error/version parsing) and REDIRECT packet handling.
 func TestOracle_Refuse_Redirect(t *testing.T) {
 	// Test REFUSE packet
 	ln1, err := net.Listen("tcp", "127.0.0.1:0")

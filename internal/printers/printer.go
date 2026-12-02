@@ -1,23 +1,27 @@
 // Package printers provides terminal formatters, interactive Bubble Tea TUIs,
-// structured serialization (JSON, NDJSON, JSONL, CSV, TSV), and SQLite3 persistence for netping.
+// structured serialization (JSON, NDJSON/JSONL, CSV, TSV), SQLite3 persistence,
+// and multi-format export pipelines for netping.
 //
 // Objectives:
-//   - Render colorized terminal output with ANSI/VT escape sequences and UTF-8 box characters.
+//   - Render plain and colorized terminal output with ANSI/VT escape sequences and UTF-8 box characters.
 //   - Provide an interactive 120-column TUI dashboard with real-time waveform charts.
 //   - Stream structured JSON, CSV, and TSV records to stdout or files.
 //   - Persist historical probe records and summary statistics into SQLite databases.
+//   - Export single-target and multi-target fleet reports atomically across all supported formats.
 //
 // Core Components:
-//   - Printer: Core interface defining Print(msg), PrintTotalStats(), and Done().
-//   - PlainPrinter: Streamlined human-readable plain text output.
+//   - Printer: Core interface defining probe lifecycle, event printing, statistics, and shutdown hooks.
+//   - ColorPrinter / PlainPrinter: ANSI-colorized and plain-text terminal stream formatters.
 //   - JSONPrinter: JSON, Pretty-printed JSON, and NDJSON/JSONL serialization.
 //   - CSVPrinter: RFC 4180 compliant CSV and TSV streaming printer.
 //   - DatabasePrinter: CGo-free SQLite persistence using modernc.org/sqlite (database/sql).
+//   - Export helpers: Atomic single-target and fleet report exporters (JSON, CSV, TSV, SQLite3, PlainText).
 //   - DashboardModel: Bubble Tea TUI rendering real-time KPI cards and waveform graphs.
 //
 // Data Flow:
 //
-//	Prober Event -> Printer.Print() -> Formatter (Plain/JSON/CSV/DB) -> Output Destination (stdout/Disk).
+//	Prober Event -> Printer methods (PrintStart/PrintProbeSuccess/PrintProbeFailure/PrintStatistics)
+//	-> Formatter (Plain/Color/JSON/CSV/DB/Dashboard) -> Output Destination (stdout/stderr/Disk).
 package printers
 
 import (
@@ -30,7 +34,11 @@ import (
 	"github.com/edsilegx/netping/pkg/utils"
 )
 
-// PrinterConfig holds all configuration options for Printer creation
+// ==================================================
+// Configuration & Printer Interface
+// ==================================================
+
+// PrinterConfig holds all configuration options for Printer creation.
 type PrinterConfig struct {
 	OutputFormat      string
 	OutputFile        string
@@ -90,7 +98,11 @@ type Printer interface {
 	Shutdown(s *stats.Statistics)
 }
 
-// NewPrinter creates and returns an appropriate printer based on configuration
+// ==================================================
+// Printer Factory
+// ==================================================
+
+// NewPrinter creates and returns an appropriate printer based on configuration.
 func NewPrinter(cfg PrinterConfig) (Printer, error) {
 	if cfg.PrettyJSON && !cfg.OutputJSON {
 		return nil, fmt.Errorf("--pretty has no effect without the -j flag")
@@ -116,12 +128,17 @@ func NewPrinter(cfg PrinterConfig) (Printer, error) {
 		return NewPlainPrinter(), nil
 
 	default:
+		// Fall back to plain output when the terminal does not support ANSI/VT escape sequences.
 		if !EnableVirtualTerminalProcessing() {
 			return NewPlainPrinter(), nil
 		}
 		return NewColorPrinter(), nil
 	}
 }
+
+// ==================================================
+// Statistics & RTT Helpers
+// ==================================================
 
 // PrintStats is a helper method for PrintStatistics of the current printer.
 // This should be used instead of directly calling the PrintStatistics
@@ -131,7 +148,7 @@ func PrintStats(p Printer, s *stats.Statistics) {
 	p.PrintStatistics(s)
 }
 
-// CalcMinAvgMaxRttTime calculates min, avg, max, jitter, p95, and p99 RTT values
+// CalcMinAvgMaxRttTime calculates min, avg, max, jitter, p95, and p99 RTT values.
 func CalcMinAvgMaxRttTime(timeArr []float32) stats.RTTResult {
 	var result stats.RTTResult
 
@@ -145,6 +162,7 @@ func CalcMinAvgMaxRttTime(timeArr []float32) stats.RTTResult {
 		sum += t
 	}
 
+	// Clone before sorting so the caller's chronological RTT slice remains unmodified for jitter calculation.
 	sorted := slices.Clone(timeArr)
 	slices.Sort(sorted)
 

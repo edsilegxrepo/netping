@@ -1,5 +1,6 @@
 // Test Strategy (internal/app):
-//  1. Signal Context Lifecycle: Verify valid context creation and cancellation signal propagation.
+//  1. Signal Context Lifecycle: Verify SetupSignalHandler returns an active non-nil context backed by
+//     context.Background() and transitions cleanly to context.Canceled upon invoking cancel().
 package app
 
 import (
@@ -8,6 +9,10 @@ import (
 
 	"github.com/stretchr/testify/assert"
 )
+
+// ==================================================
+// Signal Handler Context Tests
+// ==================================================
 
 func TestSetupSignalHandler(t *testing.T) {
 	ctx, cancel := SetupSignalHandler(context.Background())

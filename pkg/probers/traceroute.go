@@ -1,3 +1,20 @@
+// File: pkg/probers/traceroute.go
+//
+// Objectives:
+//   - Perform hop-by-hop Layer-4 TCP route discovery with incrementing IP TTL / hop-limit values.
+//   - Correlate intermediate ICMP Time Exceeded / Destination Unreachable replies with outbound probes.
+//
+// Core Components:
+//   - TraceHop / TracerouteOptions: Hop telemetry record and route discovery parameters.
+//   - RunTraceroute: Hop-by-hop orchestration loop invoking probeTTL and bounded reverse DNS lookups.
+//   - probeTTL: Per-hop probe using net.Dialer.Control (setSocketTTL) and best-effort ICMP listener.
+//   - parseTracerouteICMPReply: Embedded TCP destination-port matcher for ICMPv4 and ICMPv6 error payloads.
+//
+// Functionality & Data Flow:
+//
+//	TracerouteOptions -> RunTraceroute -> for ttl=1..MaxHops -> probeTTL (setSocketTTL + DialContext + ICMP listener)
+//	-> classifyTracerouteDialError + lookupAddrBounded -> TraceHop + onHop callback
+
 package probers
 
 import (
@@ -16,6 +33,11 @@ import (
 	"github.com/edsilegx/netping/pkg/utils"
 )
 
+// ==================================================
+// Types & Configuration
+// ==================================================
+
+// TraceHop holds per-TTL route discovery measurements, responder address, and reachability state.
 type TraceHop struct {
 	Hop      int
 	Addr     net.Addr
@@ -25,6 +47,7 @@ type TraceHop struct {
 	Timeout  bool
 }
 
+// TracerouteOptions configures Layer-4 traceroute execution bounds and target details.
 type TracerouteOptions struct {
 	Target   string
 	IP       netip.Addr
@@ -35,7 +58,12 @@ type TracerouteOptions struct {
 	Timeout  time.Duration
 }
 
-// Traceroute executes a hop-by-hop Layer-4 route discovery to the target.
+// ==================================================
+// Route Discovery Engine
+// ==================================================
+
+// RunTraceroute executes a hop-by-hop Layer-4 route discovery to the target.
+// It preserves and extends Traceroute hop-by-hop discovery, invoking onHop after each TTL completes.
 func RunTraceroute(ctx context.Context, opts TracerouteOptions, onHop func(hop TraceHop)) ([]TraceHop, error) {
 	maxHops := opts.MaxHops
 	if maxHops <= 0 {
@@ -108,6 +136,11 @@ func RunTraceroute(ctx context.Context, opts TracerouteOptions, onHop func(hop T
 	return hops, nil
 }
 
+// ==================================================
+// Resolution & Error Classification Helpers
+// ==================================================
+
+// lookupAddrBounded performs a time-bounded reverse PTR lookup so slow DNS does not stall hop streaming.
 func lookupAddrBounded(ctx context.Context, rawAddr string, maxWait time.Duration) string {
 	ipStr := rawAddr
 	if host, _, err := net.SplitHostPort(rawAddr); err == nil {
@@ -122,7 +155,8 @@ func lookupAddrBounded(ctx context.Context, rawAddr string, maxWait time.Duratio
 	return names[0]
 }
 
-func classifyTracerouteDialError(err error) (reached bool, timedOut bool) {
+// classifyTracerouteDialError distinguishes target arrival (connection refused) from timeouts and intermediate TTL errors.
+func classifyTracerouteDialError(err error) (reached, timedOut bool) {
 	if err == nil {
 		return true, false
 	}
@@ -143,6 +177,12 @@ func classifyTracerouteDialError(err error) (reached bool, timedOut bool) {
 	return false, false
 }
 
+// ==================================================
+// ICMP & TTL Probe Helpers
+// ==================================================
+
+// parseTracerouteICMPReply checks whether an ICMP TimeExceeded or DestinationUnreachable packet
+// embeds an original IPv4/IPv6 TCP header targeting dstPort.
 func parseTracerouteICMPReply(buf []byte, isIPv6 bool, dstPort uint16) bool {
 	icmpMsg := buf
 	if !isIPv6 && len(buf) >= 20 && (buf[0]>>4) == 4 {
@@ -178,6 +218,7 @@ func parseTracerouteICMPReply(buf []byte, isIPv6 bool, dstPort uint16) bool {
 	if icmpMsg[0] != 3 && icmpMsg[0] != 1 {
 		return false
 	}
+	// Embedded IPv6 header is fixed at 40 bytes; destination port sits at bytes 2..4 of the embedded TCP header.
 	emb := icmpMsg[8:]
 	if len(emb) < 44 || (emb[0]>>4) != 6 {
 		return false
@@ -250,6 +291,7 @@ func probeTTL(ctx context.Context, targetAddr string, dstPort uint16, isIPv6 boo
 		return 0, nil, false, true
 	}
 
+	// Allow a brief drain window for the async ICMP error packet to arrive after the TCP dial fails.
 	var responderAddr net.Addr
 	if pcErr == nil {
 		select {

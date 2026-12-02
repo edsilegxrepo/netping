@@ -1,3 +1,23 @@
+// File: pkg/probers/ldap.go
+//
+// Objectives:
+//   - Implement LDAPv3 (RFC 4511, port 389) and LDAPS (port 636) directory
+//     probing via ASN.1 BER-encoded Anonymous Simple Bind and RootDSE search.
+//
+// Core Components:
+//   - LDAPOptions: Directory host/IP, port, TLS flags, timeout, and dialer.
+//   - LDAPing: Pinger implementation building raw BER BindRequest/SearchRequest PDUs.
+//   - ldapResultCodeName / extractLDAPStringAttr: Result-code mapper and
+//     lightweight BER OCTET STRING attribute extractor.
+//
+// Functionality & Data Flow:
+//   - NewLDAPing defaults port 636 for LDAPS or 389 for plaintext LDAP.
+//   - Ping connects, transmits an Anonymous Simple BindRequest, locates the
+//     ENUMERATED resultCode (tag 0x0A) in the BindResponse, and on bind success
+//     issues a RootDSE SearchRequest (RFC 4512) to harvest BaseDN and DC hostname.
+//   - Auth-policy rejections (codes 7, 49, 53) still prove directory reachability
+//     and are reported as diagnostics without failing the probe.
+
 package probers
 
 import (
@@ -12,6 +32,11 @@ import (
 	"time"
 )
 
+// ============================================================================
+// Types & Constructors
+// ============================================================================
+
+// LDAPOptions configures an LDAP or LDAPS directory prober instance.
 type LDAPOptions struct {
 	Hostname   string
 	IP         netip.Addr
@@ -62,6 +87,10 @@ func NewLDAPing(opts LDAPOptions) *LDAPing {
 		dialer:     d,
 	}
 }
+
+// ============================================================================
+// Core Probing Logic
+// ============================================================================
 
 // Ping connects to the LDAP daemon, transmits an RFC 4511 Anonymous Simple Bind Request, and validates the BindResponse.
 func (l *LDAPing) Ping(ctx context.Context) ProbeResult {
@@ -237,6 +266,7 @@ func (l *LDAPing) Ping(ctx context.Context) ProbeResult {
 	diags = append(diags, "Protocol: LDAPv3")
 	rtt := time.Since(start)
 
+	// Treat auth-policy/credential rejections (7, 49, 53) as reachable directory responses.
 	var probeErr error
 	if hasResultCode && resultCode != 0 && resultCode != 7 && resultCode != 49 && resultCode != 53 {
 		probeErr = fmt.Errorf("ldap bind returned error code %d (%s)", resultCode, ldapResultCodeName(resultCode))
@@ -250,6 +280,11 @@ func (l *LDAPing) Ping(ctx context.Context) ProbeResult {
 	}
 }
 
+// ============================================================================
+// Helpers
+// ============================================================================
+
+// ldapResultCodeName maps an RFC 4511 LDAPResult code byte to its symbolic name.
 func ldapResultCodeName(code byte) string {
 	switch code {
 	case 0:

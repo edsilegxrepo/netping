@@ -3,14 +3,17 @@
 //
 // Objectives:
 //   - Expose OpenMetrics / Prometheus scrape endpoints without heavy external SDKs.
-//   - Report target reachability, RTT (min/avg/max/latest), packet loss, and RFC 3550 jitter.
+//   - Report target reachability, RTT (latest), packet loss ratio, RFC 3550 jitter, and uptime/downtime counters.
+//   - Default bare metrics bind addresses to loopback (127.0.0.1) and support optional TLS 1.2+.
 //
 // Core Components:
-//   - StartMetricsServer: HTTP listener serving the standard GET /metrics endpoint.
+//   - NormalizeMetricsAddr: Rewrites wildcard/empty host bind strings to 127.0.0.1.
+//   - StartMetricsServer / StartMetricsServerTLS: Single-target HTTP/TLS listener serving tcping_* metrics on /metrics.
+//   - StartMultiMetricsServer / StartMultiMetricsServerTLS: Multi-target listener serving netping_* metrics on /metrics.
 //
 // Data Flow:
 //
-//	Prometheus Scraper -> GET /metrics -> Statistics.Snapshot() -> OpenMetrics Text Format -> HTTP 200.
+//	Prometheus Scraper -> GET /metrics -> Statistics.View() & IsDestDown() -> Prometheus Text Format (0.0.4) -> HTTP 200.
 package metrics
 
 import (
@@ -27,6 +30,10 @@ import (
 	"github.com/edsilegx/netping/pkg/stats"
 )
 
+// ==================================================
+// Address Normalization & Transport Helpers
+// ==================================================
+
 // NormalizeMetricsAddr ensures bare ":port" or wildcard host metrics addresses default to loopback (127.0.0.1).
 func NormalizeMetricsAddr(addr string) string {
 	trimmed := strings.TrimSpace(addr)
@@ -38,6 +45,7 @@ func NormalizeMetricsAddr(addr string) string {
 	return trimmed
 }
 
+// startHTTPOrTLS serves srv over TLS 1.2+ when certFile and keyFile are both non-empty, or plaintext HTTP otherwise.
 func startHTTPOrTLS(srv *http.Server, certFile, keyFile string) {
 	if certFile != "" && keyFile != "" {
 		srv.TLSConfig = &tls.Config{MinVersion: tls.VersionTLS12}
@@ -50,6 +58,10 @@ func startHTTPOrTLS(srv *http.Server, certFile, keyFile string) {
 		fmt.Fprintf(os.Stderr, "prometheus metrics server error: %v\n", err)
 	}
 }
+
+// ==================================================
+// Single-Target Prometheus Exporter
+// ==================================================
 
 // StartMetricsServer starts an embedded lightweight Prometheus metrics exporter on plaintext loopback.
 func StartMetricsServer(ctx context.Context, addr string, s *stats.Statistics) *http.Server {
@@ -139,6 +151,10 @@ func StartMetricsServerTLS(ctx context.Context, addr, certFile, keyFile string, 
 	return srv
 }
 
+// ==================================================
+// Multi-Target Prometheus Exporter
+// ==================================================
+
 // StartMultiMetricsServer starts an embedded Prometheus metrics exporter for multiple target statistics.
 func StartMultiMetricsServer(ctx context.Context, addr string, statsList []*stats.Statistics) *http.Server {
 	return StartMultiMetricsServerTLS(ctx, addr, "", "", statsList)
@@ -154,6 +170,7 @@ func StartMultiMetricsServerTLS(ctx context.Context, addr, certFile, keyFile str
 			view   stats.ViewSnapshot
 			isDown bool
 		}
+		// Snapshot every non-nil target up front so all metric families in one scrape share a consistent view.
 		snaps := make([]targetSnap, 0, len(statsList))
 		for _, s := range statsList {
 			if s == nil {

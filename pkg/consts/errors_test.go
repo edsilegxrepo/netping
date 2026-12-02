@@ -1,3 +1,10 @@
+// File: pkg/consts/errors_test.go
+//
+// Test Strategy (pkg/consts):
+//  1. Nil & Fallback Handling: Verify WithExitCode(nil) returns nil and ExitCodeForError returns ExitSuccess/fallback appropriately.
+//  2. Error Chain Preservation: Verify CodedError preserves underlying errors through fmt.Errorf %w and errors.Is.
+//  3. Exit Code Stability: Assert numeric invariants for ExitAuthError (8) and ExitPermissionError (9).
+
 package consts
 
 import (
@@ -7,6 +14,10 @@ import (
 
 	"github.com/stretchr/testify/assert"
 )
+
+// ==================================================
+// Exit Code Wrapper & Extraction Tests
+// ==================================================
 
 func TestExitErrorWrapper(t *testing.T) {
 	assert.NoError(t, WithExitCode(ExitAuthError, nil))

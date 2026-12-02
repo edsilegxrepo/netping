@@ -1,3 +1,17 @@
+// File: pkg/probers/factory.go
+//
+// Objectives:
+//   - Provide a single construction entry point mapping protocol identifiers to concrete Pinger implementations.
+//   - Normalize shared defaults (fallback timeouts, TLS settings, dialer injection) across all supported protocols.
+//
+// Core Components:
+//   - FactoryOptions: Unified superset of target, transport, TLS, and protocol-specific configuration fields.
+//   - BuildPinger: Switch-based protocol factory returning a configured Pinger (defaulting to TCP).
+//
+// Functionality & Data Flow:
+//
+//	FactoryOptions -> BuildPinger -> Protocol-specific Options mapping -> Concrete Pinger constructor
+
 package probers
 
 import (
@@ -8,6 +22,10 @@ import (
 
 	"github.com/edsilegx/netping/pkg/consts"
 )
+
+// ==================================================
+// Factory Configuration & Constructor
+// ==================================================
 
 // FactoryOptions defines all parameters necessary to construct any of the 60 supported protocol identifiers.
 type FactoryOptions struct {
@@ -34,6 +52,8 @@ type FactoryOptions struct {
 }
 
 // BuildPinger constructs a Pinger for the specified protocol and options.
+// Unrecognized protocols fall back to a standard TCP prober, and non-positive
+// timeouts default to 2 seconds.
 func BuildPinger(opts FactoryOptions) Pinger {
 	dialer := opts.Dialer
 	timeout := opts.Timeout

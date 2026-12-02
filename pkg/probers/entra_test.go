@@ -1,3 +1,13 @@
+// File: pkg/probers/entra_test.go
+//
+// Test Strategy:
+//   - Tests Microsoft Entra ID discovery probing end-to-end via `BuildPinger(consts.ENTRA)`
+//     against ephemeral `httptest.NewServer` OIDC discovery and JWKS endpoints.
+//   - Uses `generateTestCertBase64` to synthesize RSA X.509 certificates verifying both
+//     healthy (60-day) and critical-alert (5-day) key expiration diagnostics.
+//   - Covers sovereign cloud classification (Commercial, US Gov, China 21Vianet), URL path
+//     normalization, JWKS cache hits/malformed certs, and HTTP 500 / dial-refused errors.
+
 package probers
 
 import (
@@ -21,6 +31,11 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+// ==================================================
+// Test Helpers
+// ==================================================
+
+// generateTestCertBase64 creates a self-signed RSA X.509 certificate encoded as base64 DER for JWKS x5c fixtures.
 func generateTestCertBase64(t *testing.T, notAfter time.Time) string {
 	priv, err := rsa.GenerateKey(rand.Reader, 2048)
 	require.NoError(t, err)
@@ -40,6 +55,10 @@ func generateTestCertBase64(t *testing.T, notAfter time.Time) string {
 
 	return base64.StdEncoding.EncodeToString(certBytes)
 }
+
+// ==================================================
+// Discovery & JWKS Alert Integration Tests
+// ==================================================
 
 func TestEntra_PingSuccessWithJWKSAudit(t *testing.T) {
 	certB64 := generateTestCertBase64(t, time.Now().Add(60*24*time.Hour))
@@ -147,6 +166,10 @@ func TestEntra_PingCriticalKeyExpiryAlert(t *testing.T) {
 	assert.Contains(t, res.Diagnostics, "CRITICAL ALERT: Key critical-key-01 expires")
 }
 
+// ==================================================
+// URL Construction & Sovereign Cloud Diagnostics
+// ==================================================
+
 func TestEntra_BuildTargetURL_Variations(t *testing.T) {
 	// 1. Default target with empty URI
 	p2 := NewEntraing(EntraOptions{
@@ -201,6 +224,10 @@ func TestEntra_Diagnostics_ChinaAndCustom(t *testing.T) {
 	assert.Contains(t, diag, "Scopes: [openid, profile]")
 	assert.Contains(t, diag, "SigningAlgs: [RS256]")
 }
+
+// ==================================================
+// Caching & Error Handling Tests
+// ==================================================
 
 func TestEntra_JWKS_Caching_And_Errors(t *testing.T) {
 	p := NewEntraing(EntraOptions{

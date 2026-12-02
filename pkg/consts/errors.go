@@ -1,6 +1,24 @@
+// File: pkg/consts/errors.go
+//
+// Objectives:
+//   - Attach deterministic CLI/daemon exit codes to domain errors without breaking errors.Is/As chains.
+//
+// Core Components:
+//   - ExitCoder: Interface implemented by errors carrying a machine-readable exit code.
+//   - CodedError: Error wrapper storing an Exit* constant alongside the underlying error.
+//   - WithExitCode / ExitCodeForError: Wrapping and extraction helpers for cmd/netping.
+//
+// Functionality & Data Flow:
+//
+//	Subsystems -> WithExitCode(Exit*, err) -> fmt.Errorf("%w") -> ExitCodeForError -> os.Exit(code)
+
 package consts
 
 import "errors"
+
+// ==================================================
+// Error Interfaces & Types
+// ==================================================
 
 // ExitCoder allows domain errors to specify the process exit code returned by cmd/netping.
 type ExitCoder interface {
@@ -37,6 +55,10 @@ func (e *CodedError) ExitCode() int {
 	}
 	return e.Code
 }
+
+// ==================================================
+// Exit Code Wrapping & Extraction Helpers
+// ==================================================
 
 // WithExitCode wraps err with code. Returns nil if err is nil.
 func WithExitCode(code int, err error) error {

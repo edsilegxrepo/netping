@@ -15,7 +15,7 @@ Traditional ping utilities are typically restricted to Layer 3 ICMP or simple La
 - **Real-Time Visual Telemetry**:
   - **120-Column Interactive TUI Dashboard (`--dashboard`)** with a 106-point latency waveform chart.
   - **Zero-Dependency Web Dashboard (`--web`)** with Server-Sent Events (SSE) and Canvas 2D timeline graphs.
-- **REST Trigger Listener & Fleet Orchestration (`--trigger-mode`)**: Dynamic probe execution via authenticated `POST /api/v1/trigger` with OWASP-compliant Argon2id key validation.
+- **REST Trigger Listener & Fleet Orchestration (`--trigger-mode`)**: Dynamic probe execution via authenticated `POST /api/v1/trigger` using constant-time SHA-256 bearer-token verification (`--web-auth-token`) or loopback-only development mode.
 - **Enterprise Resilience & Socket Controls**: Prevent socket exhaustion under high frequencies via `SO_LINGER=0` fast teardown (`--fast-close`), and recover from transient drops with randomized exponential jitter backoff (`--retry`).
 - **Flexible Data Pipelines**: Stream data natively into SIEM and monitoring pipelines using structured output formats via `--output-format` (`json`, `pretty_json`, `ndjson`, `jsonl`, `csv`, `tsv`, `sqlite`, `txt`) with optional `--output-file`, or Prometheus metrics (`--metrics-addr`).
 
@@ -31,7 +31,7 @@ Traditional ping utilities are typically restricted to Layer 3 ICMP or simple La
 
 ### 2.2. Secret Management & Authentication Policy
 - **Zero Ingestion of Sensitive Credentials**: `netping` probes endpoint reachability and wire protocol health via standard unauthenticated handshakes (e.g. Postgres `SSLRequest`, MySQL `HandshakeV10`, MongoDB `isMaster`, Kafka `ApiVersions`, RabbitMQ `0-9-1 Connection.Start`).
-- **Argon2id REST API Authentication**: Trigger listener endpoints enforce RFC 9106 Argon2id cryptographic key hashing with 30s TTL in-memory verification caching and memory-scrubbing primitives (`ZeroBytes`).
+- **CSPRNG Bearer Token & Session Hardening**: Web UI and trigger REST endpoints enforce `>=64`-character `crypto/rand` base62 tokens (`--web-auth-token` / `NETPING_WEB_AUTH_TOKEN`), owner-only (`0o400`) file storage, constant-time SHA-256 comparisons, per-IP login rate limiting, `HttpOnly`/`SameSite=Strict` LRU cookie sessions, optional TLS (`--web-tls-cert`/`--web-tls-key`), export directory sandboxing (`--web-export-dir`), and Zero-Leak URL query-token blocking.
 
 ### 2.3. Privilege Separation & Execution Context
 - **Unprivileged Execution Context**: `netping` operates strictly as a standard, unprivileged non-root user.
@@ -60,7 +60,9 @@ Traditional ping utilities are typically restricted to Layer 3 ICMP or simple La
   - `5`: Target unreachable (100% packet loss).
   - `6`: Partial packet loss (>0% and <100%).
   - `7`: Local storage or write failure (CSV/TSV/SQLite).
-  - `130`: Terminated by user via `Ctrl+C` (SIGINT).
+  - `8`: Authentication, TLS configuration, or trigger security guardrail failure.
+  - `9`: Insufficient privileges for socket or local resource bind.
+  - `130`: Terminated by user via `Ctrl+C` (`SIGINT`) / `SIGTERM`.
 
 ---
 
@@ -86,6 +88,8 @@ netping --host <host1,host2> --port <port1,port2> [options]
 | `--send` | `string` | `""` | Payload to transmit on connection (raw string for TCP/UDP; automatically switches HTTP/S prober to `POST` with request body). |
 | `--expect` | `string` | `""` | Expected response substring for validation (checks raw socket replies; automatically switches HTTP/S prober to `GET` to validate response body). |
 | `--starttls` | `bool` | `false` | Explicitly initiate protocol-level STARTTLS negotiation (SMTP/IMAP/POP3/LDAP). |
+| `--tls-skip-verify` | `bool` | `false` | Skip TLS certificate verification for outbound protocol probes. |
+| `--tls-ca` | `string` | `""` | Path to a custom PEM CA bundle for outbound protocol probe TLS verification. |
 
 ### 4.2. Timing, Limits & SLA Thresholds
 | Flag | Type | Default | Description |
@@ -141,15 +145,21 @@ netping --host <host1,host2> --port <port1,port2> [options]
 | `--url-prefix` | `string` | `""` | Base URL subpath when running behind reverse proxies (e.g. `/probe`). |
 | `--sparkline` | `bool` | `false` | Render live terminal latency sparklines in standard console output. |
 
-### 4.7. REST API Trigger Daemon & Authentication
+### 4.7. REST API Trigger Daemon, Authentication & Web Security
 | Flag | Type | Default | Description |
 | :--- | :---: | :---: | :--- |
 | `--trigger-mode` | `bool` | `false` | Start as an idle daemon accepting dynamic on-demand probe triggers via REST API. |
-| `--generate-api-key` | `string` | `""` | Generate a high-entropy API key and persist its Argon2id hash to specified store path. |
-| `--api-key-store` | `string` | `""` | Path to JSON keystore containing valid Argon2id hashed API keys. |
-| `--api-key-hash` | `string` | `""` | Single raw Argon2id hash string for direct authentication without a keystore file. |
+| `--web-auth-token` | `bool` | `false` | Enforce web/trigger authentication token (auto-generated in `~/.config/netping/token` unless `--token-file` or `NETPING_WEB_AUTH_TOKEN` is set). |
+| `--persistent-token` | `bool` | `false` | Persist authentication token across restarts (requires `--web-auth-token`). |
+| `--token-file` | `string` | `""` | Custom file path for the bearer authentication token (requires `--web-auth-token`). |
+| `--session-timeout` | `int` | `1800` | Web UI session idle timeout in seconds (`0` to disable idle expiration). |
+| `--web-tls-cert` | `string` | `""` | Path to server TLS certificate PEM file for HTTPS web UI and optional metrics TLS. |
+| `--web-tls-key` | `string` | `""` | Path to server TLS private key PEM file for HTTPS web UI and optional metrics TLS. |
+| `--web-export-dir` | `string` | `""` | Directory allowlist for host-side `POST /api/v1/export` writes (disabled when empty). |
+| `--web-cors-origin` | `string` | `""` | Comma-separated allowed CORS origins (empty restricts to same-origin requests). |
+| `--allow-insecure-trigger` | `bool` | `false` | Allow non-loopback `--trigger-mode` listener without `--web-auth-token`. |
 | `--trigger-concurrency` | `int` | `100` | Maximum parallel worker threads for dynamic on-demand trigger executions. |
-| `--history-limit` | `uint` | `1000000` | In-memory ring buffer event capacity for SSE broadcaster and REST history APIs. |
+| `--history-limit` | `uint` | `1000000` | In-memory ring buffer event capacity for SSE broadcaster and REST history APIs (max `5000000`). |
 
 ### 4.8. General & Informational
 | Flag | Type | Default | Description |
@@ -487,32 +497,22 @@ TARGET                       SENT       RECV       LOSS %     AVG (ms)   MAX (ms
 
 ---
 
-### 5.5. Dynamic REST Trigger Daemon & API Key Authentication
+### 5.5. Dynamic REST Trigger Daemon & Bearer Token Authentication
 
 `netping` can run as a long-lived, headless daemon accepting dynamic, authenticated probe triggers from CI/CD pipelines, orchestrators, and monitoring systems.
 
-#### 1. Generate an Argon2id API Key
+#### 1. Start the Authenticated Trigger Listener Daemon
 ```bash
-netping --generate-api-key ./keystore.json
+# Auto-generates a 64-char base62 bearer token (0o400) in ~/.config/netping/token (or --token-file)
+netping --trigger-mode --web-auth-token --persistent-token --listen 127.0.0.1:3000 --trigger-concurrency 50
 ```
-```text
-✓ API Key generated successfully!
+*(Or supply a 64+ char token explicitly via `NETPING_WEB_AUTH_TOKEN`. Non-loopback `--trigger-mode` listeners require `--web-auth-token` unless `--allow-insecure-trigger` is passed.)*
 
-  API Key (Save now - cannot be recovered):
-  np_live_018f9e6b4a2c7d8e9f0a1b2c3d4e5f6a7b8c9d0e1f2a3b4c
-
-  Argon2id Hash saved to: ./keystore.json
-```
-
-#### 2. Start the Trigger Listener Daemon
+#### 2. Execute Dynamic On-Demand Probes (`POST /api/v1/trigger`)
 ```bash
-netping --trigger-mode --api-key-store ./keystore.json --listen :3000 --trigger-concurrency 50
-```
-
-#### 3. Execute Dynamic On-Demand Probes (`POST /api/v1/trigger`)
-```bash
-curl -X POST http://localhost:3000/api/v1/trigger \
-  -H "Authorization: Bearer np_live_018f9e6b4a2c7d8e9f0a1b2c3d4e5f6a7b8c9d0e1f2a3b4c" \
+TOKEN="$(cat ~/.config/netping/token)"
+curl -X POST http://127.0.0.1:3000/api/v1/trigger \
+  -H "Authorization: Bearer ${TOKEN}" \
   -H "Content-Type: application/json" \
   -d '{
     "target": "example.com:443",
@@ -526,17 +526,22 @@ curl -X POST http://localhost:3000/api/v1/trigger \
   }'
 ```
 
-#### 4. REST API Endpoint Reference
+#### 3. REST API Endpoint Reference
 | Endpoint | Method | Auth | Description |
 | :--- | :---: | :---: | :--- |
-| `/api/v1/trigger` | `POST` | Bearer Token | Execute synchronous or count-limited dynamic probe runs. |
-| `/api/v1/targets` | `GET` | Public / Key | List all actively monitored targets and current metrics. |
-| `/api/v1/metrics` | `GET` | Public / Key | Retrieve target-level SLA metrics, loss %, and jitter. |
-| `/api/v1/probes` | `GET` | Public / Key | Paginated historical probe events with filtering. |
-| `/api/v1/events` | `GET` | Public / Key | Real-time Server-Sent Events (SSE) stream. |
-| `/api/v1/export/csv` | `GET` | Public / Key | Export current fleet telemetry as an RFC 4180 CSV file. |
-| `/api/v1/export/json`| `GET` | Public / Key | Export current fleet telemetry as structured JSON. |
-| `/api/v1/openapi.json` | `GET` | Public | OpenAPI 3.0 specification for automated SDK generation. |
+| `/api/v1/auth/login` | `POST` | Public | Exchange bearer token for an `HttpOnly`, `SameSite=Strict` session cookie (rate-limited). |
+| `/api/v1/auth/logout` | `POST` | Public / Session | Revoke active browser session cookie. |
+| `/api/v1/auth/status` | `GET` | Public | Report whether auth is enabled, session state, and configured idle timeout. |
+| `/api/v1/trigger` | `POST` | Token / Session (when enabled) | Execute synchronous or count-limited dynamic probe runs. |
+| `/api/v1/trigger/status` | `GET` | Token / Session (when enabled) | Inspect dynamic trigger capacity and active worker status. |
+| `/api/v1/health` | `GET` | Token / Session (when enabled) | Check server health, uptime, and broadcaster status. |
+| `/api/v1/targets` | `GET` | Token / Session (when enabled) | List all actively monitored targets and current metrics. |
+| `/api/v1/metrics` | `GET` | Token / Session (when enabled) | Retrieve target-level SLA metrics, loss %, and jitter. |
+| `/api/v1/probes` | `GET` | Token / Session (when enabled) | Paginated historical probe events with filtering. |
+| `/api/v1/stream` | `GET` | Token / Session (when enabled) | Real-time Server-Sent Events (SSE) stream. |
+| `/api/v1/export` | `GET` / `POST` | Token / Session (when enabled) | Stream telemetry export (`?format=csv\|tsv\|json\|pretty_json\|ndjson\|jsonl\|sqlite`) or host save (requires `--web-export-dir`). |
+| `/api/v1/reset` | `POST` | Token / Session (when enabled) | Clear accumulated telemetry counters and history (`POST`-only). |
+| `/api/v1/openapi.json` | `GET` | Public | OpenAPI 3.0 specification for automated SDK generation (`/docs` serves UI). |
 
 ---
 

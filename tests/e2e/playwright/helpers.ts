@@ -1,3 +1,35 @@
+/**
+ * @file helpers.ts
+ *
+ * Objectives:
+ *   Provides test-harness utilities to build, launch, health-check, and tear down
+ *   isolated `netping` trigger-mode server instances and local TCP echo targets
+ *   for Playwright E2E browser tests.
+ *
+ * Core Components:
+ *   - `ManagedServer`: Handle containing runtime URLs, temp paths, bearer token,
+ *     echo target port, and async `stop()` cleanup callback.
+ *   - `getFreePort` / `startEchoTCPTarget`: Ephemeral loopback socket allocators.
+ *   - `resolveBinaryPath`: Locates `NETPING_BIN`, repo binary, or auto-builds `./cmd`.
+ *   - `generateSelfSignedCert`: Generates ephemeral ECDSA P-256 TLS certs via `go run`.
+ *   - `startNetpingTriggerServer`: Spawns `netping --trigger-mode` and waits for readiness.
+ *
+ * Functionality & Data Flow:
+ *   Each test calls `startNetpingTriggerServer()`, which creates an isolated temp
+ *   directory, allocates free loopback ports for both the web UI and a local TCP
+ *   echo target, optionally compiles/generates TLS credentials, spawns the `netping`
+ *   child process, polls `/api/v1/auth/status`, reads the generated `--token-file`,
+ *   and returns a `ManagedServer` whose `stop()` terminates processes and cleans temp files.
+ *
+ * Test Strategy:
+ *   - Isolation: Every server instance runs in a fresh `os.tmpdir()` workspace with
+ *     ephemeral `127.0.0.1:0` ports so tests never collide on ports, exports, or tokens.
+ *   - Readiness & Failure Diagnostics: Health polling aborts immediately if the child
+ *     exits early and includes captured stdout/stderr logs in thrown errors.
+ *   - Deterministic Teardown: `stop()` attempts graceful `SIGTERM` before escalating
+ *     to `SIGKILL` after 2.5s, then closes the echo server and removes temp directories.
+ */
+
 import { ChildProcess, spawn, spawnSync } from 'child_process';
 import * as fs from 'fs';
 import * as http from 'http';
@@ -6,8 +38,17 @@ import * as net from 'net';
 import * as os from 'os';
 import * as path from 'path';
 
+// ==================================================
+// Module State & Types
+// ==================================================
+
+/** Cached path to an auto-built `netping` test binary reused across specs in the same run. */
 let autoBuiltBinary: string | null = null;
 
+/**
+ * Represents a running, isolated `netping --trigger-mode` server and its paired
+ * local TCP echo target for Playwright E2E tests.
+ */
 export interface ManagedServer {
   baseURL: string;
   tokenFile: string;
@@ -17,6 +58,15 @@ export interface ManagedServer {
   stop: () => Promise<void>;
 }
 
+// ==================================================
+// Network & Local Target Helpers
+// ==================================================
+
+/**
+ * Allocates an ephemeral free TCP port on `127.0.0.1` by briefly binding port 0.
+ *
+ * @returns Available TCP port number on loopback.
+ */
 export async function getFreePort(): Promise<number> {
   return new Promise((resolve, reject) => {
     const srv = net.createServer();
@@ -38,6 +88,12 @@ export async function getFreePort(): Promise<number> {
   });
 }
 
+/**
+ * Starts a local TCP echo server on an ephemeral loopback port so probe triggers
+ * succeed deterministically without external network dependencies.
+ *
+ * @returns The bound port and an async `close()` teardown function.
+ */
 export async function startEchoTCPTarget(): Promise<{ port: number; close: () => Promise<void> }> {
   const srv = net.createServer((sock) => {
     sock.on('data', (chunk) => {
@@ -55,6 +111,16 @@ export async function startEchoTCPTarget(): Promise<{ port: number; close: () =>
   };
 }
 
+// ==================================================
+// Binary Resolution & Health Probing
+// ==================================================
+
+/**
+ * Resolves the `netping` executable path from `NETPING_BIN`, the repository root,
+ * or by compiling `./cmd` once into a temporary directory.
+ *
+ * @returns Filesystem path to the `netping` binary.
+ */
 function resolveBinaryPath(): string {
   if (process.env.NETPING_BIN && fs.existsSync(process.env.NETPING_BIN)) {
     return process.env.NETPING_BIN;
@@ -81,6 +147,13 @@ function resolveBinaryPath(): string {
   return built;
 }
 
+/**
+ * Performs a single HTTP/HTTPS GET probe against the server's auth status endpoint,
+ * tolerating self-signed certificates during readiness polling.
+ *
+ * @param statusURL Full URL to `/api/v1/auth/status`.
+ * @returns `true` if a 2xx HTTP response is received within 1 second.
+ */
 function probeAuthStatus(statusURL: string): Promise<boolean> {
   return new Promise((resolve) => {
     const mod = statusURL.startsWith('https://') ? https : http;
@@ -100,6 +173,13 @@ function probeAuthStatus(statusURL: string): Promise<boolean> {
   });
 }
 
+/**
+ * Polls `/api/v1/auth/status` until the spawned `netping` server is ready or exits/times out.
+ *
+ * @param baseURL Base URL (including any URL prefix) of the server under test.
+ * @param child Spawned `netping` child process handle.
+ * @param logs Accessor returning captured stdout/stderr for failure diagnostics.
+ */
 async function waitForHealth(baseURL: string, child: ChildProcess, logs: () => string): Promise<void> {
   const deadline = Date.now() + 10_000;
   while (Date.now() < deadline) {
@@ -114,6 +194,17 @@ async function waitForHealth(baseURL: string, child: ChildProcess, logs: () => s
   throw new Error(`timed out waiting for ${baseURL}/api/v1/auth/status:\n${logs()}`);
 }
 
+// ==================================================
+// Ephemeral TLS Certificate Generation
+// ==================================================
+
+/**
+ * Generates an ephemeral self-signed ECDSA P-256 certificate and private key in `tmpDir`
+ * valid for `127.0.0.1` and `localhost` by executing an inline Go helper script.
+ *
+ * @param tmpDir Isolated temporary directory for cert/key output.
+ * @returns Paths to the generated PEM certificate and private key files.
+ */
 function generateSelfSignedCert(tmpDir: string): { certFile: string; keyFile: string } {
   const certFile = path.join(tmpDir, 'web-cert.pem');
   const keyFile = path.join(tmpDir, 'web-key.pem');
@@ -178,6 +269,18 @@ func main() {
   return { certFile, keyFile };
 }
 
+// ==================================================
+// Managed Server Lifecycle
+// ==================================================
+
+/**
+ * Launches an isolated `netping --trigger-mode` web server with an accompanying
+ * loopback TCP echo target, waits for health readiness and token generation, and
+ * returns a `ManagedServer` handle with deterministic cleanup.
+ *
+ * @param options Optional server flags controlling auth, TLS, session timeout, URL prefix, and extra CLI args.
+ * @returns Initialized `ManagedServer` instance ready for browser and API tests.
+ */
 export async function startNetpingTriggerServer(options: {
   enableAuth?: boolean;
   enableTLS?: boolean;
@@ -238,6 +341,7 @@ export async function startNetpingTriggerServer(options: {
   try {
     await waitForHealth(baseURL, child, () => combinedLogs);
   } catch (err) {
+    // Clean up child, echo target, and temp dir immediately if startup fails.
     child.kill('SIGKILL');
     await echoTarget.close();
     fs.rmSync(tmpDir, { recursive: true, force: true });
@@ -246,6 +350,7 @@ export async function startNetpingTriggerServer(options: {
 
   let token = '';
   if (options.enableAuth !== false) {
+    // Token file creation may slightly trail HTTP listener readiness; poll briefly before failing.
     const deadline = Date.now() + 3000;
     while (Date.now() < deadline && !fs.existsSync(tokenFile)) {
       await new Promise((r) => setTimeout(r, 50));
@@ -261,6 +366,7 @@ export async function startNetpingTriggerServer(options: {
 
   const stop = async () => {
     if (child.exitCode === null) {
+      // Request graceful shutdown on POSIX (default signal on Windows), escalating to SIGKILL after 2.5s.
       child.kill(process.platform === 'win32' ? undefined : 'SIGTERM');
       await new Promise<void>((resolve) => {
         const timer = setTimeout(() => {

@@ -1,3 +1,18 @@
+// File: pkg/probers/udp.go
+//
+// Objectives:
+//   - Probe Layer-4 UDP reachability and round-trip latency with custom or protocol-appropriate payloads.
+//   - Distinguish silent open/filtered UDP sockets from explicit ICMP Port Unreachable refusals.
+//
+// Core Components:
+//   - UDPOptions: Target IP, port, timeout, dialer, and optional send/expect payload strings.
+//   - UDPing: Pinger implementation sending UDP datagrams and evaluating replies or timeouts.
+//
+// Functionality & Data Flow:
+//
+//	UDPOptions -> NewUDPing -> UDPing.Ping(ctx) -> DialContext ("udp")
+//	-> Write payload (custom / DNS root query on port 53 / generic banner) -> Read reply or handle timeout -> ProbeResult
+
 package probers
 
 import (
@@ -10,8 +25,13 @@ import (
 	"time"
 )
 
+// ==================================================
+// Types & Configuration
+// ==================================================
+
 const udp = "udp"
 
+// UDPOptions configures a UDP datagram probe.
 type UDPOptions struct {
 	IP         netip.Addr
 	Port       uint16
@@ -31,6 +51,10 @@ type UDPing struct {
 	expectData string
 }
 
+// ==================================================
+// Constructor & Helpers
+// ==================================================
+
 // NewUDPing constructs a new UDP prober.
 func NewUDPing(opts UDPOptions) UDPing {
 	d := opts.Dialer
@@ -48,9 +72,14 @@ func NewUDPing(opts UDPOptions) UDPing {
 	}
 }
 
+// address formats the target IP and port for UDP dialing.
 func (u *UDPing) address() string {
 	return net.JoinHostPort(u.ip.String(), strconv.Itoa(int(u.port)))
 }
+
+// ==================================================
+// Probe Execution
+// ==================================================
 
 // Ping sends a UDP probe packet and measures RTT.
 func (u UDPing) Ping(ctx context.Context) ProbeResult {
@@ -99,6 +128,7 @@ func (u UDPing) Ping(ctx context.Context) ProbeResult {
 	rtt := time.Since(start)
 
 	if err != nil {
+		// Require an actual response when probing DNS (port 53) or asserting ExpectData.
 		if u.expectData != "" || u.port == 53 {
 			return ProbeResult{
 				LocalAddr: conn.LocalAddr(),
@@ -106,6 +136,7 @@ func (u UDPing) Ping(ctx context.Context) ProbeResult {
 				Err:       err,
 			}
 		}
+		// For generic UDP probes without expected data, a read timeout indicates no ICMP Port Unreachable was received.
 		if netErr, ok := err.(net.Error); ok && netErr.Timeout() {
 			return ProbeResult{
 				LocalAddr: conn.LocalAddr(),

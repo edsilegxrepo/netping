@@ -6,6 +6,10 @@
 //
 // Core Components:
 //   - SetupSignalHandler: Constructs a signal-notified context for deterministic process shutdown.
+//
+// Functionality & Data Flow:
+//
+//	Parent Context -> signal.NotifyContext(os.Interrupt, syscall.SIGTERM) -> Cancellable Context & CancelFunc.
 package app
 
 import (
@@ -14,6 +18,10 @@ import (
 	"os/signal"
 	"syscall"
 )
+
+// ==================================================
+// Signal Lifecycle Management
+// ==================================================
 
 // SetupSignalHandler catches SIGINT and SIGTERM and returns a context that is cancelled on signal.
 func SetupSignalHandler(ctx context.Context) (context.Context, context.CancelFunc) {

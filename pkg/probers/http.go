@@ -1,3 +1,23 @@
+// File: pkg/probers/http.go
+//
+// Objectives:
+//   - Implement HTTP and HTTPS application-layer probing with per-phase timing
+//     breakdowns (DNS, TCP, TLS, TTFB), certificate metadata, and WAF detection.
+//
+// Core Components:
+//   - HTTPOptions: Target, transport, TLS, payload, and WAF-emulation settings.
+//   - HTTPing: Pinger implementation executing single-shot HTTP/HTTPS probes.
+//   - detectWAF: Heuristic fingerprinter for common CDN/WAF response headers,
+//     cookies, certificates, and body markers.
+//
+// Functionality & Data Flow:
+//   - NewHTTPing normalizes port/method/User-Agent defaults, pins dialing to a
+//     resolved IP when provided while preserving SNI/Host headers, and disables
+//     keep-alives and redirect following to measure true single-hop latency.
+//   - Ping attaches an HTTPTraceCollector to capture transport timings, reads
+//     up to 64 KiB of the response body, checks optional ExpectData substrings,
+//     and formats protocol/TLS/WAF/certificate diagnostics.
+
 package probers
 
 import (
@@ -15,6 +35,11 @@ import (
 	"github.com/edsilegx/netping/pkg/consts"
 )
 
+// ============================================================================
+// Types & Constructors
+// ============================================================================
+
+// HTTPOptions configures an HTTP or HTTPS prober instance.
 type HTTPOptions struct {
 	Hostname   string
 	IP         netip.Addr
@@ -68,7 +93,7 @@ func NewHTTPing(opts HTTPOptions) *HTTPing {
 		target = opts.IP.String()
 	}
 
-	includePort := !((scheme == "https" && port == 443) || (scheme == "http" && port == 80))
+	includePort := (scheme != "https" || port != 443) && (scheme != "http" || port != 80)
 	targetURL := buildHTTPTargetURL(scheme, target, port, includePort, "/")
 
 	dialer := opts.Dialer
@@ -76,6 +101,7 @@ func NewHTTPing(opts HTTPOptions) *HTTPing {
 		dialer = &net.Dialer{Timeout: opts.Timeout}
 	}
 
+	// Pin TCP connection to the pre-resolved IP while retaining Host/SNI from opts.Hostname.
 	dialContext := func(ctx context.Context, network, addr string) (net.Conn, error) {
 		if opts.IP.IsValid() {
 			addr = net.JoinHostPort(opts.IP.String(), fmt.Sprintf("%d", port))
@@ -93,11 +119,13 @@ func NewHTTPing(opts HTTPOptions) *HTTPing {
 	client := &http.Client{
 		Transport: tr,
 		Timeout:   opts.Timeout,
+		// Do not follow redirects so probes measure the target endpoint directly.
 		CheckRedirect: func(req *http.Request, via []*http.Request) error {
 			return http.ErrUseLastResponse
 		},
 	}
 
+	// Default method: POST when sending a body, GET when matching body/WAF, else HEAD.
 	method := strings.ToUpper(strings.TrimSpace(opts.Method))
 	if method == "" {
 		if opts.SendData != "" {
@@ -133,6 +161,10 @@ func NewHTTPing(opts HTTPOptions) *HTTPing {
 		wafMode:    opts.WAFMode,
 	}
 }
+
+// ============================================================================
+// Core Probing Logic
+// ============================================================================
 
 // Ping executes an HTTP/HTTPS probe with httptrace timing collection.
 func (h *HTTPing) Ping(ctx context.Context) ProbeResult {
@@ -171,6 +203,7 @@ func (h *HTTPing) Ping(ctx context.Context) ProbeResult {
 
 	resp, err := h.client.Do(req)
 	snap := tc.Snapshot()
+	// Derive wire-level RTT from trace hooks when available to exclude client setup overhead.
 	totalRTT := time.Since(start)
 	if !snap.FirstByte.IsZero() {
 		if !snap.DNSStart.IsZero() {
@@ -190,6 +223,7 @@ func (h *HTTPing) Ping(ctx context.Context) ProbeResult {
 		}
 	}
 	defer func() { _ = resp.Body.Close() }()
+	// Bound body read to 64 KiB to prevent unbounded memory growth on large pages.
 	bodyBytes, _ := io.ReadAll(io.LimitReader(resp.Body, 64*1024))
 	respBodyStr := string(bodyBytes)
 
@@ -200,6 +234,7 @@ func (h *HTTPing) Ping(ctx context.Context) ProbeResult {
 	tlsVersion := snap.TLSVersion
 	tlsCipherSuite := snap.TLSCipherSuite
 	alpnProto := snap.ALPNProto
+	// Fall back to resp.TLS when TLSHandshakeDone did not fire (e.g. reused or custom transport).
 	if resp.TLS != nil {
 		if tlsVersion == 0 {
 			tlsVersion = resp.TLS.Version
@@ -288,6 +323,12 @@ func (h *HTTPing) Ping(ctx context.Context) ProbeResult {
 	}
 }
 
+// ============================================================================
+// Helpers
+// ============================================================================
+
+// detectWAF inspects response headers, cookies, TLS certificate fields, and body
+// snippets to identify common CDN and WAF providers (e.g., Cloudflare, Imperva, Akamai).
 func detectWAF(resp *http.Response, certSubject, certIssuer, bodySnippet string) string {
 	if resp == nil {
 		return ""

@@ -1,3 +1,17 @@
+// File: internal/printers/dashboard.go
+//
+// Objectives: Define the shared Bubble Tea TUI styling palette, inter-goroutine message
+// types, bounded probe history helpers, export modal renderer, and public
+// DashboardPrinter / MultiDashboardPrinter wrappers.
+// Core Components: Lip Gloss styles, singleProbeMsg, multiProbeMsg, tickMsg,
+// exportResultMsg, modalState, appendProbeHistory, renderExportModal, cloneStats,
+// closeTeaProgram, DashboardPrinter, FleetTarget, MultiDashboardPrinter.
+// Functionality & Data Flow: Concurrent probers invoke DashboardPrinter or
+// MultiDashboardPrinter methods, which snapshot statistics under mutex and push
+// messages into a background tea.Program running on the alternate screen buffer.
+// Exiting the TUI invokes the registered context.CancelFunc, while Close coordinates
+// idempotent shutdown with a 1-second teardown timeout.
+
 package printers
 
 import (
@@ -14,9 +28,9 @@ import (
 	"github.com/edsilegx/netping/pkg/stats"
 )
 
-// ---------------------------------------------------------------------
+// ==================================================
 // STYLING & DESIGN SYSTEM (Lip Gloss)
-// ---------------------------------------------------------------------
+// ==================================================
 
 var (
 	colorBorder  = lipgloss.Color("60")  // Slate blue
@@ -57,10 +71,11 @@ var (
 			Foreground(colorAmber)
 )
 
-// ---------------------------------------------------------------------
+// ==================================================
 // MESSAGES & SHARED TUI HELPERS
-// ---------------------------------------------------------------------
+// ==================================================
 
+// singleProbeMsg delivers a cloned statistics snapshot and probe outcome to singleDashboardModel.
 type singleProbeMsg struct {
 	stat        *stats.Statistics
 	isSuccess   bool
@@ -72,6 +87,7 @@ type singleProbeMsg struct {
 	diagnostics string
 }
 
+// multiProbeMsg delivers a single target probe outcome to multiDashboardModel.
 type multiProbeMsg struct {
 	target      string
 	protocol    string
@@ -83,23 +99,29 @@ type multiProbeMsg struct {
 	timestamp   time.Time
 }
 
+// tickMsg drives periodic 1-second elapsed-time and flash-message UI refreshes.
 type tickMsg time.Time
 
+// exportResultMsg reports the outcome of an asynchronous export command back to the TUI loop.
 type exportResultMsg struct {
 	err  error
 	path string
 }
 
+// modalState tracks the active stage of the interactive export overlay.
 type modalState int
 
 const (
-	modalNone modalState = iota
-	modalSelectFormat
-	modalInputPath
+	modalNone         modalState = iota // Normal dashboard view (no modal open)
+	modalSelectFormat                   // Format picker stage (1-6 / arrow keys)
+	modalInputPath                      // Destination file path input stage
 )
 
+// maxTUIProbeHistory caps retained per-probe export records in memory during long sessions.
 const maxTUIProbeHistory = 2000
 
+// appendProbeHistory appends rec and slides the retained history window when exceeding
+// maxTUIProbeHistory, clearing stale backing elements to allow garbage collection.
 func appendProbeHistory(hist []SingleProbeExportRecord, rec SingleProbeExportRecord) []SingleProbeExportRecord {
 	hist = append(hist, rec)
 	if len(hist) <= maxTUIProbeHistory {
@@ -111,6 +133,7 @@ func appendProbeHistory(hist []SingleProbeExportRecord, rec SingleProbeExportRec
 	return trimmed
 }
 
+// renderExportModal renders the Lip Gloss modal overlay for format selection or path input.
 func renderExportModal(state modalState, selectedFormat int, inputPath string, boxW int) string {
 	modalInnerW := 52
 	if modalInnerW > boxW-4 {
@@ -212,6 +235,8 @@ func cloneStats(s *stats.Statistics) *stats.Statistics {
 	}
 }
 
+// closeTeaProgram idempotently quits prog once under mu and waits up to 1 second for
+// doneCh so shutdown cannot deadlock if the TUI loop exited independently.
 func closeTeaProgram(mu *sync.Mutex, closed *bool, prog *tea.Program, doneCh chan struct{}) {
 	mu.Lock()
 	alreadyClosed := *closed
@@ -231,9 +256,9 @@ func closeTeaProgram(mu *sync.Mutex, closed *bool, prog *tea.Program, doneCh cha
 	}
 }
 
-// ---------------------------------------------------------------------
+// ==================================================
 // PUBLIC EXPORTED DASHBOARD PRINTER WRAPPERS
-// ---------------------------------------------------------------------
+// ==================================================
 
 // DashboardPrinter renders a high-performance, real-time terminal UI dashboard.
 type DashboardPrinter struct {
@@ -281,6 +306,7 @@ func NewDashboardPrinter(target string, port uint16, protocol string, stat *stat
 		if _, err := p.Run(); err != nil {
 			fmt.Fprintf(os.Stderr, "Dashboard error: %v\n", err)
 		}
+		// Propagate user-initiated TUI exit (q/Esc/Ctrl+C) to cancel the probing context.
 		dp.mu.Lock()
 		c := dp.cancel
 		dp.mu.Unlock()
@@ -311,6 +337,7 @@ func (d *DashboardPrinter) PrintProbeSuccess(s *stats.Statistics) {
 		return
 	}
 
+	// Snapshot stats before handing off to the Bubble Tea goroutine to avoid data races.
 	statCopy := cloneStats(s)
 
 	diagStr := ""
@@ -337,6 +364,7 @@ func (d *DashboardPrinter) PrintProbeFailure(s *stats.Statistics) {
 		return
 	}
 
+	// Snapshot stats before handing off to the Bubble Tea goroutine to avoid data races.
 	statCopy := cloneStats(s)
 
 	diagStr := ""
@@ -377,6 +405,10 @@ func (d *DashboardPrinter) Shutdown(s *stats.Statistics) {
 		PrintStats(p, s)
 	}
 }
+
+// ==================================================
+// MULTI-TARGET FLEET DASHBOARD WRAPPER
+// ==================================================
 
 // FleetTarget represents an individual target endpoint monitored in a multi-target fleet session.
 type FleetTarget struct {
@@ -428,6 +460,7 @@ func NewMultiDashboardPrinter(targets []FleetTarget, underlying ...Printer) *Mul
 		if _, err := p.Run(); err != nil {
 			fmt.Fprintf(os.Stderr, "Multi-Dashboard error: %v\n", err)
 		}
+		// Cancel the shared fleet context when the user exits the TUI.
 		mdp.mu.Lock()
 		c := mdp.cancel
 		mdp.mu.Unlock()
@@ -455,6 +488,7 @@ func (d *MultiDashboardPrinter) OnProbe(target, proto string, rtt time.Duration,
 		return
 	}
 
+	// Use explicit IP when provided; otherwise fall back to the target's resolved Stats IP.
 	ipStr := ""
 	if len(ip) > 0 && ip[0] != "" {
 		ipStr = ip[0]

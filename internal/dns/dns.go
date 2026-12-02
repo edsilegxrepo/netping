@@ -7,10 +7,10 @@
 //   - Enforce IPv4-only, IPv6-only, or dual-stack address filtering.
 //
 // Core Components:
-//   - Resolver: Configurable DNS resolver instance supporting custom server endpoints and timeouts.
-//   - ResolveWithRetry: Retries failed lookups with backoff and logs IP change transitions.
+//   - Resolver: Configurable DNS resolver instance supporting custom server endpoints, timeouts, and IP-family filters.
+//   - RetryResolveHostname: Retries failed lookups and updates target statistics with newly resolved IPs.
 //
-// Data Flow:
+// Functionality & Data Flow:
 //
 //	Hostname -> Resolver.LookupNetIP() -> netip.Addr IP List -> Address Selection -> Pinger.
 package dns
@@ -29,6 +29,10 @@ import (
 	"github.com/edsilegx/netping/pkg/consts"
 	"github.com/edsilegx/netping/pkg/stats"
 )
+
+// ==================================================
+// Errors, Constants & Types
+// ==================================================
 
 // ResolutionError identifies a failure resolving a target hostname or selecting a matching IP family.
 type ResolutionError struct {
@@ -58,20 +62,26 @@ func (e *ResolutionError) ExitCode() int {
 }
 
 const (
+	// DefaultTimeout is the fallback DNS lookup timeout when none is specified.
 	DefaultTimeout = 2 * time.Second
-	DefaultPort    = "53"
+	// DefaultPort is the standard UDP/TCP DNS service port.
+	DefaultPort = "53"
 )
 
 // IPv4OrIPv6 allows LookupNetIP to use both IPv4 and IPv6 addresses
 const IPv4OrIPv6 = "ip"
 
 var (
+	// ErrNoIPv4Address indicates lookup returned no IPv4 records when IPv4 was required.
 	ErrNoIPv4Address = errors.New("no ipv4 address found")
+	// ErrNoIPv6Address indicates lookup returned no IPv6 records when IPv6 was required.
 	ErrNoIPv6Address = errors.New("no ipv6 address found")
+	// ErrNoIPAddresses indicates DNS lookup or filtering yielded zero usable IP addresses.
 	ErrNoIPAddresses = errors.New("no ip addresses")
 )
 
-// TODO: make use of these fields
+// Resolver wraps a net.Resolver with lookup timeout and IPv4/IPv6 family preferences.
+// TODO: make use of these fields (timeout, useIPv4, and useIPv6 are applied in ResolveHostname/selectAddress)
 type Resolver struct {
 	Resolver *net.Resolver
 	timeout  time.Duration
@@ -79,6 +89,12 @@ type Resolver struct {
 	useIPv6  bool
 }
 
+// ==================================================
+// Resolver Construction & Nameserver Dialing
+// ==================================================
+
+// NewResolver constructs a Resolver targeting an optional custom DNSServer (IP or IP:port)
+// with the requested lookup timeout and IP-family constraints.
 func NewResolver(DNSServer string, timeout time.Duration, useIPv4, useIPv6 bool) *Resolver {
 	if timeout <= 0 {
 		timeout = DefaultTimeout
@@ -118,6 +134,8 @@ func createDNSResolver(DNSServer string) *net.Resolver {
 	return createDNSResolverWithTimeout(DNSServer, DefaultTimeout)
 }
 
+// createDNSResolverWithTimeout builds a pure-Go net.Resolver overriding its Dial target when
+// DNSServer is a valid IP or IP:port, using timeout for each nameserver connection attempt.
 func createDNSResolverWithTimeout(DNSServer string, timeout time.Duration) *net.Resolver {
 	if timeout <= 0 {
 		timeout = DefaultTimeout
@@ -136,6 +154,10 @@ func createDNSResolverWithTimeout(DNSServer string, timeout time.Duration) *net.
 	}
 }
 
+// ==================================================
+// Hostname Resolution & Retry Execution
+// ==================================================
+
 // RetryResolveHostname retries resolving a hostname after a certain number of failures
 func (r *Resolver) RetryResolveHostname(s *stats.Statistics) error {
 	newIP, err := r.ResolveHostname(s.HostnameCopy())
@@ -146,6 +168,10 @@ func (r *Resolver) RetryResolveHostname(s *stats.Statistics) error {
 	s.UpdateResolvedIP(newIP, time.Now())
 	return nil
 }
+
+// ==================================================
+// IP Filtering, Selection & Host Capability Detection
+// ==================================================
 
 // selectRandomIP returns an IPv4, IPv6 or a random resolved address,
 // if the IP version usage is not enforced from the `net.IP` slice of received addresses
@@ -160,6 +186,7 @@ func selectRandomIP(ipAddrs []netip.Addr) (netip.Addr, error) {
 	return ipAddrs[n.Int64()], nil
 }
 
+// filterIPv4 extracts IPv4 and unmapped IPv4-in-IPv6 addresses from ipAddrs.
 func filterIPv4(ipAddrs []netip.Addr) []netip.Addr {
 	var ipList []netip.Addr
 
@@ -172,6 +199,7 @@ func filterIPv4(ipAddrs []netip.Addr) []netip.Addr {
 	return ipList
 }
 
+// filterIPv6 extracts native IPv6 addresses from ipAddrs, excluding IPv4-mapped entries.
 func filterIPv6(ipAddrs []netip.Addr) []netip.Addr {
 	var ipList []netip.Addr
 
@@ -183,6 +211,7 @@ func filterIPv6(ipAddrs []netip.Addr) []netip.Addr {
 	return ipList
 }
 
+// unmapAddresses strips IPv4-in-IPv6 mapping prefixes across all addresses in ipAddrs.
 func unmapAddresses(ipAddrs []netip.Addr) []netip.Addr {
 	ipList := make([]netip.Addr, len(ipAddrs))
 
@@ -200,6 +229,7 @@ var (
 
 // HasGlobalIPv6 checks whether the local system has at least one configured global IPv6 address (cached for 30s).
 func HasGlobalIPv6() bool {
+	// Cache interface scan for 30s to avoid per-probe net.InterfaceAddrs syscalls.
 	ipv6CacheMu.Lock()
 	defer ipv6CacheMu.Unlock()
 	if !ipv6CachedAt.IsZero() && time.Since(ipv6CachedAt) < 30*time.Second {
@@ -211,6 +241,7 @@ func HasGlobalIPv6() bool {
 	return res
 }
 
+// detectGlobalIPv6 inspects host network interfaces for a non-private global unicast IPv6 address.
 func detectGlobalIPv6() bool {
 	addrs, err := net.InterfaceAddrs()
 	if err != nil {
@@ -250,6 +281,8 @@ func (r *Resolver) ResolveHostname(hostname string) (netip.Addr, error) {
 	return resolved, nil
 }
 
+// selectAddress filters ipAddrs according to IPv4/IPv6 flags (or host global IPv6 availability
+// in dual-stack mode) and picks a random candidate from the surviving pool.
 func (r *Resolver) selectAddress(hostname string, ipAddrs []netip.Addr) (netip.Addr, error) {
 	var filteredIPs []netip.Addr
 
@@ -268,6 +301,7 @@ func (r *Resolver) selectAddress(hostname string, ipAddrs []netip.Addr) (netip.A
 		v4s := filterIPv4(ipAddrs)
 		v6s := filterIPv6(ipAddrs)
 
+		// Avoid selecting unreachable IPv6 endpoints on IPv4-only hosts when both A and AAAA exist.
 		if len(v4s) > 0 && len(v6s) > 0 {
 			if !HasGlobalIPv6() {
 				filteredIPs = v4s

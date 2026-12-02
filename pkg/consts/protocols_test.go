@@ -10,6 +10,10 @@ import (
 	"github.com/stretchr/testify/assert"
 )
 
+// ==================================================
+// Default Port Lookup Tests
+// ==================================================
+
 func TestGetDefaultPort(t *testing.T) {
 	assert.Equal(t, uint16(80), GetDefaultPort(HTTP))
 	assert.Equal(t, uint16(443), GetDefaultPort(HTTPS))
@@ -45,6 +49,10 @@ func TestGetDefaultPort(t *testing.T) {
 	assert.Equal(t, uint16(8200), GetDefaultPort(VAULT))
 	assert.Equal(t, uint16(443), GetDefaultPort(Protocol("UNKNOWN")))
 }
+
+// ==================================================
+// Alias Normalization Tests
+// ==================================================
 
 func TestNormalizeProtocol(t *testing.T) {
 	// Standard protocols
@@ -165,6 +173,10 @@ func TestNormalizeProtocol(t *testing.T) {
 	assert.Equal(t, TCP, p)
 	assert.Equal(t, uint16(443), port)
 }
+
+// ==================================================
+// Protocol Enumeration Tests
+// ==================================================
 
 func TestAllProtocols(t *testing.T) {
 	all := AllProtocols()

@@ -1,9 +1,16 @@
 // Test Strategy (pkg/web):
-//  1. Dashboard & Static Content: Verify embedded HTML/JS delivery and valid HTTP headers (200 OK, text/html).
-//  2. SSE Streaming: Validate real-time event delivery and non-blocking subscriber disconnection.
-//  3. REST Endpoints: Test /api/v1/metrics, /api/v1/targets, /api/v1/probes, and /api/v1/openapi.json responses.
-//  4. History Retention: Validate limit configuration changes, ring-buffer capacity pruning, and reset endpoints.
-//  5. Data Exporting: Test server-side formatting into CSV, JSON, and plain-text formats.
+//  1. Dashboard & Static Content: Verify embedded HTML/JS delivery, valid HTTP headers (200 OK, text/html), and Latency Comparison UI/JS hooks.
+//  2. SSE Streaming & Broadcaster: Validate real-time event delivery, context cancellation, non-blocking subscriber disconnection, and concurrent clients.
+//  3. REST Endpoints & Subpath Routing: Test /api/v1/metrics, /api/v1/targets, /api/v1/probes, /api/v1/openapi.json, air-gapped /api/docs, and reverse-proxy URL prefix routing/redirects.
+//  4. History Retention & Reset: Validate limit configuration bounds (100-5,000,000), ring-buffer capacity pruning/eviction, and reset endpoints (POST/405).
+//  5. Data Exporting & Sandboxing: Test streaming GET and host-side POST exports (JSON, Pretty JSON, CSV, TSV, SQLite) plus --web-export-dir path-traversal rejection.
+//  6. Trigger API & CORS: Verify authenticated dynamic probe execution (X-API-Key, Bearer), /api/v1/trigger/status, and strict CORS preflight allowlist enforcement.
+//  7. Security & Session Flow: Validate root SPA pre-login access, Zero-Leak query-token rejection, remote TLS gate, login rate limiting (429), HttpOnly/SameSite=Strict cookies, logout revocation, and Start() loopback guardrails.
+//  8. Concurrency & Race Safety: Exercise concurrent stats recording vs /api/v1/stats reads and concurrent SSE fan-out.
+//
+// Isolation & Mocks:
+//
+//	Uses ephemeral loopback binds (127.0.0.1:0), httptest.NewRecorder, t.TempDir(), mockResponseWriter, and mockExecutor without external network I/O.
 package web
 
 import (
@@ -25,6 +32,10 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
+
+// ==================================================
+// Server Startup & Legacy Endpoint Tests
+// ==================================================
 
 func TestWebServer(t *testing.T) {
 	st := stats.NewStatistics(stats.Options{
@@ -58,6 +69,10 @@ func TestWebServer(t *testing.T) {
 	sDefault := NewServer("", st, broadcaster)
 	assert.Equal(t, "127.0.0.1:3000", sDefault.addr)
 }
+
+// ==================================================
+// Broadcaster & SSE Streaming Tests
+// ==================================================
 
 func TestBroadcaster_SubscribeBroadcastUnsubscribe(t *testing.T) {
 	broadcaster := NewBroadcaster()
@@ -147,6 +162,11 @@ func TestHandleStream_ContextCancel(t *testing.T) {
 	assert.Contains(t, w.Header().Get("Content-Type"), "text/event-stream")
 }
 
+// ==================================================
+// Test Mocks & Helpers
+// ==================================================
+
+// mockResponseWriter captures HTTP headers, status code, and body bytes for unit tests.
 type mockResponseWriter struct {
 	header     http.Header
 	statusCode int
@@ -165,6 +185,10 @@ func (m *mockResponseWriter) Write(b []byte) (int, error) {
 func (m *mockResponseWriter) WriteHeader(statusCode int) {
 	m.statusCode = statusCode
 }
+
+// ==================================================
+// REST Telemetry, History & Export Tests
+// ==================================================
 
 func TestWebServer_REST_Endpoints(t *testing.T) {
 	st := stats.NewStatistics(stats.Options{
@@ -494,8 +518,10 @@ func TestWebServer_Concurrent_SSE_Clients(t *testing.T) {
 	wg.Wait()
 }
 
+// mockExecutor simulates a DynamicExecutor returning a deterministic TCP probe response.
 type mockExecutor struct{}
 
+// Execute returns a synthetic successful TCP TriggerResponse for the requested target.
 func (m *mockExecutor) Execute(ctx context.Context, req TriggerRequest) (*TriggerResponse, error) {
 	return &TriggerResponse{
 		Success:   true,
@@ -505,6 +531,10 @@ func (m *mockExecutor) Execute(ctx context.Context, req TriggerRequest) (*Trigge
 		Timestamp: time.Now().UTC().Format(time.RFC3339),
 	}, nil
 }
+
+// ==================================================
+// Trigger API, Subpath Routing & Breakdown Tests
+// ==================================================
 
 func TestWebServer_TriggerAPI(t *testing.T) {
 	broadcaster := NewBroadcaster()
@@ -692,6 +722,10 @@ func TestLatencyComparison_BreakdownDeliveryAndDashboard(t *testing.T) {
 	assert.Contains(t, html, "if (isFleetMode) return;")
 	assert.Contains(t, html, "itemLatencyComp.disabled = isChartHidden || isFleetMode;")
 }
+
+// ==================================================
+// Security, Sandboxing, Guardrails & Race Tests
+// ==================================================
 
 func TestWebServer_Phase0SecurityAndSessionFlow(t *testing.T) {
 	broadcaster := NewBroadcaster()

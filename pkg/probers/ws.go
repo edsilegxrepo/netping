@@ -1,3 +1,20 @@
+// File: pkg/probers/ws.go
+//
+// Objectives:
+//   - Implement RFC 6455 WebSocket (WS/WSS) endpoint probing by completing the
+//     HTTP/1.1 Upgrade handshake and exercising control-frame Ping/Pong round-trip.
+//
+// Core Components:
+//   - WSOptions: Target host/IP, port, TLS settings, timeout, and dialer config.
+//   - WSing: Pinger implementation managing raw TCP/TLS WebSocket framing.
+//
+// Functionality & Data Flow:
+//   - NewWSing initializes default ports (443 for WSS, 80 for WS) and dialer.
+//   - Ping rejects CRLF characters in the target Host, dials TCP or TLS, sends
+//     an HTTP/1.1 Upgrade request with a random Sec-WebSocket-Key, verifies 101
+//     Switching Protocols, transmits a masked Ping (0x89) control frame, and
+//     reads the server's Pong (0x0A) frame header.
+
 package probers
 
 import (
@@ -16,6 +33,11 @@ import (
 	"time"
 )
 
+// ============================================================================
+// Types & Constructors
+// ============================================================================
+
+// WSOptions configures a WebSocket (WS/WSS) prober instance.
 type WSOptions struct {
 	Hostname   string
 	IP         netip.Addr
@@ -66,6 +88,10 @@ func NewWSing(opts WSOptions) *WSing {
 		dialer:     d,
 	}
 }
+
+// ============================================================================
+// Core Probing Logic
+// ============================================================================
 
 // Ping connects, completes the RFC 6455 WebSocket upgrade, sends a Ping frame, and waits for a Pong frame.
 func (w *WSing) Ping(ctx context.Context) ProbeResult {
@@ -171,6 +197,7 @@ func (w *WSing) Ping(ctx context.Context) ProbeResult {
 		maskedPayload[i] = pingPayload[i] ^ maskKey[i%4]
 	}
 
+	// RFC 6455 frame header: FIN=1 + Opcode=0x9 (Ping) -> 0x89; MASK=1 + len=4 -> 0x84.
 	frame := []byte{0x89, 0x84}
 	frame = append(frame, maskKey...)
 	frame = append(frame, maskedPayload...)

@@ -1,6 +1,10 @@
 // Test Strategy (internal/nic):
-//  1. Local Interface Enumeration: Validate dialer binding against active host network interfaces and loopback.
-//  2. Invalid Source Handling: Verify error handling when binding to non-existent or invalid IP addresses.
+//  1. Source IP & Interface Binding: Inspect live host network interfaces and loopback addresses to verify
+//     NewNetworkInterface binds valid local IPs and interface names with IPv4/IPv6 family preferences.
+//  2. Invalid Source Handling: Verify deterministic error reporting for unassigned IPs (198.51.100.254)
+//     and non-existent interface names.
+//  3. Network-Specific Dialer Construction: Assert DialerForNetwork produces *net.UDPAddr vs *net.TCPAddr
+//     LocalAddr bindings and handles invalid/unset remote targets cleanly.
 package nic
 
 import (
@@ -11,6 +15,10 @@ import (
 
 	"github.com/stretchr/testify/assert"
 )
+
+// ==================================================
+// Source IP Binding Tests
+// ==================================================
 
 func TestNewNetworkInterface_ValidLocalIP(t *testing.T) {
 	ifaces, err := net.Interfaces()
@@ -48,6 +56,10 @@ func TestNewNetworkInterface_ValidLocalIP(t *testing.T) {
 	_, _ = NewNetworkInterface("::1", target, 443, false, true, time.Second)
 }
 
+// ==================================================
+// Invalid Source & Error Handling Tests
+// ==================================================
+
 func TestNewNetworkInterface_InvalidIP(t *testing.T) {
 	target := netip.MustParseAddr("8.8.8.8")
 	_, err := NewNetworkInterface("198.51.100.254", target, 80, false, false, time.Second)
@@ -61,6 +73,10 @@ func TestNewNetworkInterface_NonExistentInterface(t *testing.T) {
 	assert.Error(t, err)
 	assert.Contains(t, err.Error(), "was not found")
 }
+
+// ==================================================
+// Interface Name & Network-Specific Dialer Tests
+// ==================================================
 
 func TestNewNetworkInterface_ValidInterfaceName(t *testing.T) {
 	ifaces, err := net.Interfaces()

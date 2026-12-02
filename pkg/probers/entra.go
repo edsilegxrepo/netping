@@ -1,3 +1,25 @@
+// File: pkg/probers/entra.go
+//
+// Objectives:
+//   - Probe Microsoft Entra ID (Azure AD) v2.0 OpenID Connect discovery endpoints across
+//     commercial, US Government, and China 21Vianet cloud environments.
+//   - Audit tenant signing key certificates from the JWKS URI with mutex-protected TTL caching
+//     and report upcoming (< 30 days) or expired certificate alerts alongside TLS telemetry.
+//
+// Core Components:
+//   - EntraOptions / Entraing: Configuration and Pinger implementation with `jwksAuditCache`.
+//   - Ping / buildTargetURL: HTTP(S) traced GET execution and tenant discovery URL resolution.
+//   - parseDiagnostics / auditJWKS: Cloud environment detection, endpoint/scope extraction,
+//     and 10-minute cached JWKS x5c certificate expiry inspection.
+//
+// Functionality & Data Flow:
+//   1. `NewEntraing` defaults host to `login.microsoftonline.com`, tenant to `common`, port to 443.
+//   2. `Ping` issues a traced GET against `/<tenant>/v2.0/.well-known/openid-configuration`
+//      using a per-probe transport (closing idle connections on exit) and validates HTTP 2xx-3xx.
+//   3. `parseDiagnostics` classifies cloud sovereign environment from `issuer`, appends TLS
+//      metadata, and calls `auditJWKS`, which checks `jwksAuditCache` under `cacheMutex` before
+//      fetching and caching the earliest `x5c` certificate expiration.
+
 // Package probers implements network and application-layer diagnostic probers for netping.
 package probers
 
@@ -20,6 +42,10 @@ import (
 
 	"github.com/edsilegx/netping/pkg/consts"
 )
+
+// ==================================================
+// Configuration, Prober & Schema Types
+// ==================================================
 
 // EntraOptions defines configuration parameters for the Microsoft Entra ID prober.
 type EntraOptions struct {
@@ -50,6 +76,7 @@ type Entraing struct {
 	cacheMutex sync.Mutex
 }
 
+// jwksAuditCache caches the nearest JWKS X.509 certificate expiration across probes to avoid redundant fetches.
 type jwksAuditCache struct {
 	cachedAt   time.Time
 	keysCount  int
@@ -74,10 +101,12 @@ type entraOIDCConfig struct {
 	TenantRegionScope                string   `json:"tenant_region_scope"`
 }
 
+// entraJWKSResponse maps the JSON Web Key Set payload returned by the Entra JWKS URI.
 type entraJWKSResponse struct {
 	Keys []entraJWKKey `json:"keys"`
 }
 
+// entraJWKKey models a single JWK entry carrying an x5c certificate chain.
 type entraJWKKey struct {
 	Kty string   `json:"kty"`
 	Use string   `json:"use"`
@@ -85,6 +114,10 @@ type entraJWKKey struct {
 	X5c []string `json:"x5c"`
 	Alg string   `json:"alg"`
 }
+
+// ==================================================
+// Constructor & Probe Execution
+// ==================================================
 
 // NewEntraing constructs an initialized Entraing prober.
 func NewEntraing(opts EntraOptions) *Entraing {
@@ -263,6 +296,10 @@ func (e *Entraing) buildTargetURL() (*url.URL, error) {
 	return parsed, nil
 }
 
+// ==================================================
+// Diagnostics & JWKS Certificate Caching
+// ==================================================
+
 // parseDiagnostics extracts cloud environment, endpoints, JWKS certificate audits, and TLS metadata.
 func (e *Entraing) parseDiagnostics(body []byte, client *http.Client, ctx context.Context, tlsState *tls.ConnectionState) string {
 	var cfg entraOIDCConfig
@@ -316,6 +353,7 @@ func (e *Entraing) parseDiagnostics(body []byte, client *http.Client, ctx contex
 
 // auditJWKS downloads and audits active X.509 signing certificates from the JWKS URI.
 func (e *Entraing) auditJWKS(jwksURI string, client *http.Client, ctx context.Context) string {
+	// Fast path: serve cached JWKS expiry summary for up to 10 minutes without holding the lock across network I/O.
 	e.cacheMutex.Lock()
 	if e.jwksCache != nil && time.Since(e.jwksCache.cachedAt) < 10*time.Minute {
 		cached := e.jwksCache
@@ -377,6 +415,7 @@ func (e *Entraing) auditJWKS(jwksURI string, client *http.Client, ctx context.Co
 	}
 
 	if parsedCerts > 0 && !minExpiry.IsZero() {
+		// Update cache under mutex only after parsing valid x5c certificates.
 		e.cacheMutex.Lock()
 		e.jwksCache = &jwksAuditCache{
 			cachedAt:   time.Now(),

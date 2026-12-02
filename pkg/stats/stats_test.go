@@ -1,8 +1,8 @@
 // Test Strategy (pkg/stats):
-//  1. Metric Accumulation & Math: Validate min, max, average, and loss percentage after successive probe records.
-//  2. RFC 3550 Interarrival Jitter: Verify jitter calculation formula across varying latency sequences.
-//  3. Streak Tracking: Validate consecutive uptime and downtime durations and transition timestamps.
-//  4. Concurrency & Race Safety: Execute parallel RecordProbe and Snapshot calls under high goroutine load.
+//  1. Initialization & Formatting: Verify NewStatistics defaults (TCP fallback), accessor methods, and timestamp/RTT formatting using deterministic in-memory fixtures.
+//  2. Longest Streak Helpers: Validate NewLongestTime start/end/duration calculations.
+//  3. Concurrency & Race Safety: Run 50 parallel goroutines performing locked writes alongside concurrent RLock accessor reads without races.
+//  4. Probe Recording, Snapshots & Reset: Verify RecordSuccess, RecordFailure, Snapshot (loss %, average RTT, uptime), and Reset isolation on empty and populated states.
 package stats
 
 import (
@@ -15,6 +15,10 @@ import (
 	"github.com/edsilegx/netping/pkg/consts"
 	"github.com/stretchr/testify/assert"
 )
+
+// ==================================================
+// Initialization & Formatting
+// ==================================================
 
 func TestNewStatistics_Defaults(t *testing.T) {
 	ip := netip.MustParseAddr("192.168.1.1")
@@ -76,6 +80,10 @@ func TestNewLongestTime(t *testing.T) {
 	assert.Equal(t, duration, lt.Duration)
 }
 
+// ==================================================
+// Concurrency & Thread Safety
+// ==================================================
+
 func TestStatistics_ConcurrentAccess(t *testing.T) {
 	stats := NewStatistics(Options{
 		Hostname: "test.local",
@@ -107,6 +115,10 @@ func TestStatistics_ConcurrentAccess(t *testing.T) {
 	assert.Equal(t, uint(50), stats.TotalSuccessfulProbes)
 	assert.Equal(t, 50, len(stats.RTT))
 }
+
+// ==================================================
+// Probe Recording, Snapshots & Reset
+// ==================================================
 
 func TestStatistics_RecordSuccess_RecordFailure_Snapshot_Reset(t *testing.T) {
 	st := NewStatistics(Options{

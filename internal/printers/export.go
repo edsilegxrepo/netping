@@ -1,3 +1,19 @@
+// File: internal/printers/export.go
+//
+// Objectives:
+//   - Export single-target and multi-target fleet probe runs atomically to JSON, Pretty JSON,
+//     CSV, TSV, SQLite3, or plain-text report formats.
+//
+// Core Components:
+//   - sanitizeExportField / safeCSVCell / safeCSVRow: Strip ANSI/box-drawing glyphs and neutralize CSV formulas.
+//   - ExportFormat / SingleTargetExportData / FleetExportData: Format enum and structured export schemas.
+//   - SaveFileAsync / writeSQLiteAtomically: Temp-file + fsync + chmod(0600) + rename atomic persistence.
+//   - ExportSingleTarget / ExportMultiTarget (+ ToWriter variants): End-to-end report serializers.
+//
+// Functionality & Data Flow:
+//   - Reads stats.Statistics snapshots and []SingleProbeExportRecord history, strips terminal escape
+//     sequences, and either streams to an io.Writer or writes atomically to disk.
+
 package printers
 
 import (
@@ -19,6 +35,10 @@ import (
 	"github.com/edsilegx/netping/pkg/utils"
 	_ "modernc.org/sqlite"
 )
+
+// ==================================================
+// Field Sanitization
+// ==================================================
 
 var (
 	ansiRegex      = regexp.MustCompile(`[\x1b\x9b][[()#;?]*(?:[0-9]{1,4}(?:;[0-9]{0,4})*)?[0-9A-ORZcf-nqry=><~]`)
@@ -44,6 +64,8 @@ var (
 	)
 )
 
+// sanitizeExportField strips ANSI escape sequences, normalizes box-drawing/status glyphs to ASCII,
+// and trims surrounding whitespace before writing fields to structured exports.
 func sanitizeExportField(str string) string {
 	if str == "" {
 		return ""
@@ -58,6 +80,11 @@ func sanitizeExportField(str string) string {
 	return strings.TrimSpace(cleaned)
 }
 
+// ==================================================
+// Export Formats & Data Models
+// ==================================================
+
+// ExportFormat identifies the serialization format produced by single-target and fleet exporters.
 type ExportFormat int
 
 const (
@@ -69,6 +96,7 @@ const (
 	FormatPlainText
 )
 
+// FormatNames maps each ExportFormat index to its human-readable UI label.
 var FormatNames = []string{
 	"JSON (.json)",
 	"Pretty JSON (.json)",
@@ -78,6 +106,7 @@ var FormatNames = []string{
 	"Plain Text Report (.txt)",
 }
 
+// FormatExtensions maps each ExportFormat index to its default file extension.
 var FormatExtensions = []string{
 	".json",
 	".json",
@@ -146,6 +175,10 @@ type FleetExportData struct {
 	Probes          []SingleProbeExportRecord  `json:"probes"`
 }
 
+// ==================================================
+// Export Path & CSV Cell Helpers
+// ==================================================
+
 // GenerateDefaultExportPath produces a timestamped file path for a selected format.
 func GenerateDefaultExportPath(isFleet bool, format ExportFormat) string {
 	ts := time.Now().Format("20060102_150405")
@@ -157,10 +190,12 @@ func GenerateDefaultExportPath(isFleet bool, format ExportFormat) string {
 	return fmt.Sprintf("./%s%s%s", prefix, ts, ext)
 }
 
+// safeCSVCell strips ANSI/box-drawing characters and escapes spreadsheet formula prefixes.
 func safeCSVCell(s string) string {
 	return utils.SanitizeCSVField(sanitizeExportField(s))
 }
 
+// safeCSVRow returns a copy of row with every cell protected against CSV formula injection.
 func safeCSVRow(row []string) []string {
 	out := make([]string, len(row))
 	for i, cell := range row {
@@ -168,6 +203,10 @@ func safeCSVRow(row []string) []string {
 	}
 	return out
 }
+
+// ==================================================
+// Atomic File & SQLite Persistence
+// ==================================================
 
 // SaveFileAsync atomically persists data to disk using temp-file sync and rename (preventing truncation or POSIX zombie processes).
 func SaveFileAsync(filePath string, data []byte) error {
@@ -215,6 +254,8 @@ func SaveFileAsync(filePath string, data []byte) error {
 	return nil
 }
 
+// writeSQLiteAtomically creates a temporary SQLite database in the target directory, invokes
+// populate to create tables and insert rows, sets 0600 permissions, and renames it into place.
 func writeSQLiteAtomically(filePath string, populate func(db *sql.DB) error) error {
 	cleanPath := filepath.Clean(filePath)
 	dir := filepath.Dir(cleanPath)
@@ -260,6 +301,10 @@ func writeSQLiteAtomically(filePath string, populate func(db *sql.DB) error) err
 	return nil
 }
 
+// ==================================================
+// Single-Target Export
+// ==================================================
+
 // ExportSingleTarget exports single-target probe metrics and history to file, sanitizing all ANSI and box-drawing characters.
 func ExportSingleTarget(target string, port uint16, protocol string, st *stats.Statistics, history []SingleProbeExportRecord, format ExportFormat, filePath string) error {
 	if format == FormatSQLite3 {
@@ -273,6 +318,7 @@ func ExportSingleTarget(target string, port uint16, protocol string, st *stats.S
 	return SaveFileAsync(filePath, buf.Bytes())
 }
 
+// exportSingleTargetSQLite builds a SQLite database containing summary and probes tables for one target.
 func exportSingleTargetSQLite(target string, port uint16, protocol string, st *stats.Statistics, history []SingleProbeExportRecord, filePath string) error {
 	cleanTarget := sanitizeExportField(target)
 	cleanProtocol := sanitizeExportField(protocol)
@@ -507,6 +553,10 @@ func ExportSingleTargetToWriter(w io.Writer, target string, port uint16, protoco
 	return nil
 }
 
+// ==================================================
+// Multi-Target Fleet Export
+// ==================================================
+
 // ExportMultiTarget exports multi-target fleet metrics and structured probe events to file, sanitizing all ANSI and box-drawing characters.
 func ExportMultiTarget(targets []FleetTarget, startTime time.Time, history []SingleProbeExportRecord, format ExportFormat, filePath string) error {
 	if format == FormatSQLite3 {
@@ -520,6 +570,7 @@ func ExportMultiTarget(targets []FleetTarget, startTime time.Time, history []Sin
 	return SaveFileAsync(filePath, buf.Bytes())
 }
 
+// exportMultiTargetSQLite builds a SQLite database containing fleet_summary and probes tables.
 func exportMultiTargetSQLite(targets []FleetTarget, startTime time.Time, history []SingleProbeExportRecord, filePath string) error {
 	var summaries []FleetTargetExportSummary
 	for _, t := range targets {

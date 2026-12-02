@@ -1,3 +1,26 @@
+// File: pkg/probers/kerberos.go
+//
+// Objectives:
+//   - Probe Kerberos v5 (RFC 4120) Key Distribution Centers (KDC) over TCP and UDP.
+//   - Extract KDC health, clock skew, realm, SPN, supported encryption types, and
+//     pre-authentication requirements without requiring valid user credentials.
+//
+// Core Components:
+//   - KerberosOptions / Kerberosing: Configuration and Pinger implementation for port 88 TCP/UDP.
+//   - Ping / processResponse: Network transport framing (raw UDP vs. 4-byte TCP length prefix)
+//     and response classification ([APPLICATION 30] KRB-ERROR vs. [APPLICATION 11] AS-REP).
+//   - ASN.1 DER Codec & Dissector: Minimal RFC 4120 AS-REQ builder and KRB-ERROR parser
+//     (`buildKerberosASREQ`, `dissectKRBError`, `parseEDataPAData`, `wrapASN1`, `readASN1Length`).
+//   - Protocol Tables: `krbETypeName` and `krbErrorCodeName` human-readable mappers.
+//
+// Functionality & Data Flow:
+//   1. `NewKerberosing` normalizes port (default 88), dialer timeout, and target realm.
+//   2. `Ping` constructs a minimal DER-encoded AS-REQ for `krbtgt/<realm>` and sends it via
+//      UDP (raw payload) or TCP (4-byte big-endian length prefix, bounded 64 KiB read).
+//   3. `processResponse` inspects the ASN.1 application tag: `0x7e` (KRB-ERROR) is dissected for
+//      server timestamp skew (flagging >= 300s), ETypes, and PA-DATA; expected pre-auth/unknown
+//      principal codes indicate a healthy KDC. `0x6b` (AS-REP) indicates ticket issuance.
+
 package probers
 
 import (
@@ -13,6 +36,10 @@ import (
 	"strings"
 	"time"
 )
+
+// ==================================================
+// Configuration & Prober Types
+// ==================================================
 
 // KerberosOptions defines the configuration parameters for probing a Kerberos KDC.
 type KerberosOptions struct {
@@ -36,6 +63,10 @@ type Kerberosing struct {
 	dialer   *net.Dialer
 }
 
+// ==================================================
+// Constructor & Probe Execution
+// ==================================================
+
 // NewKerberosing constructs a new Kerberos prober.
 func NewKerberosing(opts KerberosOptions) *Kerberosing {
 	port := opts.Port
@@ -48,6 +79,7 @@ func NewKerberosing(opts KerberosOptions) *Kerberosing {
 		d = &net.Dialer{Timeout: opts.Timeout}
 	}
 
+	// Derive a best-effort uppercase realm from hostname when explicit realm is omitted.
 	realm := strings.TrimSpace(opts.Realm)
 	if realm == "" {
 		if opts.Hostname != "" && !opts.IP.IsValid() {
@@ -143,6 +175,7 @@ func (k *Kerberosing) Ping(ctx context.Context) ProbeResult {
 	}
 
 	respLen := binary.BigEndian.Uint32(respLenBuf)
+	// Reject zero-length or oversized frames (> 64 KiB) to guard against malformed responses and unbounded allocation.
 	if respLen == 0 || respLen > 65536 {
 		return ProbeResult{
 			LocalAddr: conn.LocalAddr(),
@@ -201,7 +234,7 @@ func (k *Kerberosing) processResponse(localAddr net.Addr, data []byte, rtt time.
 		if !parsed.ServerTime.IsZero() {
 			diags = append(diags, "ServerTime: "+parsed.ServerTime.UTC().Format("2006-01-02 15:04:05")+" UTC")
 
-			// Clock Skew Analysis
+			// Clock Skew Analysis: Kerberos tolerates at most 300s (5 minutes) by default.
 			skew := parsed.ServerTime.Sub(probeStartTime.UTC())
 			skewSec := skew.Seconds()
 			sign := "+"
@@ -266,6 +299,10 @@ func (k *Kerberosing) processResponse(localAddr net.Addr, data []byte, rtt time.
 	}
 }
 
+// ==================================================
+// ASN.1 Protocol Encoding & Dissection
+// ==================================================
+
 // parsedKRBError holds extracted diagnostic telemetry from a KRB-ERROR packet.
 type parsedKRBError struct {
 	HasErrorCode    bool
@@ -297,6 +334,7 @@ func dissectKRBError(data []byte) parsedKRBError {
 		offset = newOffset
 	}
 
+	// Iterate over context-specific constructed/primitive fields (class bits 0x80 / 0xa0).
 	for offset < len(data) {
 		if (data[offset]&0xc0) != 0x80 && (data[offset]&0xc0) != 0xa0 {
 			break
@@ -628,6 +666,10 @@ func extractASN1GeneralString(data []byte) string {
 	}
 	return ""
 }
+
+// ==================================================
+// Protocol Lookup Tables
+// ==================================================
 
 // krbETypeName resolves Kerberos Encryption Type identifiers to human-readable names.
 func krbETypeName(etype int) string {

@@ -8,7 +8,9 @@ import (
 	"net"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strconv"
+	"strings"
 	"syscall"
 	"testing"
 	"time"
@@ -37,6 +39,43 @@ func TestCLI_SIGINT_ExitInterrupted_Unix(t *testing.T) {
 	var exitErr *exec.ExitError
 	require.True(t, errors.As(err, &exitErr), "expected ExitError after SIGINT, got %v", err)
 	assert.Equal(t, consts.ExitInterrupted, exitErr.ExitCode())
+}
+
+func TestCLI_SIGINT_FlushesCSVStats_Unix(t *testing.T) {
+	binPath := buildTestCLI(t)
+	ln, port := startTestTCPTarget(t)
+	defer func() { _ = ln.Close() }()
+
+	csvBase := filepath.Join(t.TempDir(), "sigint_export")
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	cmd := exec.CommandContext(ctx, binPath,
+		"--host", "127.0.0.1",
+		"--port", strconv.Itoa(int(port)),
+		"--count", "100",
+		"--interval", "0.2",
+		"--output-format", "csv",
+		"--output-file", csvBase,
+		"--no-color",
+	)
+	require.NoError(t, cmd.Start())
+
+	time.Sleep(450 * time.Millisecond)
+	require.NoError(t, cmd.Process.Signal(syscall.SIGINT))
+
+	err := cmd.Wait()
+	var exitErr *exec.ExitError
+	require.True(t, errors.As(err, &exitErr), "expected ExitError after SIGINT, got %v", err)
+	assert.Equal(t, consts.ExitInterrupted, exitErr.ExitCode())
+
+	probeCSV, err := os.ReadFile(csvBase + ".csv")
+	require.NoError(t, err, "expected flushed probe CSV after SIGINT")
+	assert.Contains(t, string(probeCSV), "Reply,127.0.0.1")
+
+	statsCSV, err := os.ReadFile(csvBase + "_stats.csv")
+	require.NoError(t, err, "expected flushed stats CSV after SIGINT")
+	assert.True(t, strings.Contains(string(statsCSV), "Total Packets"), "expected flushed summary row in %s", string(statsCSV))
 }
 
 func TestCLI_ExitPermissionError_Unix(t *testing.T) {

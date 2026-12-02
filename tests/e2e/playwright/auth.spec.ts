@@ -21,11 +21,21 @@ test.describe('Phase 0 ctop-Style Authentication UI & Session Security', () => {
     const unauthStream = await request.get(`${srv.baseURL}/api/v1/stream`);
     expect(unauthStream.status()).toBe(401);
 
-    // 2. Loading the dashboard displays the ctop-aligned Security Guard modal.
+    // 2. Loading the dashboard displays the ctop-aligned Security Guard modal with zero unauthenticated SSE/metrics calls.
+    const lockedProtectedRequests: string[] = [];
+    const onReq = (req: { url: () => string }) => {
+      const u = req.url();
+      if (u.includes('/api/v1/stream') || u.includes('/api/v1/metrics')) {
+        lockedProtectedRequests.push(u);
+      }
+    };
+    page.on('request', onReq);
     await page.goto(srv.baseURL);
     const authModal = page.locator('#authModal');
     await expect(authModal).toBeVisible();
     await expect(page.locator('#logoutBtn')).toBeHidden();
+    expect(lockedProtectedRequests).toEqual([]);
+    page.off('request', onReq);
 
     // 3. Invalid token stays locked and reveals error banner.
     await page.fill('#authTokenInput', 'invalid-token-attempt');
@@ -127,6 +137,48 @@ test.describe('Phase 0 ctop-Style Authentication UI & Session Security', () => {
       await expect(page.locator('#logoutBtn')).toBeHidden();
     } finally {
       await page.close();
+    }
+  });
+
+  test('enforces Secure cookie, auth unlock, and live SSE telemetry over HTTPS TLS (--web-tls-cert / --web-tls-key)', async ({ browser }) => {
+    await srv.stop();
+    srv = await startNetpingTriggerServer({ enableAuth: true, enableTLS: true });
+
+    const ctx = await browser.newContext({ ignoreHTTPSErrors: true });
+    const page = await ctx.newPage();
+    try {
+      await page.goto(srv.baseURL);
+      await expect(page.locator('#authModal')).toBeVisible();
+
+      await page.fill('#authTokenInput', srv.token);
+      await page.click('#authSubmitBtn');
+      await expect(page.locator('#authModal')).toBeHidden();
+      await expect(page.locator('#statusText')).toHaveText('LIVE MONITORING');
+
+      const cookies = await ctx.cookies();
+      const sessionCookie = cookies.find((c) => c.name === 'netping_session');
+      expect(sessionCookie).toBeDefined();
+      expect(sessionCookie?.httpOnly).toBe(true);
+      expect(sessionCookie?.sameSite).toBe('Strict');
+      expect(sessionCookie?.secure).toBe(true);
+
+      const trigResp = await ctx.request.post(`${srv.baseURL}/api/v1/trigger`, {
+        headers: {
+          Authorization: `Bearer ${srv.token}`,
+          'Content-Type': 'application/json',
+        },
+        data: {
+          host: '127.0.0.1',
+          port: srv.targetPort,
+          protocol: 'tcp',
+          timeout: '1s',
+          broadcast: true,
+        },
+      });
+      expect(trigResp.status()).toBe(200);
+      await expect(page.locator('#logTableBody')).toContainText(`127.0.0.1:${srv.targetPort}`);
+    } finally {
+      await ctx.close();
     }
   });
 });

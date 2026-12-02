@@ -86,6 +86,22 @@ test.describe('Phase 0 XSS Neutralization & Security Headers', () => {
       .locator('#logTableBody img, #logTableBody script, #fleetTableBody img, #fleetTableBody script, #chartLegend img, #chartLegend script')
       .count();
     expect(injectedNodes).toBe(0);
+
+    // Hover the rightmost data column on #rttChart to trigger #chartTooltip rendering with XSS diagnostics.
+    const chartCanvas = page.locator('#rttChart');
+    await chartCanvas.scrollIntoViewIfNeeded();
+    const dims = await chartCanvas.evaluate((el) => {
+      const c = el as HTMLCanvasElement;
+      const r = c.getBoundingClientRect();
+      return { w: c.width, cssW: r.width, cssH: r.height };
+    });
+    const hoverX = Math.max(60, Math.min(dims.cssW - 5, ((dims.w - 11) / dims.w) * dims.cssW));
+    await chartCanvas.hover({ position: { x: Math.floor(hoverX), y: Math.floor(dims.cssH / 2) } });
+    const tooltip = page.locator('#chartTooltip');
+    await expect(tooltip).toBeVisible();
+    await expect(tooltip).toContainText('<img src=x');
+    expect(await tooltip.locator('img, script').count()).toBe(0);
+    expect(await page.evaluate(() => (window as unknown as Record<string, unknown>).__xssExecuted)).toBeUndefined();
   });
 
   test('/docs is self-contained with zero external network requests and strict security headers', async ({ page, request }) => {

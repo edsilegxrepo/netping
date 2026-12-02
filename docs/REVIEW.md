@@ -238,11 +238,11 @@ Defined in [`pkg/consts/consts.go`](../pkg/consts/consts.go#L84-L92): `ExitSucce
 ## 4. Expanded Test & Playwright Web UI E2E Strategy
 
 ### 4.1 Unit Tests (`go test -race ./...`)
-* **Auth & Web (`pkg/web`, `pkg/auth`):** Constant-time token checks, `SessionStore` eviction (`100` LRU cap) + `24h` abs / idle TTL, `LoginRateLimiter` (`429` threshold & IP reset), `tls-without-loopback` startup rule, remote non-TLS `403`, `?token=`/`?auth=` `401` Zero-Leak check, export sandbox (`..` traversal & symlink escape), `POST`-only `/reset`, `MaxBytesReader`, Swagger CSP/SRI, strict CORS.
-* **Probers & Utils (`pkg/probers`, `pkg/utils`, `internal/printers`, `internal/dns`, `internal/nic`):** `JwksURI` SSRF private-IP block, Redis `>1 MiB` frame rejection, WS CRLF rejection & CSPRNG mask entropy, CSV formula escaping (`=,+,-,@,\t,\r`) & `0o600` file mode, `SanitizeSingleLine` `\x1b` stripping, `httptrace` early-cancel race, `DNS` IPv6 filter, `NIC` UDP bind, `ICMP`/`Traceroute` reply matching, `SecondsToDuration` ns precision, `vt_other` pipe vs TTY.
+* **Auth & Web (`pkg/web`, `pkg/auth`):** Constant-time token checks, `SessionStore` eviction (`100` LRU cap) + `24h` abs / idle TTL, `LoginRateLimiter` (`429` threshold & IP reset), `tls-without-loopback` startup rule, remote non-TLS `403`, `?token=`/`?auth=` `401` Zero-Leak check, export sandbox (`..` traversal & symlink escape), `POST`-only `/reset`, `MaxBytesReader`, self-contained `/docs` CSP (zero external CDN), strict CORS, and `NormalizeMetricsAddr` loopback binding (`pkg/metrics`).
+* **Probers & Utils (`pkg/probers`, `pkg/utils`, `internal/printers`, `internal/dns`, `internal/nic`):** `JwksURI` SSRF private-IP block, Redis `>1 MiB` frame rejection, WS CRLF rejection & CSPRNG mask entropy, CSV formula escaping (`=,+,-,@,\t,\r`) & `0o600` file mode, `SanitizeSingleLine` `\x1b` stripping, `httptrace` early-cancel race, `DNS` IPv6 filter, `NIC` UDP bind, `ICMP`/`Traceroute` reply matching, and `SecondsToDuration` ns precision.
 
 ### 4.2 Go CLI, Process & REST/SSE E2E Tests (`cmd/`, `tests/integration/`)
-* **Zero-external-dependency offline E2E (`go test -race ./...`):** Self-builds `netping` into `t.TempDir()` and exercises localhost mock TCP/HTTP/TLS/WS/gRPC/DNS servers + CLI subprocesses for: exit codes (`0–7`, `130`, `ExitAuthError`, `ExitPermissionError`), `SIGINT` + `printer.Done()` flush integrity, non-TTY piped output (asserting zero `\x1b` codes), POSIX no-zombie background export, `--prometheus` loopback binding, and `--trigger-mode` authenticated REST/SSE flows.
+* **Zero-external-dependency offline E2E (`go test -race ./...`):** Self-builds `netping` into `t.TempDir()` and exercises localhost mock TCP/HTTP/TLS/WS/gRPC/DNS servers + CLI subprocesses for: exit codes (`0–9`, `130`, `ExitAuthError`, `ExitPermissionError`), `SIGINT` + `printer.Done()` CSV/stats flush integrity (`signal_unix_test.go`), piped non-TTY `vt_other` ANSI suppression (asserting zero `\x1b[` codes), synchronous atomic export, and `--trigger-mode` authenticated REST/SSE flows.
 * **External live integration (`-tags=integration`):** Keep existing `TestLive_*` checks wired to `ensureTestBinary(t)` (`t.TempDir()`) and updated for Phase 0 auth/`--web-export-dir` behavior.
 
 ### 4.3 Playwright Web UI E2E Suite (`tests/e2e/playwright/`, Chromium Headless)
@@ -261,5 +261,5 @@ Uses existing Node/`npx` tooling on both Windows and WSL Linux to spawn a freshl
 | :--- | :--- | :--- |
 | Static & Vuln | `go vet ./...`, strict `golangci-lint`, `gosec ./...`, `govulncheck ./...` | Same under `wsl -- bash -lc` |
 | Unit + Offline E2E | `go test -race -count=1 ./...` | `wsl -- bash -lc 'export CGO_ENABLED=1; go test -race -count=1 ./...'` |
-| Playwright Web UI E2E | `npx playwright test` (inside `tests/e2e/playwright`) | `wsl -- bash -lc 'cd tests/e2e/playwright && npx playwright test'` |
+| Playwright Web UI E2E | `npx playwright test` (or `node ./node_modules/@playwright/test/cli.js test` inside `tests/e2e/playwright`) | `wsl -- bash -lc 'cd tests/e2e/playwright && node ./node_modules/@playwright/test/cli.js test'` |
 | Live Protocol Integration | `go test -tags=integration -count=1 -race ./tests/integration` | Same under `wsl -- bash -lc` with `CGO_ENABLED=1` |
